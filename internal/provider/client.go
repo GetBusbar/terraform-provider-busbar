@@ -10,31 +10,22 @@ import (
 	"net"
 	"net/http"
 	"strings"
-
-	"github.com/GetBusbar/terraform-provider-busbar/internal/apiclient"
 )
 
 // adminPrefix is the frozen v1 admin resource prefix every operation hangs off.
 const adminPrefix = "/api/v1/admin"
 
 // providerData is the shared handle the provider hands to every data source and
-// resource via Configure. Slice 1 exposed the generated *ClientWithResponses
-// directly; slices 2–4 need to POST/PUT/PATCH request bodies that the committed
-// OpenAPI contract does not model (the admin handlers read raw bytes), so the
-// mutating resources speak a thin raw-HTTP seam (adminClient) that reuses the
-// exact same endpoint, auth, and TLS the generated client was built with. The
-// generated client is still carried for the read-only data sources.
+// resource via Configure: one admin client carrying the endpoint, credential and
+// TLS settings. Its wire types are checked against the vendored admin contract
+// (api/openapi.json) by contract_test.go.
 type providerData struct {
-	// Generated typed client — used by the read-only data sources (busbar_info).
-	Generated *apiclient.ClientWithResponses
-	// Raw-HTTP admin seam — used by the CRUD resources.
 	Admin *adminClient
 }
 
 // adminClient is a minimal admin-API HTTP client: it prefixes the admin path,
-// injects the x-admin-token header on every request, and returns decoded JSON.
-// It intentionally mirrors slice 1's manual decode style (the /info data source
-// decodes by hand because that operation carries no response schema either).
+// sends the admin credential as Authorization: Bearer on every request (the only
+// scheme busbar 1.6.0 accepts), and returns the raw status, body and ETag.
 type adminClient struct {
 	httpClient *http.Client
 	baseURL    string // endpoint with any trailing slash trimmed
@@ -82,7 +73,7 @@ func (c *adminClient) do(ctx context.Context, method, path string, body any, hea
 	if err != nil {
 		return nil, fmt.Errorf("building request: %w", err)
 	}
-	req.Header.Set(adminTokenHeader, c.token)
+	req.Header.Set("Authorization", "Bearer "+c.token)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -122,7 +113,7 @@ func (r *adminResponse) errorMessage() string {
 	var e adminError
 	if json.Unmarshal(r.Body, &e) == nil {
 		switch e.Error.Code {
-		case "not_found", "unauthorized", "forbidden", "invalid_request", "version_conflict", "conflict", "rate_limited", "internal", "unavailable", "method_not_allowed":
+		case "not_found", "unauthorized", "method_not_allowed", "forbidden", "invalid_request", "version_conflict", "conflict", "rate_limited", "internal", "unpriced_class", "unavailable", "request_too_large", "idempotency_mismatch", "mutation_applied", "action_in_flight":
 			return e.Error.Code
 		}
 	}

@@ -82,21 +82,22 @@ type putHookReq struct {
 	Config hookCfg `json:"config"`
 }
 
-// hookView is the read/mutation response projection (busbar HookView).
+// hookView is the read/mutation response projection (busbar HookView). The
+// settings bag is projected as key names only (settings_keys), so settings
+// values are never read back.
 type hookView struct {
-	Name      string          `json:"name"`
-	Kind      string          `json:"kind"`
-	Transport hookTransport   `json:"transport"`
-	Prompt    string          `json:"prompt"`
-	User      string          `json:"user"`
-	Priority  int64           `json:"priority"`
-	Phase     []string        `json:"phase"`
-	OnError   string          `json:"on_error"`
-	OnEmpty   *string         `json:"on_empty"`
-	Default   bool            `json:"default"`
-	TimeoutMS int64           `json:"timeout_ms"`
-	Settings  json.RawMessage `json:"settings"`
-	Global    bool            `json:"global"`
+	Name      string        `json:"name"`
+	Kind      string        `json:"kind"`
+	Transport hookTransport `json:"transport"`
+	Prompt    string        `json:"prompt"`
+	User      string        `json:"user"`
+	Priority  int64         `json:"priority"`
+	Phase     []string      `json:"phase"`
+	OnError   string        `json:"on_error"`
+	OnEmpty   *string       `json:"on_empty"`
+	Default   bool          `json:"default"`
+	TimeoutMS int64         `json:"timeout_ms"`
+	Global    bool          `json:"global"`
 }
 
 type hookTransport struct {
@@ -443,21 +444,36 @@ func applyHookView(m *hookModel, v *hookView) {
 	// stages for an empty configured list) does not cause an inconsistent-result
 	// error. Only populate from the server when the model has no prior value.
 	if m.Phase.IsNull() || m.Phase.IsUnknown() {
-		phase := make([]attr.Value, 0, len(v.Phase))
-		for _, stage := range v.Phase {
-			phase = append(phase, types.StringValue(stage))
-		}
-		m.Phase = types.ListValueMust(types.StringType, phase)
+		m.Phase = stringList(v.Phase)
 	}
 	m.Global = types.BoolValue(v.Global)
-	// Current gateways redact settings values. Keep the configured write-only bag.
-	if len(v.Settings) != 0 {
-		if m.Settings.IsNull() || m.Settings.IsUnknown() {
-			m.Settings = types.StringValue(string(v.Settings))
-		}
-	} else if m.Settings.IsUnknown() {
+	// The gateway projects settings as key names only: keep the configured
+	// write-only bag, and record the server default {} when none was configured.
+	if m.Settings.IsUnknown() {
 		m.Settings = types.StringValue("{}")
 	}
+}
+
+// stringList builds a known list value from wire strings (nil reads as empty).
+func stringList(values []string) types.List {
+	elements := make([]attr.Value, 0, len(values))
+	for _, value := range values {
+		elements = append(elements, types.StringValue(value))
+	}
+	return types.ListValueMust(types.StringType, elements)
+}
+
+// knownStrings extracts a list attribute whose elements must all be known strings.
+func knownStrings(list types.List, name string) ([]string, error) {
+	values := make([]string, 0, len(list.Elements()))
+	for _, element := range list.Elements() {
+		value, ok := element.(types.String)
+		if !ok || value.IsNull() || value.IsUnknown() {
+			return nil, fmt.Errorf("%s must contain known, non-null strings", name)
+		}
+		values = append(values, value.ValueString())
+	}
+	return values, nil
 }
 
 func rawFirstByte(raw []byte) byte {

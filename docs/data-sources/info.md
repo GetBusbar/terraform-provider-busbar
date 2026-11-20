@@ -3,17 +3,17 @@
 page_title: "busbar_info Data Source - busbar"
 subcategory: ""
 description: |-
-  Read-only view of the target busbar gateway: version, the compiled-in plugin proof, uptime, and topology counts (GET /api/v1/admin/info).
+  Read-only view of the target busbar node: version, admin API revision, node identity, config generation and the compiled-in plugin proof (GET /api/v1/admin/info).
 ---
 
 # busbar_info (Data Source)
 
-Read-only view of the target busbar gateway: version, the compiled-in plugin proof, uptime, and topology counts (GET /api/v1/admin/info).
+Read-only view of the target busbar node: version, admin API revision, node identity, config generation and the compiled-in plugin proof (GET /api/v1/admin/info).
 
 ## Example Usage
 
 ```terraform
-# Read the target gateway's version, compiled-in plugin proof, and topology.
+# Read the target node's version, admin API revision, and compiled-in plugin proof.
 data "busbar_info" "current" {}
 
 output "busbar_version" {
@@ -30,14 +30,16 @@ output "compiled_auth_modules" {
 
 ### Read-Only
 
-- `auth_modules` (List of String) Auth modules compiled into this binary (the compliance-by-compilation proof).
-- `config_persistence` (Boolean) Whether a writable gateway overlay is available for config mutations; false indicates locked config. Full config apply documents remain live-only.
-- `config_version` (Number) Monotonic config version — 0 at boot, +1 per API config apply. Process-local; resets on restart.
+- `api_revision` (Number) Admin API revision the node serves.
+- `auth_modules` (List of String) Auth modules compiled into this binary.
+- `config_generation` (Number) Generation of the installed configuration.
+- `crypto_validated_mode` (Boolean) Whether the node runs its cryptography in a validated mode.
+- `crypto_validation` (String) The cryptographic validation the node reports; null when none.
+- `deployment_id` (String) The deployment this node belongs to (dep_ followed by 32 hex digits); null when not assigned.
 - `hook_plugins` (List of String) Hook plugins compiled into this binary.
-- `models` (Number) Number of configured model lanes.
-- `pools` (Number) Number of configured pools.
-- `providers` (Number) Number of configured providers.
-- `started_at` (Number) Epoch seconds of process start — the boot-epoch marker. A changed value means a restart (config_version resets), never a config revert.
-- `uptime_seconds` (Number) Seconds since the gateway process started; null if never stamped.
-- `version` (String) busbar semantic version reported by the gateway.
-- `weighted_floor` (Boolean) The inline SWRR floor — always true (compiled in unconditionally).
+- `incarnation` (String) Random 128-bit process incarnation (32 hex digits); null when not available.
+- `node_id` (String) This node's id (node_ followed by 16 hex digits); null when not assigned.
+- `started_at_ms` (Number) Epoch milliseconds of process start; null when not stamped. A changed value means a restart.
+- `version` (String) busbar semantic version reported by the node.
+- `warning_codes` (List of String) Codes of the node's current operator warnings (for example overlay_ignored).
+- `weighted_floor` (Boolean) The inline weighted routing floor; always true.

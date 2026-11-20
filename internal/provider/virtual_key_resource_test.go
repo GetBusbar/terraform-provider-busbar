@@ -7,10 +7,10 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 )
 
-// TestAccVirtualKeyResource exercises the full lifecycle of a governance virtual
-// key against a live gateway: create (mints a once-shown secret), read-back,
-// import, then destroy (revoke). Gated on TF_ACC and
-// a reachable gateway with governance enabled (BUSBAR_ENDPOINT + BUSBAR_ADMIN_TOKEN).
+// TestAccVirtualKeyResource exercises the full lifecycle of a virtual key against
+// a live gateway: create (mints a once-shown token), read-back, import, then
+// destroy (delete). Gated on TF_ACC and a reachable gateway with governance
+// enabled (BUSBAR_ENDPOINT + BUSBAR_ADMIN_TOKEN).
 func TestAccVirtualKeyResource(t *testing.T) {
 	resource.Test(t, resource.TestCase{
 		CheckDestroy:             testAccCheckDestroyed("busbar_virtual_key", "keys", "id", true),
@@ -23,8 +23,8 @@ func TestAccVirtualKeyResource(t *testing.T) {
 provider "busbar" {}
 
 resource "busbar_virtual_key" "test" {
-  name             = "tfacc-key"
-  allowed_pools    = []
+  name          = "tfacc-key"
+  allowed_pools = ["*"]
 }
 `,
 				Check: resource.ComposeAggregateTestCheckFunc(
@@ -32,18 +32,36 @@ resource "busbar_virtual_key" "test" {
 						regexp.MustCompile(`^vk_[0-9a-f]+$`)),
 					resource.TestCheckResourceAttr("busbar_virtual_key.test", "name", "tfacc-key"),
 					resource.TestCheckResourceAttr("busbar_virtual_key.test", "enabled", "true"),
-					resource.TestCheckResourceAttr("busbar_virtual_key.test", "allowed_pools.#", "0"),
-					// The plaintext secret is captured once at create.
-					resource.TestMatchResourceAttr("busbar_virtual_key.test", "secret",
-						regexp.MustCompile(`^bbk_[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$`)),
+					resource.TestCheckResourceAttr("busbar_virtual_key.test", "state", "active"),
+					resource.TestCheckResourceAttr("busbar_virtual_key.test", "allowed_pools.#", "1"),
+					resource.TestCheckResourceAttrSet("busbar_virtual_key.test", "expires_at"),
+					// The signed token is captured once at create.
+					resource.TestCheckResourceAttrSet("busbar_virtual_key.test", "token"),
 				),
 			},
-			// Import (secret is create-only, so it is not recovered).
+			// Disable in place (PATCH), keeping the key and its token.
+			{
+				Config: `
+provider "busbar" {}
+
+resource "busbar_virtual_key" "test" {
+  name          = "tfacc-key"
+  allowed_pools = ["*"]
+  enabled       = false
+}
+`,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("busbar_virtual_key.test", "enabled", "false"),
+					resource.TestCheckResourceAttr("busbar_virtual_key.test", "state", "disabled"),
+					resource.TestCheckResourceAttrSet("busbar_virtual_key.test", "token"),
+				),
+			},
+			// Import (the token is create-only, so it is not recovered).
 			{
 				ResourceName:            "busbar_virtual_key.test",
 				ImportState:             true,
 				ImportStateVerify:       true,
-				ImportStateVerifyIgnore: []string{"secret", "aws_access_key_id", "aws_secret_access_key", "issue_aws_credential"},
+				ImportStateVerifyIgnore: []string{"token", "issued_public_id", "issued_secret"},
 			},
 		},
 	})
