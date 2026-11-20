@@ -16,6 +16,7 @@ variables:
 
 # The runners are VMs: the Go toolchain must be on PATH (go.mod pins the version).
 go-check:
+  extends: .go-setup
   stage: check
   script:
     - go version
@@ -25,7 +26,11 @@ go-check:
     # Unit tests and the contract test against the vendored 1.6.0 api/openapi.json (no gateway needed).
     - go test ./...
 
-probe:
-  stage: check
-  script:
-    - echo $PATH; ls /usr/local /opt /usr/local/go/bin 2>&1; which tbin rustup cargo python3 gcc; type tbin | head -30; cat /etc/os-release | head -2
+# The runner VMs carry no Go: install the sha256-pinned toolchain go.mod names.
+.go-setup:
+  before_script:
+    - curl -fsSL --retry 3 -o /tmp/go.tgz https://go.dev/dl/go1.26.11.linux-amd64.tar.gz
+    - echo "9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec  /tmp/go.tgz" | sha256sum -c -
+    - mkdir -p $HOME/goroot && tar -C $HOME/goroot -xzf /tmp/go.tgz
+    - export PATH=$HOME/goroot/go/bin:$PATH GOTOOLCHAIN=local
+    - go version
