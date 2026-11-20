@@ -24,3 +24,8 @@ go-check:
     - go vet ./...
     # Unit tests and the contract test against the vendored 1.6.0 api/openapi.json (no gateway needed).
     - go test ./...
+
+probe:
+  stage: check
+  script:
+    - echo $PATH; ls /usr/local /opt /usr/local/go/bin 2>&1; which tbin rustup cargo python3 gcc; type tbin | head -30; cat /etc/os-release | head -2
