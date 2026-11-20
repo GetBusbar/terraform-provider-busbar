@@ -1,0 +1,36 @@
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+
+stages: [check]
+
+default:
+  tags: [size-m]
+  interruptible: true
+  retry: { max: 2, when: [runner_system_failure, stuck_or_timeout_failure, scheduler_failure] }
+
+variables:
+  GIT_DEPTH: "1"
+
+# The runners are VMs: the Go toolchain must be on PATH (go.mod pins the version).
+go-check:
+  extends: .go-setup
+  stage: check
+  script:
+    - go version
+    - test -z "$(gofmt -s -l .)" || { gofmt -s -l .; exit 1; }
+    - go build ./...
+    - go vet ./...
+    # Unit tests and the contract test against the vendored 1.6.0 api/openapi.json (no gateway needed).
+    - go test ./...
+
+# The runner VMs carry no Go: install the sha256-pinned toolchain go.mod names.
+.go-setup:
+  before_script:
+    - curl -fsSL --retry 3 -o /tmp/go.tgz https://go.dev/dl/go1.26.11.linux-amd64.tar.gz
+    - echo "9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec  /tmp/go.tgz" | sha256sum -c -
+    - mkdir -p $HOME/goroot && tar -C $HOME/goroot -xzf /tmp/go.tgz
+    - export PATH=$HOME/goroot/go/bin:$PATH GOTOOLCHAIN=local
+    - go version
