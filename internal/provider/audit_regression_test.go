@@ -22,7 +22,7 @@ func TestAdminRedirectDoesNotDiscloseToken(t *testing.T) {
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { received.Store(true) }))
 	defer target.Close()
 	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get(adminTokenHeader) != "credential" {
+		if r.Header.Get("Authorization") != "Bearer credential" {
 			t.Error("admin token missing from initial request")
 		}
 		http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
@@ -85,19 +85,37 @@ func TestKeyPoolsAndSignedTokenContract(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"token":"signed-token","allowed_pools":[]}`), &view); err != nil {
 		t.Fatal(err)
 	}
-	if view.Secret == nil || *view.Secret != "signed-token" {
+	if view.Token == nil || *view.Token != "signed-token" {
 		t.Fatal("minted token lost")
 	}
-	var m virtualKeyModel
+	// A configured empty allowlist reads back as the same empty list.
+	m := nullKeyModel("vk_1")
+	m.AllowedPools = types.ListValueMust(types.StringType, nil)
 	applyKeyView(context.Background(), &m, &view, func(a, b string) { t.Fatal(a, b) })
 	if m.AllowedPools.IsNull() || len(m.AllowedPools.Elements()) != 0 {
-		t.Fatal("empty allowlist changed to unrestricted")
+		t.Fatal("configured empty allowlist changed")
 	}
-	view.AllowedPools = nil
+	// Deny by default: an omitted allowlist is stored as [] and stays omitted.
+	m = nullKeyModel("vk_1")
 	applyKeyView(context.Background(), &m, &view, func(a, b string) { t.Fatal(a, b) })
 	if !m.AllowedPools.IsNull() {
-		t.Fatal("null allowlist changed")
+		t.Fatal("omitted allowlist read back as a configured list")
 	}
+	view.AllowedPools = []string{"*"}
+	applyKeyView(context.Background(), &m, &view, func(a, b string) { t.Fatal(a, b) })
+	if len(m.AllowedPools.Elements()) != 1 {
+		t.Fatal("a server-side grant was hidden")
+	}
+}
+
+// nullKeyModel is a virtual key model whose collection attributes are typed nulls.
+func nullKeyModel(id string) virtualKeyModel {
+	return virtualKeyModel{ID: types.StringValue(id), Name: types.StringValue("key"), AllowedPools: types.ListNull(types.StringType), Labels: types.MapNull(types.StringType)}
+}
+
+// nullHookModel is a hook model whose list attribute is a typed null.
+func nullHookModel(name string) hookModel {
+	return hookModel{Name: types.StringValue(name), Phase: types.ListNull(types.StringType)}
 }
 func TestHookRedactedSettingsPreserved(t *testing.T) {
 	m := hookModel{Settings: types.StringValue(`{ "token": "sensitive" }`)}
@@ -147,15 +165,6 @@ func TestHookModuleAndSettingsContract(t *testing.T) {
 		t.Fatal("retired webhook accepted")
 	}
 }
-func TestLegacyKeyCapsRefused(t *testing.T) {
-	for _, m := range []virtualKeyModel{{MaxBudgetCents: types.Int64Value(1)}, {RPMLimit: types.Int64Value(1)}, {TPMLimit: types.Int64Value(1)}, {BudgetPeriod: types.StringValue("total")}} {
-		called := false
-		if validateKeyLimits(&m, func(string, string) { called = true }) || !called {
-			t.Fatal("removed limit accepted")
-		}
-	}
-}
-
 func TestHookReadEscapesIdentity(t *testing.T) {
 	var got atomic.Value
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -168,7 +177,7 @@ func TestHookReadEscapesIdentity(t *testing.T) {
 	var schemaResp resource.SchemaResponse
 	r.Schema(ctx, resource.SchemaRequest{}, &schemaResp)
 	state := tfsdk.State{Schema: schemaResp.Schema}
-	m := hookModel{Name: types.StringValue("name?query#fragment"), Phase: types.ListNull(types.StringType)}
+	m := nullHookModel("name?query#fragment")
 	if diags := state.Set(ctx, &m); diags.HasError() {
 		t.Fatal(diags)
 	}
@@ -211,31 +220,47 @@ func TestHookSettingsSensitive(t *testing.T) {
 
 func TestMintedCredentialsMustBePresent(t *testing.T) {
 	token := "bearer"
-	id := "access"
-	secret := "private"
-	for _, v := range []keyView{{}, {Secret: new(string)}} {
-		if validateMintedCredentials(&v, false) == nil {
+	for _, v := range []keyView{{}, {Token: new(string)}} {
+		if validateMintedCredentials(&v, "") == nil {
 			t.Fatal("missing token accepted")
 		}
 	}
-	v := keyView{Secret: &token}
-	if validateMintedCredentials(&v, false) != nil {
+	v := keyView{Token: &token}
+	if validateMintedCredentials(&v, "") != nil {
 		t.Fatal("ordinary bearer rejected")
 	}
-	if validateMintedCredentials(&v, true) == nil {
-		t.Fatal("missing AWS credentials accepted")
+	if validateMintedCredentials(&v, "sigv4") == nil {
+		t.Fatal("missing issued credential accepted")
 	}
-	v.AWSAccessKeyID = &id
-	v.AWSSecretAccessKey = &secret
-	if err := validateMintedCredentials(&v, true); err != nil {
+	v.Issued = []issuedCredential{{Kind: "other", PublicID: "id", Secret: "private"}}
+	if validateMintedCredentials(&v, "sigv4") == nil {
+		t.Fatal("issued credential of another kind accepted")
+	}
+	v.Issued = append(v.Issued, issuedCredential{Kind: "sigv4", PublicID: "AKIA", Secret: "private"})
+	if err := validateMintedCredentials(&v, "sigv4"); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// unknownKeyPlan is a create plan for a key named "key" with every computed
+// attribute unknown.
+func unknownKeyPlan() virtualKeyModel {
+	m := nullKeyModel("")
+	m.ID = types.StringUnknown()
+	m.ExpiresAt = types.Int64Unknown()
+	m.Enabled = types.BoolUnknown()
+	m.State = types.StringUnknown()
+	m.CreatedAt = types.Int64Unknown()
+	m.Token = types.StringUnknown()
+	m.IssuedPublicID = types.StringUnknown()
+	m.IssuedSecret = types.StringUnknown()
+	return m
 }
 
 func TestIncompleteMintReportsErrorAndRetainsCleanupID(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)
-		_, _ = w.Write([]byte(`{"id":"vk_created","name":"key","allowed_pools":null,"created_at":1,"enabled":true}`))
+		_, _ = w.Write([]byte(`{"id":"vk_created","name":"key","allowed_pools":[],"group":null,"labels":{},"state":"active","created_at":1,"expires_at":2,"enabled":true}`))
 	}))
 	defer server.Close()
 	r := virtualKeyResource{client: newAdminClient(server.URL, "token", server.Client())}
@@ -243,7 +268,7 @@ func TestIncompleteMintReportsErrorAndRetainsCleanupID(t *testing.T) {
 	var schemaResp resource.SchemaResponse
 	r.Schema(ctx, resource.SchemaRequest{}, &schemaResp)
 	plan := tfsdk.Plan{Schema: schemaResp.Schema}
-	m := virtualKeyModel{Name: types.StringValue("key"), AllowedPools: types.ListNull(types.StringType), BudgetPeriod: types.StringUnknown(), ID: types.StringUnknown(), Secret: types.StringUnknown(), CreatedAt: types.Int64Unknown(), Enabled: types.BoolUnknown(), AWSAccessKeyID: types.StringUnknown(), AWSSecretAccessKey: types.StringUnknown()}
+	m := unknownKeyPlan()
 	if diagnostics := plan.Set(ctx, &m); diagnostics.HasError() {
 		t.Fatal(diagnostics)
 	}
@@ -370,7 +395,7 @@ func TestHookDeleteIdempotent(t *testing.T) {
 			var schemaResp resource.SchemaResponse
 			r.Schema(ctx, resource.SchemaRequest{}, &schemaResp)
 			state := tfsdk.State{Schema: schemaResp.Schema}
-			m := hookModel{Name: types.StringValue("hook/special"), Phase: types.ListNull(types.StringType)}
+			m := nullHookModel("hook/special")
 			if diagnostics := state.Set(ctx, &m); diagnostics.HasError() {
 				t.Fatal(diagnostics)
 			}
@@ -417,7 +442,7 @@ func TestVirtualKeyDeleteIdempotent(t *testing.T) {
 			var schemaResp resource.SchemaResponse
 			r.Schema(ctx, resource.SchemaRequest{}, &schemaResp)
 			state := tfsdk.State{Schema: schemaResp.Schema}
-			m := virtualKeyModel{ID: types.StringValue("vk_abc123"), Name: types.StringValue("key"), AllowedPools: types.ListNull(types.StringType)}
+			m := nullKeyModel("vk_abc123")
 			if diagnostics := state.Set(ctx, &m); diagnostics.HasError() {
 				t.Fatal(diagnostics)
 			}
@@ -487,7 +512,7 @@ func TestKeyReadRemovesTombstone(t *testing.T) {
 	var schemaResp resource.SchemaResponse
 	r.Schema(ctx, resource.SchemaRequest{}, &schemaResp)
 	state := tfsdk.State{Schema: schemaResp.Schema}
-	model := virtualKeyModel{ID: types.StringValue("vk_deleted"), Name: types.StringValue("key"), AllowedPools: types.ListNull(types.StringType)}
+	model := nullKeyModel("vk_deleted")
 	if diagnostics := state.Set(ctx, &model); diagnostics.HasError() {
 		t.Fatal(diagnostics)
 	}

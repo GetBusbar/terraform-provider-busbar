@@ -10,7 +10,6 @@ coverage:
 comment: false
 
 ignore:
-  - "internal/apiclient/**"   # generated from busbar's OpenAPI contract
   - "**/*_test.go"
   - "examples/**"
   - "docs/**"

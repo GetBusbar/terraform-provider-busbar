@@ -21,7 +21,7 @@ terraform {
 }
 
 # Point at the gateway's admin listener. The token is the operator admin token,
-# sent as the x-admin-token header. Both may also come from the BUSBAR_ENDPOINT
+# sent as Authorization: Bearer. Both may also come from the BUSBAR_ENDPOINT
 # and BUSBAR_ADMIN_TOKEN environment variables.
 provider "busbar" {
   endpoint = "https://busbar-admin.internal:8081"
@@ -44,4 +44,4 @@ variable "busbar_admin_token" {
 - `client_key_pem` (String, Sensitive) PEM-encoded private key for client_cert_pem.
 - `endpoint` (String) Admin listener URL, e.g. https://busbar-admin.internal:8081. May also be set with the BUSBAR_ENDPOINT environment variable.
 - `insecure` (Boolean) Skip TLS certificate verification. Development only; never use against production.
-- `token` (String, Sensitive) Operator admin token, sent as the x-admin-token header. May also be set with the BUSBAR_ADMIN_TOKEN environment variable.
+- `token` (String, Sensitive) Operator admin token, sent as Authorization: Bearer (the only admin credential carrier busbar 1.6.0 accepts). May also be set with the BUSBAR_ADMIN_TOKEN environment variable.

@@ -3,18 +3,21 @@
 [![codecov](https://codecov.io/gh/GetBusbar/terraform-provider-busbar/branch/dev/graph/badge.svg)](https://codecov.io/gh/GetBusbar/terraform-provider-busbar)
 
 Terraform provider for the [busbar](https://github.com/GetBusbar) LLM gateway, driving
-its admin API.
+its admin API. This build targets the busbar 1.6.0 admin API.
 
 ## Contents
 
-- A generated Go API client (`internal/apiclient`, from busbar's OpenAPI 3.1 contract).
-- Provider authentication: the operator token as the `x-admin-token` header, plus
-  optional mTLS / custom CA / insecure-skip-verify for the admin plane.
+- The admin contract, `api/openapi.json`: a verbatim copy of busbar 1.6.0's published
+  `openapi.json`. `internal/provider/contract_test.go` checks every request and
+  response member the provider writes or reads against it.
+- Provider authentication: the operator token as `Authorization: Bearer` (the only
+  admin credential carrier busbar 1.6.0 accepts), plus optional mTLS / custom CA /
+  insecure-skip-verify for the admin plane.
 - One read-only data source, `busbar_info` → `GET /api/v1/admin/info`.
 - Three resources:
-  - **`busbar_virtual_key`** — mint/read/revoke a signed virtual key
-    (`POST/GET/DELETE /api/v1/admin/keys`). The plaintext secret is returned
-    once, at creation, and stored as a sensitive value.
+  - **`busbar_virtual_key`** — mint/read/update/delete a signed virtual key
+    (`POST/GET/PATCH/DELETE /api/v1/admin/keys`). The token (and any issued
+    credential) is returned once, at creation, and stored as a sensitive value.
   - **`busbar_hook`** — register/read/replace/remove a routing hook
     (`POST/GET/PUT/DELETE /api/v1/admin/hooks`).
   - **`busbar_config`** — a GitOps singleton that applies the whole running config
@@ -28,7 +31,7 @@ runnable examples are under `examples/`.
 ```hcl
 provider "busbar" {
   endpoint = "https://busbar-admin.internal:8081" # required; admin listener URL
-  token    = var.busbar_admin_token               # required; sent as x-admin-token
+  token    = var.busbar_admin_token               # required; sent as Authorization: Bearer
 
   # mTLS, when the admin plane requires client certs:
   # client_cert_pem = file("client.crt")
@@ -51,20 +54,21 @@ output "gateway_version" {
 }
 ```
 
-Surfaced attributes (all computed): `version`, `uptime_seconds`, `started_at`,
-`config_persistence`, `config_version`, `auth_modules`, `hook_plugins`,
-`weighted_floor`, `pools`, `models`, `providers`.
+Surfaced attributes (all computed): `version`, `api_revision`, `config_generation`,
+`started_at_ms`, `node_id`, `deployment_id`, `incarnation`, `auth_modules`,
+`hook_plugins`, `weighted_floor`, `crypto_validated_mode`, `crypto_validation`,
+`warning_codes`.
 
 ## Building
 
 ```sh
-make generate   # regenerate the client from internal/apiclient/openapi.json
+make generate   # regenerate the registry docs under docs/
 make build      # -> ./terraform-provider-busbar
 make fmt vet test
 ```
 
-The API client is generated with [oapi-codegen](https://github.com/oapi-codegen/oapi-codegen)
-(pinned in `tools.go`); `internal/apiclient/client.gen.go` is generated — do not hand-edit it.
+To move to a new busbar release, replace `api/openapi.json` with that release's
+published `openapi.json` and fix what `contract_test.go` reports.
 
 ## Local development (dev overrides)
 
@@ -120,11 +124,14 @@ release workflow are in place. To publish under `registry.terraform.io/GetBusbar
 4. Push a `vX.Y.Z` tag — the release workflow runs GoReleaser and the registry ingests
    the resulting GitHub release.
 
-## busbar 1.5.5 compatibility
+## busbar 1.6.0
 
-Virtual keys use the signed `token` response. An omitted `allowed_pools` grants
-all pools; an explicit empty list grants none. Legacy per-key budget and rate
-attributes are rejected because these limits belong to gateway groups.
+Virtual keys are pure identity: budgets and rate limits live on the gateway group a
+key binds to (`group`, changed in place). Access is deny by default: a key reaches
+only the pools in `allowed_pools` (`["*"]` is every pool; omitted or `[]` reaches
+none). `issue` mints one issued credential beside the token, of the kind an admitted
+auth plugin declares (`sigv4` for AWS-style SigV4 credentials); its public id and
+secret are returned once in `issued_public_id` and `issued_secret`.
 Hooks require `module`, the name of an installed signed hook plugin. The removed
 `socket` and `webhook` attributes are rejected. Hook settings and config documents
 are sensitive; settings values cannot be recovered by import from redacted reads.
@@ -134,3 +141,22 @@ Admin requests have a 60-second timeout and a 16 MiB response limit. Redirects
 are not followed, and error response bodies are omitted from diagnostics to avoid
 credential disclosure. TLS configuration must be known before connection.
 Hook acceptance requires `BUSBAR_TEST_HOOK_MODULE` naming an installed gate plugin.
+
+### Upgrading from the 1.5 provider
+
+`busbar_virtual_key` state is upgraded in place (schema version 1); no key is
+re-minted by the upgrade itself. Then edit configurations:
+
+- `secret` is now `token`.
+- `issue_aws_credential = true` becomes `issue = "sigv4"`; `aws_access_key_id` and
+  `aws_secret_access_key` are now `issued_public_id` and `issued_secret`.
+- `max_budget_cents`, `budget_period`, `rpm_limit` and `tpm_limit` are gone; set
+  limits on the group and bind the key with `group`.
+- An omitted `allowed_pools` used to mean every pool; in 1.6.0 it means none. A key
+  migrated from 1.5.5 with no list reads back `["*"]`: write `allowed_pools = ["*"]`
+  to keep it, or Terraform plans a replacement.
+- `busbar_info` now reports the 1.6.0 InfoView: `uptime_seconds`, `started_at`,
+  `config_persistence`, `config_version`, `pools`, `models` and `providers` are
+  replaced by `api_revision`, `config_generation`, `started_at_ms`, `node_id`,
+  `deployment_id`, `incarnation`, `crypto_validated_mode`, `crypto_validation` and
+  `warning_codes`.

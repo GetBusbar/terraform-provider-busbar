@@ -1,6 +1,6 @@
-// Package provider implements the busbar Terraform provider (slice 1: auth +
-// the busbar_info data source). It configures a typed admin-API client from the
-// generated apiclient package and hands it to data sources via Configure.
+// Package provider implements the busbar Terraform provider for the busbar 1.6.0
+// admin API. It configures one admin client (endpoint, bearer credential, TLS)
+// and hands it to the data source and resources via Configure.
 package provider
 
 import (
@@ -15,7 +15,6 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/GetBusbar/terraform-provider-busbar/internal/apiclient"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
@@ -29,9 +28,6 @@ const (
 	envEndpoint = "BUSBAR_ENDPOINT"
 	envToken    = "BUSBAR_ADMIN_TOKEN"
 )
-
-// adminTokenHeader is the apiKey header name from the schema's `adminToken` scheme.
-const adminTokenHeader = "x-admin-token"
 
 // Ensure the provider satisfies the framework interface.
 var _ provider.Provider = (*busbarProvider)(nil)
@@ -77,7 +73,7 @@ func (p *busbarProvider) Schema(_ context.Context, _ provider.SchemaRequest, res
 			"token": schema.StringAttribute{
 				Optional:  true,
 				Sensitive: true,
-				Description: "Operator admin token, sent as the " + adminTokenHeader + " header. " +
+				Description: "Operator admin token, sent as Authorization: Bearer (the only admin credential carrier busbar 1.6.0 accepts). " +
 					"May also be set with the " + envToken + " environment variable.",
 			},
 			"client_cert_pem": schema.StringAttribute{
@@ -162,30 +158,7 @@ func (p *busbarProvider) Configure(ctx context.Context, req provider.ConfigureRe
 		return
 	}
 
-	// The x-admin-token header is injected on every request via a request editor,
-	// so callers never have to thread auth through each operation.
-	authEditor := func(_ context.Context, r *http.Request) error {
-		r.Header.Set(adminTokenHeader, token)
-		return nil
-	}
-
-	client, err := apiclient.NewClientWithResponses(
-		endpoint,
-		apiclient.WithHTTPClient(httpClient),
-		apiclient.WithRequestEditorFn(authEditor),
-	)
-	if err != nil {
-		resp.Diagnostics.AddError("Failed to construct busbar API client", err.Error())
-		return
-	}
-
-	// The generated client serves the read-only data sources; the raw-HTTP admin
-	// seam serves the CRUD resources, which must send request bodies the committed
-	// OpenAPI contract does not model. Both share the same endpoint/auth/TLS.
-	data := &providerData{
-		Generated: client,
-		Admin:     newAdminClient(endpoint, token, httpClient),
-	}
+	data := &providerData{Admin: newAdminClient(endpoint, token, httpClient)}
 	resp.DataSourceData = data
 	resp.ResourceData = data
 }
