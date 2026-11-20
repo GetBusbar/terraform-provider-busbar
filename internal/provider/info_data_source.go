@@ -4,9 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 
-	"github.com/GetBusbar/terraform-provider-busbar/internal/apiclient"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -18,10 +18,10 @@ var (
 	_ datasource.DataSourceWithConfigure = (*infoDataSource)(nil)
 )
 
-// infoDataSource reads GET /api/v1/admin/info: version, the compiled-in plugin
-// proof, uptime, and topology counts.
+// infoDataSource reads GET /api/v1/admin/info (busbar InfoView): the version,
+// admin API revision, node identity, config generation and compiled-in plugins.
 type infoDataSource struct {
-	client *apiclient.ClientWithResponses
+	client *adminClient
 }
 
 // NewInfoDataSource is the data-source factory registered on the provider.
@@ -29,40 +29,46 @@ func NewInfoDataSource() datasource.DataSource {
 	return &infoDataSource{}
 }
 
-// infoModel maps the published InfoView response into the existing Terraform
-// state attributes. Read keeps an explicit integer projection so values outside
-// Terraform's signed Int64 state range are rejected without truncation.
+// infoModel maps the InfoView response into Terraform state. Unsigned wire
+// integers are projected explicitly so a value outside Terraform's signed Int64
+// range is refused rather than truncated.
 type infoModel struct {
-	Version           types.String `tfsdk:"version"`
-	UptimeSeconds     types.Int64  `tfsdk:"uptime_seconds"`
-	StartedAt         types.Int64  `tfsdk:"started_at"`
-	ConfigPersistence types.Bool   `tfsdk:"config_persistence"`
-	ConfigVersion     types.Int64  `tfsdk:"config_version"`
-	AuthModules       types.List   `tfsdk:"auth_modules"`
-	HookPlugins       types.List   `tfsdk:"hook_plugins"`
-	WeightedFloor     types.Bool   `tfsdk:"weighted_floor"`
-	Pools             types.Int64  `tfsdk:"pools"`
-	Models            types.Int64  `tfsdk:"models"`
-	Providers         types.Int64  `tfsdk:"providers"`
+	Version          types.String `tfsdk:"version"`
+	APIRevision      types.Int64  `tfsdk:"api_revision"`
+	ConfigGeneration types.Int64  `tfsdk:"config_generation"`
+	StartedAtMS      types.Int64  `tfsdk:"started_at_ms"`
+	NodeID           types.String `tfsdk:"node_id"`
+	DeploymentID     types.String `tfsdk:"deployment_id"`
+	Incarnation      types.String `tfsdk:"incarnation"`
+	AuthModules      types.List   `tfsdk:"auth_modules"`
+	HookPlugins      types.List   `tfsdk:"hook_plugins"`
+	WeightedFloor    types.Bool   `tfsdk:"weighted_floor"`
+	ValidatedCrypto  types.Bool   `tfsdk:"crypto_validated_mode"`
+	CryptoValidation types.String `tfsdk:"crypto_validation"`
+	WarningCodes     types.List   `tfsdk:"warning_codes"`
 }
 
 // infoResponse is the wire shape decoded from /info (busbar InfoView).
 type infoResponse struct {
-	Version           string `json:"version"`
-	UptimeSeconds     *int64 `json:"uptime_seconds"`
-	StartedAt         *int64 `json:"started_at"`
-	ConfigPersistence bool   `json:"config_persistence"`
-	ConfigVersion     int64  `json:"config_version"`
-	Build             struct {
+	Version          string  `json:"version"`
+	APIRevision      uint32  `json:"api_revision"`
+	ConfigGeneration uint64  `json:"config_generation"`
+	StartedAtMS      *uint64 `json:"started_at_ms"`
+	NodeID           *string `json:"node_id"`
+	DeploymentID     *string `json:"deployment_id"`
+	Incarnation      *string `json:"incarnation"`
+	Build            struct {
 		AuthModules   []string `json:"auth_modules"`
 		HookPlugins   []string `json:"hook_plugins"`
 		WeightedFloor bool     `json:"weighted_floor"`
 	} `json:"build"`
-	Topology struct {
-		Pools     int64 `json:"pools"`
-		Models    int64 `json:"models"`
-		Providers int64 `json:"providers"`
-	} `json:"topology"`
+	Crypto struct {
+		ValidatedMode bool    `json:"validated_mode"`
+		Validation    *string `json:"validation"`
+	} `json:"crypto"`
+	Warnings []struct {
+		Code string `json:"code"`
+	} `json:"warnings"`
 }
 
 func (d *infoDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
@@ -71,35 +77,41 @@ func (d *infoDataSource) Metadata(_ context.Context, req datasource.MetadataRequ
 
 func (d *infoDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description: "Read-only view of the target busbar gateway: version, the compiled-in " +
-			"plugin proof, uptime, and topology counts (GET /api/v1/admin/info).",
+		Description: "Read-only view of the target busbar node: version, admin API revision, node identity, " +
+			"config generation and the compiled-in plugin proof (GET /api/v1/admin/info).",
 		Attributes: map[string]schema.Attribute{
 			"version": schema.StringAttribute{
 				Computed:    true,
-				Description: "busbar semantic version reported by the gateway.",
+				Description: "busbar semantic version reported by the node.",
 			},
-			"uptime_seconds": schema.Int64Attribute{
+			"api_revision": schema.Int64Attribute{
 				Computed:    true,
-				Description: "Seconds since the gateway process started; null if never stamped.",
+				Description: "Admin API revision the node serves.",
 			},
-			"started_at": schema.Int64Attribute{
-				Computed: true,
-				Description: "Epoch seconds of process start — the boot-epoch marker. A changed " +
-					"value means a restart (config_version resets), never a config revert.",
-			},
-			"config_persistence": schema.BoolAttribute{
+			"config_generation": schema.Int64Attribute{
 				Computed:    true,
-				Description: "Whether a writable gateway overlay is available for config mutations; false indicates locked config. Full config apply documents remain live-only.",
+				Description: "Generation of the installed configuration.",
 			},
-			"config_version": schema.Int64Attribute{
-				Computed: true,
-				Description: "Monotonic config version — 0 at boot, +1 per API config apply. " +
-					"Process-local; resets on restart.",
+			"started_at_ms": schema.Int64Attribute{
+				Computed:    true,
+				Description: "Epoch milliseconds of process start; null when not stamped. A changed value means a restart.",
+			},
+			"node_id": schema.StringAttribute{
+				Computed:    true,
+				Description: "This node's id (node_ followed by 16 hex digits); null when not assigned.",
+			},
+			"deployment_id": schema.StringAttribute{
+				Computed:    true,
+				Description: "The deployment this node belongs to (dep_ followed by 32 hex digits); null when not assigned.",
+			},
+			"incarnation": schema.StringAttribute{
+				Computed:    true,
+				Description: "Random 128-bit process incarnation (32 hex digits); null when not available.",
 			},
 			"auth_modules": schema.ListAttribute{
 				Computed:    true,
 				ElementType: types.StringType,
-				Description: "Auth modules compiled into this binary (the compliance-by-compilation proof).",
+				Description: "Auth modules compiled into this binary.",
 			},
 			"hook_plugins": schema.ListAttribute{
 				Computed:    true,
@@ -108,19 +120,20 @@ func (d *infoDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, r
 			},
 			"weighted_floor": schema.BoolAttribute{
 				Computed:    true,
-				Description: "The inline SWRR floor — always true (compiled in unconditionally).",
+				Description: "The inline weighted routing floor; always true.",
 			},
-			"pools": schema.Int64Attribute{
+			"crypto_validated_mode": schema.BoolAttribute{
 				Computed:    true,
-				Description: "Number of configured pools.",
+				Description: "Whether the node runs its cryptography in a validated mode.",
 			},
-			"models": schema.Int64Attribute{
+			"crypto_validation": schema.StringAttribute{
 				Computed:    true,
-				Description: "Number of configured model lanes.",
+				Description: "The cryptographic validation the node reports; null when none.",
 			},
-			"providers": schema.Int64Attribute{
+			"warning_codes": schema.ListAttribute{
 				Computed:    true,
-				Description: "Number of configured providers.",
+				ElementType: types.StringType,
+				Description: "Codes of the node's current operator warnings (for example overlay_ignored).",
 			},
 		},
 	}
@@ -138,66 +151,80 @@ func (d *infoDataSource) Configure(_ context.Context, req datasource.ConfigureRe
 		)
 		return
 	}
-	d.client = data.Generated
+	d.client = data.Admin
 }
 
 func (d *infoDataSource) Read(ctx context.Context, _ datasource.ReadRequest, resp *datasource.ReadResponse) {
-	httpResp, err := d.client.GetInfo(ctx)
+	httpResp, err := d.client.do(ctx, http.MethodGet, "/info", nil, nil)
 	if err != nil {
-		resp.Diagnostics.AddError("Failed to read busbar info", adminRequestError(err).Error())
+		resp.Diagnostics.AddError("Failed to read busbar info", err.Error())
 		return
 	}
-	defer httpResp.Body.Close()
-
-	body, err := readAdminBody(httpResp.Body)
-	if err != nil {
-		resp.Diagnostics.AddError("Failed to read busbar info response body", err.Error())
-		return
-	}
-
 	if httpResp.StatusCode != http.StatusOK {
 		resp.Diagnostics.AddError(
 			"busbar admin API returned an error",
-			fmt.Sprintf("GET /api/v1/admin/info returned %d: %s", httpResp.StatusCode, (&adminResponse{Body: body}).errorMessage()),
+			fmt.Sprintf("GET /api/v1/admin/info returned %d: %s", httpResp.StatusCode, httpResp.errorMessage()),
 		)
 		return
 	}
 
 	var info infoResponse
-	if err := json.Unmarshal(body, &info); err != nil {
+	if err := json.Unmarshal(httpResp.Body, &info); err != nil {
 		resp.Diagnostics.AddError("Failed to decode busbar info response", "The gateway returned an info response that cannot be represented by the Terraform data source.")
 		return
+	}
+	generation, ok := signedInt64(info.ConfigGeneration)
+	if !ok {
+		resp.Diagnostics.AddError("Failed to decode busbar info response", "config_generation exceeds the Terraform integer range.")
+		return
+	}
+	startedAt := types.Int64Null()
+	if info.StartedAtMS != nil {
+		value, ok := signedInt64(*info.StartedAtMS)
+		if !ok {
+			resp.Diagnostics.AddError("Failed to decode busbar info response", "started_at_ms exceeds the Terraform integer range.")
+			return
+		}
+		startedAt = types.Int64Value(value)
 	}
 
 	authModules, diags := types.ListValueFrom(ctx, types.StringType, info.Build.AuthModules)
 	resp.Diagnostics.Append(diags...)
 	hookPlugins, diags := types.ListValueFrom(ctx, types.StringType, info.Build.HookPlugins)
 	resp.Diagnostics.Append(diags...)
+	codes := make([]string, 0, len(info.Warnings))
+	for _, warning := range info.Warnings {
+		codes = append(codes, warning.Code)
+	}
+	warningCodes, diags := types.ListValueFrom(ctx, types.StringType, codes)
+	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
 	state := infoModel{
-		Version:           types.StringValue(info.Version),
-		UptimeSeconds:     optInt64(info.UptimeSeconds),
-		StartedAt:         optInt64(info.StartedAt),
-		ConfigPersistence: types.BoolValue(info.ConfigPersistence),
-		ConfigVersion:     types.Int64Value(info.ConfigVersion),
-		AuthModules:       authModules,
-		HookPlugins:       hookPlugins,
-		WeightedFloor:     types.BoolValue(info.Build.WeightedFloor),
-		Pools:             types.Int64Value(info.Topology.Pools),
-		Models:            types.Int64Value(info.Topology.Models),
-		Providers:         types.Int64Value(info.Topology.Providers),
+		Version:          types.StringValue(info.Version),
+		APIRevision:      types.Int64Value(int64(info.APIRevision)),
+		ConfigGeneration: types.Int64Value(generation),
+		StartedAtMS:      startedAt,
+		NodeID:           optString(info.NodeID),
+		DeploymentID:     optString(info.DeploymentID),
+		Incarnation:      optString(info.Incarnation),
+		AuthModules:      authModules,
+		HookPlugins:      hookPlugins,
+		WeightedFloor:    types.BoolValue(info.Build.WeightedFloor),
+		ValidatedCrypto:  types.BoolValue(info.Crypto.ValidatedMode),
+		CryptoValidation: optString(info.Crypto.Validation),
+		WarningCodes:     warningCodes,
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
-// optInt64 maps a nullable wire integer to a framework value (null when absent).
-func optInt64(v *int64) types.Int64 {
-	if v == nil {
-		return types.Int64Null()
+// signedInt64 projects an unsigned wire integer into Terraform's Int64 range.
+func signedInt64(v uint64) (int64, bool) {
+	if v > math.MaxInt64 {
+		return 0, false
 	}
-	return types.Int64Value(*v)
+	return int64(v), true
 }

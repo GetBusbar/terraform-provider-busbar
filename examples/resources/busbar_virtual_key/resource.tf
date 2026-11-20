@@ -1,11 +1,14 @@
-# Mint a signed key scoped to the smart pool. Budget and rate limits live on
-# gateway groups in busbar 1.5 and later, never on individual keys.
+# Mint a signed key for the smart pool, bound to the engineering group. A key is
+# pure identity: budgets and rate limits live on the group it binds to. Access is
+# deny by default: the key reaches only the pools in allowed_pools.
 resource "busbar_virtual_key" "app" {
   name          = "checkout-service"
+  group         = "engineering"
   allowed_pools = ["smart"]
+  expires_in    = "90d"
 }
 
-output "app_key_secret" {
-  value     = busbar_virtual_key.app.secret
+output "app_key_token" {
+  value     = busbar_virtual_key.app.token
   sensitive = true
 }

@@ -7,7 +7,7 @@ terraform {
 }
 
 # Point at the gateway's admin listener. The token is the operator admin token,
-# sent as the x-admin-token header. Both may also come from the BUSBAR_ENDPOINT
+# sent as Authorization: Bearer. Both may also come from the BUSBAR_ENDPOINT
 # and BUSBAR_ADMIN_TOKEN environment variables.
 provider "busbar" {
   endpoint = "https://busbar-admin.internal:8081"
