@@ -98,6 +98,22 @@ func schemaProperties(t *testing.T, raw json.RawMessage) map[string]bool {
 	return names
 }
 
+// issuedProperties returns the member names of one CreatedKeyView.issued entry.
+func issuedProperties(t *testing.T, doc openAPIDocument) map[string]bool {
+	t.Helper()
+	var created struct {
+		Properties struct {
+			Issued struct {
+				Items json.RawMessage `json:"items"`
+			} `json:"issued"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(doc.Components.Schemas["CreatedKeyView"], &created); err != nil {
+		t.Fatal(err)
+	}
+	return schemaProperties(t, created.Properties.Issued.Items)
+}
+
 // jsonNames lists the JSON member names a wire struct reads or writes.
 func jsonNames(v any) []string {
 	typ := reflect.TypeOf(v)
@@ -126,6 +142,8 @@ func assertNamesInContract(t *testing.T, what string, names []string, contract m
 func TestRequestBodiesMatchAdminContract(t *testing.T) {
 	doc := loadOpenAPI(t)
 	assertNamesInContract(t, "POST /keys", jsonNames(createKeyReq{}), doc.componentProperties(t, "CreateKeyReq"))
+	assertNamesInContract(t, "PATCH /keys/{id}", jsonNames(updateKeyReq{}), doc.componentProperties(t, "UpdateKeyReq"))
+	assertNamesInContract(t, "issued credential", jsonNames(issuedCredential{}), issuedProperties(t, doc))
 	assertNamesInContract(t, "hook config", jsonNames(hookCfg{}), doc.componentProperties(t, "ConfigInputHook"))
 	assertNamesInContract(t, "POST /hooks", jsonNames(registerHookReq{}), doc.requestProperties(t, "/api/v1/admin/hooks", "post"))
 	assertNamesInContract(t, "PUT /hooks/{name}", jsonNames(putHookReq{}), doc.requestProperties(t, "/api/v1/admin/hooks/{name}", "put"))

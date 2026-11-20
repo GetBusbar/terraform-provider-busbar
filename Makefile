@@ -3,7 +3,7 @@ VERSION ?= dev
 
 .PHONY: generate docs build fmt vet test testacc
 
-# Regenerate the API client from the vendored OpenAPI schema AND the registry docs.
+# Regenerate the registry docs (go:generate in generate.go).
 generate:
 	go generate ./...
 

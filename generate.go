@@ -1,11 +1,11 @@
 package main
 
-// Regenerate the API client from the vendored OpenAPI schema. The schema is a
-// copy of busbar's published contract (internal/apiclient/openapi.json); refresh
-// it from a new release, then `make generate`.
+// The admin contract the provider is written against is api/openapi.json, a
+// verbatim copy of busbar's published openapi.json for the targeted release.
+// internal/provider/contract_test.go checks every request and response member
+// the provider writes or reads against it; refresh it from a new release and
+// fix what the test reports.
 //
-//go:generate go run github.com/oapi-codegen/oapi-codegen/v2/cmd/oapi-codegen -config internal/apiclient/config.yaml internal/apiclient/openapi.json
-
 // Regenerate the Terraform Registry documentation under docs/ from the provider
 // schema + examples/. Run after changing any resource/data-source schema.
 //

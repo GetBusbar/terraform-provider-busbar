@@ -100,7 +100,7 @@ PYCONFIG
     else
       admin_token=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
     fi
-    admin_header="x-admin-token: $admin_token"
+    admin_header="Authorization: Bearer $admin_token"
     ANTHROPIC_API_KEY=dummy BUSBAR_ADMIN_TOKEN="$admin_token" \
       BUSBAR_CONFIG="$state_dir/config.yaml" \
       "$gateway" > "$state_dir/busbar.log" 2>&1 &

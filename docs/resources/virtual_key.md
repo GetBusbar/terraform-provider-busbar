@@ -3,25 +3,28 @@
 page_title: "busbar_virtual_key Resource - busbar"
 subcategory: ""
 description: |-
-  A signed, expiring busbar virtual key scoped to pools. The bearer token is returned once at creation and stored as a sensitive value. Budget and rate limits belong to gateway groups in busbar 1.5 and later; legacy key limit attributes are rejected.
+  A busbar virtual key: a signed, expiring bearer token. A key is pure identity: budgets and rate limits live on the gateway group it binds to. Access is deny by default: a key reaches only the pools in allowed_pools. The token is returned once at creation and stored as a sensitive value.
 ---
 
 # busbar_virtual_key (Resource)
 
-A signed, expiring busbar virtual key scoped to pools. The bearer token is returned once at creation and stored as a sensitive value. Budget and rate limits belong to gateway groups in busbar 1.5 and later; legacy key limit attributes are rejected.
+A busbar virtual key: a signed, expiring bearer token. A key is pure identity: budgets and rate limits live on the gateway group it binds to. Access is deny by default: a key reaches only the pools in allowed_pools. The token is returned once at creation and stored as a sensitive value.
 
 ## Example Usage
 
 ```terraform
-# Mint a signed key scoped to the smart pool. Budget and rate limits live on
-# gateway groups in busbar 1.5 and later, never on individual keys.
+# Mint a signed key for the smart pool, bound to the engineering group. A key is
+# pure identity: budgets and rate limits live on the group it binds to. Access is
+# deny by default: the key reaches only the pools in allowed_pools.
 resource "busbar_virtual_key" "app" {
   name          = "checkout-service"
+  group         = "engineering"
   allowed_pools = ["smart"]
+  expires_in    = "90d"
 }
 
-output "app_key_secret" {
-  value     = busbar_virtual_key.app.secret
+output "app_key_token" {
+  value     = busbar_virtual_key.app.token
   sensitive = true
 }
 ```
@@ -35,21 +38,22 @@ output "app_key_secret" {
 
 ### Optional
 
-- `allowed_pools` (List of String) Pools this key may target. Unset means all pools; an empty list means no pools. Immutable; changing it replaces the key (the mint spec is fixed at creation).
-- `budget_period` (String, Deprecated) Unsupported since busbar 1.5; configure budget windows on gateway groups.
-- `issue_aws_credential` (Boolean) When true, also mint an AWS-style access-key-id + secret access key (SigV4/Bedrock inbound auth). Both are returned only at creation. Immutable.
-- `max_budget_cents` (Number, Deprecated) Unsupported since busbar 1.5; configure spend limits on gateway groups.
-- `rpm_limit` (Number, Deprecated) Unsupported since busbar 1.5; configure rate limits on gateway groups.
-- `tpm_limit` (Number, Deprecated) Unsupported since busbar 1.5; configure rate limits on gateway groups.
+- `allowed_pools` (List of String) Pools this key may target: a list names those pools, ["*"] is every pool, and an omitted or empty list reaches none (deny by default). Immutable; changing it replaces the key.
+- `enabled` (Boolean) Whether the key resolves. Defaults to true; false disables it reversibly. Changed in place.
+- `expires_at` (Number) Token expiry in Unix seconds. Set it for an absolute expiry, or read the expiry the gateway chose. Immutable; changing it replaces the key.
+- `expires_in` (String) Token lifetime as a duration (7d, 24h, 30m, 3600s). Conflicts with expires_at. Unset with expires_at unset uses the gateway's default lifetime. Immutable; changing it replaces the key.
+- `group` (String) The existing gateway group this key binds to; its budgets and rate limits apply to the key. Unset means no group (authenticated, unlimited). Changed in place.
+- `issue` (String) Also mint an issued credential of this kind beside the token: the kind an admitted auth plugin declares (sigv4 for AWS-style SigV4 credentials). Returned once at creation. Immutable; changing it replaces the key.
+- `labels` (Map of String) Mint-time labels echoed onto the key's metric series. Immutable; changing them replaces the key.
 
 ### Read-Only
 
-- `aws_access_key_id` (String) AWS-style access key id, when issue_aws_credential is true. Returned only at creation.
-- `aws_secret_access_key` (String, Sensitive) AWS-style secret access key, when issue_aws_credential is true. Returned only at creation; stored in state and never re-read.
-- `created_at` (Number) Epoch seconds the key was minted.
-- `enabled` (Boolean) Whether the key currently resolves. A key is created enabled; disable it out-of-band via the admin API.
+- `created_at` (Number) Unix seconds the key was minted.
 - `id` (String) Server-assigned key id (e.g. vk_0123456789abcdef).
-- `secret` (String, Sensitive) The signed bearer token. Returned only at creation; stored in state and never re-read.
+- `issued_public_id` (String) Public id of the issued credential (for sigv4, the AWS access key id), when issue is set. Returned only at creation.
+- `issued_secret` (String, Sensitive) Secret of the issued credential (for sigv4, the AWS secret access key), when issue is set. Returned only at creation; stored in state and never re-read.
+- `state` (String) The key's disposition: active, disabled, revoked or expired.
+- `token` (String, Sensitive) The signed bearer token. Returned only at creation; stored in state and never re-read.
 
 ## Import
 
@@ -58,7 +62,7 @@ Import is supported using the following syntax:
 The [`terraform import` command](https://developer.hashicorp.com/terraform/cli/commands/import) can be used, for example:
 
 ```shell
-# Virtual keys are imported by their server-assigned id (the plaintext secret
-# cannot be recovered — it is create-only — and stays null after import).
+# Virtual keys are imported by their server-assigned id (the signed token and any
+# issued secret cannot be recovered; they are create-only and stay null after import).
 terraform import busbar_virtual_key.app vk_0123456789abcdef
 ```
