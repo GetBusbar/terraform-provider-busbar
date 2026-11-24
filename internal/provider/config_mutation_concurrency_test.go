@@ -1,0 +1,143 @@
+package provider
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+)
+
+type mutationTestTransport func(*http.Request) (*http.Response, error)
+
+func (f mutationTestTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+// Observing Done establishes that the second operation has reached either the
+// transaction wait or its transport, without using a sleep to infer scheduling.
+type mutationWaitContext struct {
+	context.Context
+	observed chan struct{}
+	once     sync.Once
+}
+
+func (c *mutationWaitContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.observed) })
+	return c.Context.Done()
+}
+
+func TestConfigMutationWaitCancellationDoesNotBlockReads(t *testing.T) {
+	ctx := context.Background()
+	firstRead := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
+	defer release()
+	var secondDispatched atomic.Bool
+	handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch {
+		case req.URL.Path == adminPrefix+"/hooks/first" && req.Method == http.MethodGet:
+			close(firstRead)
+			<-releaseFirst
+			w.Header().Set("ETag", `"dep_0123456789abcdef0123456789abcdef.7"`)
+			_, _ = io.WriteString(w, `{"name":"first","kind":"tap","transport":{"kind":"plugin","target":"observer"},"phase":[],"groups":[],"signals":[],"settings_keys":[]}`)
+		case req.URL.Path == adminPrefix+"/hooks/first" && req.Method == http.MethodPut:
+			if req.Header.Get("If-Match") != `"dep_0123456789abcdef0123456789abcdef.7"` {
+				t.Error("update lost its read ETag")
+			}
+			_, _ = io.WriteString(w, `{"name":"first","kind":"tap","transport":{"kind":"plugin","target":"observer"},"phase":[]}`)
+		case req.URL.Path == adminPrefix+"/info" && req.Method == http.MethodGet:
+			_, _ = io.WriteString(w, `{}`)
+		default:
+			t.Errorf("unexpected request: %s %s", req.Method, req.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	})
+	// No HTTP client timeout: the channels below establish ordering, and the
+	// watchdog only bounds a broken implementation's deadlock. A canceled waiter
+	// must never enter the transport, even if a transport ignores cancellation.
+	client := newAdminClient("http://gateway.invalid", "token", &http.Client{Transport: mutationTestTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == adminPrefix+"/hooks" {
+			secondDispatched.Store(true)
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		}
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, req)
+		return recorder.Result(), nil
+	})})
+	var first, second hookResource
+	first.client, second.client = client, client
+	var schemaResponse resource.SchemaResponse
+	first.Schema(ctx, resource.SchemaRequest{}, &schemaResponse)
+	makePlan := func(name string) (tfsdk.Plan, tfsdk.State) {
+		t.Helper()
+		model := hookModel{Name: types.StringValue(name), Kind: types.StringValue("tap"), Module: types.StringValue("observer"), Phase: hookPhaseValue(), Settings: types.StringValue(`{}`)}
+		plan := tfsdk.Plan{Schema: schemaResponse.Schema}
+		state := tfsdk.State{Schema: schemaResponse.Schema}
+		if diags := plan.Set(ctx, &model); diags.HasError() {
+			t.Fatal(diags)
+		}
+		if diags := state.Set(ctx, &model); diags.HasError() {
+			t.Fatal(diags)
+		}
+		return plan, state
+	}
+	firstPlan, firstState := makePlan("first")
+	secondPlan, secondState := makePlan("second")
+	watchdog := time.NewTimer(10 * time.Second)
+	defer watchdog.Stop()
+	await := func(ch <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-watchdog.C:
+			t.Fatal("operation did not make progress")
+		}
+	}
+	firstDone := make(chan struct{})
+	firstResponse := resource.UpdateResponse{State: firstState}
+	go func() {
+		defer close(firstDone)
+		first.Update(ctx, resource.UpdateRequest{Plan: firstPlan, State: firstState}, &firstResponse)
+	}()
+	await(firstRead)
+	waitCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	observed := &mutationWaitContext{Context: waitCtx, observed: make(chan struct{})}
+	secondDone := make(chan struct{})
+	secondResponse := resource.CreateResponse{State: secondState}
+	go func() {
+		defer close(secondDone)
+		second.Create(observed, resource.CreateRequest{Plan: secondPlan}, &secondResponse)
+	}()
+	await(observed.observed)
+	cancel()
+	await(secondDone)
+	if !secondResponse.Diagnostics.HasError() {
+		t.Error("canceled mutation must report an error")
+	}
+	if secondDispatched.Load() {
+		t.Error("second hook mutation reached transport while the first transaction was active")
+	}
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		result, err := client.do(ctx, http.MethodGet, "/info", nil)
+		if err != nil || result.StatusCode != http.StatusOK {
+			t.Errorf("independent read failed: response=%v error=%v", result, err)
+		}
+	}()
+	await(readDone)
+	release()
+	await(firstDone)
+	if firstResponse.Diagnostics.HasError() {
+		t.Fatalf("first update failed: %v", firstResponse.Diagnostics)
+	}
+}
