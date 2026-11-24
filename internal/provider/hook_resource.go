@@ -289,6 +289,12 @@ func (r *hookResource) Create(ctx context.Context, req resource.CreateRequest, r
 	}
 	body := registerHookReq{Name: plan.Name.ValueString(), Config: cfg}
 
+	if err := r.client.lockConfigMutation(ctx); err != nil {
+		resp.Diagnostics.AddError("Config mutation interrupted", err.Error())
+		return
+	}
+	defer r.client.unlockConfigMutation()
+
 	httpResp, err := r.client.do(ctx, http.MethodPost, hooksPath, body)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to register hook", err.Error())
@@ -374,6 +380,12 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	}
 	// PUT replaces the whole definition. Preserve the writable fields outside
 	// Terraform's attribute surface, using the same version for the replacement.
+	if err := r.client.lockConfigMutation(ctx); err != nil {
+		resp.Diagnostics.AddError("Config mutation interrupted", err.Error())
+		return
+	}
+	defer r.client.unlockConfigMutation()
+
 	current, err := r.client.do(ctx, http.MethodGet, hookPath(plan.Name.ValueString()), nil)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to read hook before update", err.Error())
@@ -466,6 +478,12 @@ func (r *hookResource) Delete(ctx context.Context, req resource.DeleteRequest, r
 	if resp.Diagnostics.HasError() {
 		return
 	}
+
+	if err := r.client.lockConfigMutation(ctx); err != nil {
+		resp.Diagnostics.AddError("Config mutation interrupted", err.Error())
+		return
+	}
+	defer r.client.unlockConfigMutation()
 
 	httpResp, err := r.client.do(ctx, http.MethodDelete, hookPath(state.Name.ValueString()), nil)
 	if err != nil {

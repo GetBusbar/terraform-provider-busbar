@@ -105,10 +105,26 @@ PYCONFIG
       BUSBAR_CONFIG="$state_dir/config.yaml" \
       "$gateway" > "$state_dir/busbar.log" 2>&1 &
     pid=$!
+    cleanup_failed_boot() {
+      boot_status=$?
+      trap - EXIT INT TERM HUP
+      # This disposable fixture must not outlive a failed initialization. KILL
+      # also bounds cleanup when the gateway ignores TERM.
+      kill -KILL "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      if [ "$(cat "$state_dir/pid" 2>/dev/null)" = "$pid" ]; then
+        rm -f "$state_dir/pid" || true
+      fi
+      exit "$boot_status"
+    }
+    trap cleanup_failed_boot EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
     echo "$pid" > "$state_dir/pid"
     ready=false
     for _ in $(seq 1 30); do
-      if curl -fsS http://localhost:8081/api/v1/admin/hooks/tfacc-fixture-proof \
+      if curl -fsS --max-time 2 http://localhost:8081/api/v1/admin/hooks/tfacc-fixture-proof \
         -H "$admin_header" > "$state_dir/hook.json"; then
         ready=true; break
       fi
@@ -119,7 +135,7 @@ PYCONFIG
       cat "$state_dir/busbar.log" >&2
       exit 1
     fi
-    curl -fsS http://localhost:8081/api/v1/admin/hooks/tfacc-fixture-proof/health \
+    curl -fsS --max-time 10 http://localhost:8081/api/v1/admin/hooks/tfacc-fixture-proof/health \
       -H "$admin_header" > "$state_dir/hook-health.json"
     python3 - "$state_dir/hook.json" "$state_dir/hook-health.json" "$module" <<'PY'
 import json
@@ -139,6 +155,7 @@ PY
     echo "BUSBAR_ADMIN_TOKEN=$admin_token" >> "${GITHUB_ENV:?GITHUB_ENV required}"
     echo "BUSBAR_TEST_CONFIG_FILE=$state_dir/config.yaml" >> "${GITHUB_ENV:?GITHUB_ENV required}"
     echo "BUSBAR_TEST_HOOK_MODULE=$module" >> "${GITHUB_ENV:?GITHUB_ENV required}"
+    trap - EXIT INT TERM HUP
     ;;
   *) echo "unknown mode: $mode" >&2; exit 1 ;;
 esac
