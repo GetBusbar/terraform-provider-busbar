@@ -172,7 +172,7 @@ func TestAdminRequestsUseBearerCredential(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer server.Close()
-	resp, err := newAdminClient(server.URL, "credential", server.Client()).do(context.Background(), http.MethodGet, "/info", nil, nil)
+	resp, err := newAdminClient(server.URL, "credential", server.Client()).do(context.Background(), http.MethodGet, "/info", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

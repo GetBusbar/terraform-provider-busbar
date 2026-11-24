@@ -53,10 +53,8 @@ type adminError struct {
 	} `json:"error"`
 }
 
-// do issues an admin request. path is the admin-relative path (e.g. "/keys"),
-// body is marshaled to JSON when non-nil, and header is any extra header (used
-// for If-Match); pass nil for none.
-func (c *adminClient) do(ctx context.Context, method, path string, body any, header map[string]string) (*adminResponse, error) {
+// do issues an admin request with an optional JSON body and an admin-relative path.
+func (c *adminClient) do(ctx context.Context, method, path string, body any) (*adminResponse, error) {
 	var reader io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -66,16 +64,17 @@ func (c *adminClient) do(ctx context.Context, method, path string, body any, hea
 		reader = bytes.NewReader(raw)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, reader)
+	return c.doJSON(ctx, method, path, reader)
+}
+
+func (c *adminClient) doJSON(ctx context.Context, method, path string, body io.Reader) (*adminResponse, error) {
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
 	if err != nil {
 		return nil, fmt.Errorf("building request: %w", err)
 	}
 	req.Header.Set("Authorization", c.authorization)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
-	}
-	for k, v := range header {
-		req.Header.Set(k, v)
 	}
 
 	resp, err := c.httpClient.Do(req)

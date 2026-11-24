@@ -124,7 +124,8 @@ func TestHookPhaseRequestsAndReadback(t *testing.T) {
 					_, _ = io.WriteString(w, `{"name":"observer","kind":"tap","transport":{"kind":"plugin","target":"observer"},"phase":`+tc.phaseJSON+`,"fires_at":`+tc.firesJSON+`}`)
 				}))
 				defer server.Close()
-				r := hookResource{client: newAdminClient(server.URL, "token", server.Client())}
+				var r hookResource
+				r.client = newAdminClient(server.URL, "token", server.Client())
 				var schemaResponse resource.SchemaResponse
 				r.Schema(ctx, resource.SchemaRequest{}, &schemaResponse)
 				plan := tfsdk.Plan{Schema: schemaResponse.Schema}

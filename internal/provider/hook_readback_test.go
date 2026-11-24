@@ -46,7 +46,8 @@ func TestHookFallbackFieldsReadback(t *testing.T) {
 				_, _ = io.WriteString(w, `{"name":"observer","kind":"gate","transport":{"kind":"plugin","target":"observer"},"phase":[],`+tc.fields+`}`)
 			}))
 			defer server.Close()
-			r := hookResource{client: newAdminClient(server.URL, "token", server.Client())}
+			var r hookResource
+			r.client = newAdminClient(server.URL, "token", server.Client())
 			state := tfsdk.State{Schema: schemaResponse.Schema}
 			// A refresh must replace prior values, including clearing a prior policy
 			// when the current response reports null or the default false.

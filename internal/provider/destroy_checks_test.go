@@ -29,7 +29,7 @@ func testAccCheckDestroyed(resourceType, collection, identity string, tombstones
 				return fmt.Errorf("destroy check has no resource identity")
 			}
 			checked = true
-			response, err := admin.do(context.Background(), http.MethodGet, "/"+collection+"/"+url.PathEscape(id), nil, nil)
+			response, err := admin.do(context.Background(), http.MethodGet, "/"+collection+"/"+url.PathEscape(id), nil)
 			if err != nil {
 				return err
 			}
