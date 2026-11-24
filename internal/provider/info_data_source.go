@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/http"
 
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -188,18 +189,9 @@ func (d *infoDataSource) Read(ctx context.Context, _ datasource.ReadRequest, res
 		startedAt = types.Int64Value(value)
 	}
 
-	authModules, diags := types.ListValueFrom(ctx, types.StringType, info.Build.AuthModules)
-	resp.Diagnostics.Append(diags...)
-	hookPlugins, diags := types.ListValueFrom(ctx, types.StringType, info.Build.HookPlugins)
-	resp.Diagnostics.Append(diags...)
-	codes := make([]string, 0, len(info.Warnings))
-	for _, warning := range info.Warnings {
-		codes = append(codes, warning.Code)
-	}
-	warningCodes, diags := types.ListValueFrom(ctx, types.StringType, codes)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
+	codes := make([]attr.Value, len(info.Warnings))
+	for i, warning := range info.Warnings {
+		codes[i] = types.StringValue(warning.Code)
 	}
 
 	state := infoModel{
@@ -210,15 +202,23 @@ func (d *infoDataSource) Read(ctx context.Context, _ datasource.ReadRequest, res
 		NodeID:           optString(info.NodeID),
 		DeploymentID:     optString(info.DeploymentID),
 		Incarnation:      optString(info.Incarnation),
-		AuthModules:      authModules,
-		HookPlugins:      hookPlugins,
+		AuthModules:      nullableStringList(info.Build.AuthModules),
+		HookPlugins:      nullableStringList(info.Build.HookPlugins),
 		WeightedFloor:    types.BoolValue(info.Build.WeightedFloor),
 		ValidatedCrypto:  types.BoolValue(info.Crypto.ValidatedMode),
 		CryptoValidation: optString(info.Crypto.Validation),
-		WarningCodes:     warningCodes,
+		WarningCodes:     types.ListValueMust(types.StringType, codes),
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+}
+
+// nullableStringList preserves omitted and explicitly empty wire lists.
+func nullableStringList(values []string) types.List {
+	if values == nil {
+		return types.ListNull(types.StringType)
+	}
+	return stringList(values)
 }
 
 // signedInt64 projects an unsigned wire integer into Terraform's Int64 range.

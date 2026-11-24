@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -326,7 +327,7 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 	disable := !plan.Enabled.IsNull() && !plan.Enabled.IsUnknown() && !plan.Enabled.ValueBool()
 
 	// Fold the metadata into state, then stamp the once-shown credentials.
-	applyKeyView(ctx, &plan, &view, resp.Diagnostics.AddError)
+	applyKeyView(&plan, &view, resp.Diagnostics.AddError)
 	plan.Token = optString(view.Token)
 	plan.IssuedPublicID = types.StringNull()
 	plan.IssuedSecret = types.StringNull()
@@ -349,7 +350,7 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 		if !ok {
 			return
 		}
-		applyKeyView(ctx, &plan, updated, resp.Diagnostics.AddError)
+		applyKeyView(&plan, updated, resp.Diagnostics.AddError)
 		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 	}
 }
@@ -390,7 +391,7 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 	}
 
 	// Refresh metadata only; the once-shown credentials are preserved as-is.
-	applyKeyView(ctx, &state, &view, resp.Diagnostics.AddError)
+	applyKeyView(&state, &view, resp.Diagnostics.AddError)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
@@ -445,7 +446,7 @@ func (r *virtualKeyResource) Update(ctx context.Context, req resource.UpdateRequ
 	plan.Token = state.Token
 	plan.IssuedPublicID = state.IssuedPublicID
 	plan.IssuedSecret = state.IssuedSecret
-	applyKeyView(ctx, &plan, view, resp.Diagnostics.AddError)
+	applyKeyView(&plan, view, resp.Diagnostics.AddError)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -500,7 +501,7 @@ func (r *virtualKeyResource) ImportState(ctx context.Context, req resource.Impor
 
 // applyKeyView folds a keyView's metadata into the model (leaving the
 // once-shown credentials alone).
-func applyKeyView(ctx context.Context, m *virtualKeyModel, v *keyView, addError func(string, string)) {
+func applyKeyView(m *virtualKeyModel, v *keyView, addError func(string, string)) {
 	m.ID = types.StringValue(v.ID)
 	m.Name = types.StringValue(v.Name)
 	// Deny by default: an omitted list is stored as an empty one. Both reach no
@@ -508,27 +509,17 @@ func applyKeyView(ctx context.Context, m *virtualKeyModel, v *keyView, addError 
 	if v.AllowedPools == nil || (len(v.AllowedPools) == 0 && (m.AllowedPools.IsNull() || m.AllowedPools.IsUnknown())) {
 		m.AllowedPools = types.ListNull(types.StringType)
 	} else {
-		pools, diags := types.ListValueFrom(ctx, types.StringType, v.AllowedPools)
-		if diags.HasError() {
-			for _, d := range diags.Errors() {
-				addError(d.Summary(), d.Detail())
-			}
-			return
-		}
-		m.AllowedPools = pools
+		m.AllowedPools = stringList(v.AllowedPools)
 	}
 	m.Group = optString(v.Group)
-	if len(v.Labels) == 0 && (m.Labels.IsNull() || m.Labels.IsUnknown()) {
+	if v.Labels == nil || (len(v.Labels) == 0 && (m.Labels.IsNull() || m.Labels.IsUnknown())) {
 		m.Labels = types.MapNull(types.StringType)
 	} else {
-		labels, diags := types.MapValueFrom(ctx, types.StringType, v.Labels)
-		if diags.HasError() {
-			for _, d := range diags.Errors() {
-				addError(d.Summary(), d.Detail())
-			}
-			return
+		labels := make(map[string]attr.Value, len(v.Labels))
+		for name, value := range v.Labels {
+			labels[name] = types.StringValue(value)
 		}
-		m.Labels = labels
+		m.Labels = types.MapValueMust(types.StringType, labels)
 	}
 	m.Enabled = types.BoolValue(v.Enabled)
 	m.State = types.StringValue(v.State)
