@@ -30,7 +30,8 @@ class AcceptanceFixtureTests(unittest.TestCase):
         self.env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}",
                         CARGO_TARGET_DIR=str(self.target), RUNNER_TEMP=str(self.root),
                         GITHUB_ENV=str(self.root / "env"), CALLS=str(self.root / "calls"),
-                        TF_ACC="1", BUSBAR_TEST_HOOK_MODULE="tfacc-gate")
+                        TF_ACC="1", BUSBAR_TEST_HOOK_MODULE="tfacc-gate",
+                        CHILD_PID_FILE=str(self.root / "child-pid"))
         self.executable(self.bin / "cargo", '''#!/usr/bin/env python3
 import json, os, pathlib, sys
 with open(os.environ["CALLS"], "a") as stream:
@@ -57,6 +58,7 @@ else:
 ''')
         self.executable(self.target / "release/busbar", '''#!/usr/bin/env bash
 if [ "${1:-}" = --generate-signing-key ]; then echo test-key; exit; fi
+echo "$$" > "$CHILD_PID_FILE"
 exec sleep 120
 ''')
 
@@ -120,8 +122,16 @@ print({json.dumps(health)!r} if any(arg.endswith("/health") for arg in sys.argv)
             try:
                 result = self.gateway("boot")
                 self.assertEqual(result.returncode, expected, result.stderr)
+                pid = int((self.root / "child-pid").read_text())
+                if expected:
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(pid, 0)
+                    self.assertFalse((self.state / "pid").exists())
+                else:
+                    self.assertEqual(int((self.state / "pid").read_text()), pid)
+                    os.kill(pid, 0)
             finally:
-                pid_file = self.state / "pid"
+                pid_file = self.root / "child-pid"
                 if pid_file.exists():
                     try:
                         os.kill(int(pid_file.read_text()), signal.SIGTERM)
