@@ -41,12 +41,15 @@ func hookPhaseValue(stages ...string) types.List {
 func TestHookPhaseRequestsAndReadback(t *testing.T) {
 	for _, method := range []string{http.MethodPost, http.MethodPut} {
 		for _, tc := range []struct {
-			name       string
-			phase      types.List
-			configJSON string
-			phaseJSON  string
-			firesJSON  string
-			wantPhase  types.List
+			name          string
+			phase         types.List
+			configJSON    string
+			phaseJSON     string
+			firesJSON     string
+			wantPhase     types.List
+			readPhaseJSON string
+			readFiresJSON string
+			wantReadPhase types.List
 		}{
 			{
 				name:       "configured",
@@ -55,6 +58,28 @@ func TestHookPhaseRequestsAndReadback(t *testing.T) {
 				phaseJSON:  `["response","request","response"]`,
 				firesJSON:  `["request","response"]`,
 				wantPhase:  hookPhaseValue("response", "request", "response"),
+			},
+			{
+				name:          "drift_to_different_phase",
+				phase:         hookPhaseValue("request"),
+				configJSON:    `{"kind":"tap","module":"observer","phase":["request"]}`,
+				phaseJSON:     `["request"]`,
+				firesJSON:     `["request"]`,
+				wantPhase:     hookPhaseValue("request"),
+				readPhaseJSON: `["response","candidate","response"]`,
+				readFiresJSON: `["candidate","response"]`,
+				wantReadPhase: hookPhaseValue("response", "candidate", "response"),
+			},
+			{
+				name:          "drift_to_empty_phase",
+				phase:         hookPhaseValue("response"),
+				configJSON:    `{"kind":"tap","module":"observer","phase":["response"]}`,
+				phaseJSON:     `["response"]`,
+				firesJSON:     `["response"]`,
+				wantPhase:     hookPhaseValue("response"),
+				readPhaseJSON: `[]`,
+				readFiresJSON: `["request","candidate","routing","response"]`,
+				wantReadPhase: hookPhaseValue(),
 			},
 			{
 				name:       "empty",
@@ -121,7 +146,11 @@ func TestHookPhaseRequestsAndReadback(t *testing.T) {
 					if calls == 1 && method == http.MethodPost {
 						w.WriteHeader(http.StatusCreated)
 					}
-					_, _ = io.WriteString(w, `{"name":"observer","kind":"tap","transport":{"kind":"plugin","target":"observer"},"phase":`+tc.phaseJSON+`,"fires_at":`+tc.firesJSON+`}`)
+					phaseJSON, firesJSON := tc.phaseJSON, tc.firesJSON
+					if calls > 1 && tc.readPhaseJSON != "" {
+						phaseJSON, firesJSON = tc.readPhaseJSON, tc.readFiresJSON
+					}
+					_, _ = io.WriteString(w, `{"name":"observer","kind":"tap","transport":{"kind":"plugin","target":"observer"},"phase":`+phaseJSON+`,"fires_at":`+firesJSON+`}`)
 				}))
 				defer server.Close()
 				var r hookResource
@@ -149,23 +178,27 @@ func TestHookPhaseRequestsAndReadback(t *testing.T) {
 					}
 					state = response.State
 				}
-				assertPhase := func(state tfsdk.State) {
+				assertPhase := func(state tfsdk.State, want types.List) {
 					t.Helper()
 					var model hookModel
 					if diagnostics := state.Get(ctx, &model); diagnostics.HasError() {
 						t.Fatal(diagnostics)
 					}
-					if !model.Phase.Equal(tc.wantPhase) {
-						t.Fatalf("phase = %s, want %s", model.Phase, tc.wantPhase)
+					if !model.Phase.Equal(want) {
+						t.Fatalf("phase = %s, want %s", model.Phase, want)
 					}
 				}
-				assertPhase(state)
+				assertPhase(state, tc.wantPhase)
 				readResponse := resource.ReadResponse{State: state}
 				r.Read(ctx, resource.ReadRequest{State: state}, &readResponse)
 				if readResponse.Diagnostics.HasError() {
 					t.Fatal(readResponse.Diagnostics)
 				}
-				assertPhase(readResponse.State)
+				wantReadPhase := tc.wantPhase
+				if tc.readPhaseJSON != "" {
+					wantReadPhase = tc.wantReadPhase
+				}
+				assertPhase(readResponse.State, wantReadPhase)
 				if calls != 2 {
 					t.Fatalf("HTTP requests = %d, want mutation + read", calls)
 				}
