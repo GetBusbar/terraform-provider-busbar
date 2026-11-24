@@ -110,6 +110,12 @@ func (r *configResource) apply(ctx context.Context, document string, diags *diag
 		return 0, false
 	}
 
+	if err := r.client.lockConfigMutation(ctx); err != nil {
+		diags.AddError("Config mutation interrupted", err.Error())
+		return 0, false
+	}
+	defer r.client.unlockConfigMutation()
+
 	httpResp, err := r.client.doJSON(ctx, http.MethodPost, "/config/apply", bytes.NewReader(payload))
 	if err != nil {
 		diags.AddError("Failed to apply config", err.Error())

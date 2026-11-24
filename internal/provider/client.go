@@ -27,17 +27,41 @@ type providerData struct {
 // sends the admin credential as Authorization: Bearer on every request (the only
 // scheme busbar 1.6.0 accepts), and returns the status and response body.
 type adminClient struct {
-	httpClient    *http.Client
-	baseURL       string // includes the admin API prefix
-	authorization string
+	httpClient     *http.Client
+	baseURL        string // includes the admin API prefix
+	authorization  string
+	configMutation chan struct{}
 }
 
 func newAdminClient(endpoint, token string, httpClient *http.Client) *adminClient {
 	return &adminClient{
-		httpClient:    httpClient,
-		baseURL:       strings.TrimRight(endpoint, "/") + adminPrefix,
-		authorization: "Bearer " + token,
+		httpClient:     httpClient,
+		baseURL:        strings.TrimRight(endpoint, "/") + adminPrefix,
+		authorization:  "Bearer " + token,
+		configMutation: make(chan struct{}, 1),
 	}
+}
+
+// lockConfigMutation serializes mutations of the gateway's shared config generation.
+// Reads and independent key-row mutations do not take this gate.
+func (c *adminClient) lockConfigMutation(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return adminRequestError(err)
+	}
+	select {
+	case <-ctx.Done():
+		return adminRequestError(ctx.Err())
+	case c.configMutation <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			c.unlockConfigMutation()
+			return adminRequestError(err)
+		}
+		return nil
+	}
+}
+
+func (c *adminClient) unlockConfigMutation() {
+	<-c.configMutation
 }
 
 // adminResponse holds the status, body, and ETag of an admin call.
