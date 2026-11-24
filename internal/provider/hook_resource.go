@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -16,6 +17,12 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
+const hooksPath = "/hooks"
+
+func hookPath(name string) string {
+	return hooksPath + "/" + url.PathEscape(name)
+}
+
 // Ensure the resource satisfies the framework interfaces.
 var (
 	_ resource.Resource                = (*hookResource)(nil)
@@ -26,7 +33,7 @@ var (
 // hookResource manages an installed signed hook plugin. Reads expose the module
 // through transport{kind,target} and redact settings values, which stay in state.
 type hookResource struct {
-	client *adminClient
+	managedResource
 }
 
 // NewHookResource is the resource factory registered on the provider.
@@ -202,21 +209,6 @@ func (r *hookResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 	}
 }
 
-func (r *hookResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
-	if req.ProviderData == nil {
-		return
-	}
-	data, ok := req.ProviderData.(*providerData)
-	if !ok {
-		resp.Diagnostics.AddError(
-			"Unexpected resource configure type",
-			fmt.Sprintf("Expected *providerData, got %T. This is a provider bug.", req.ProviderData),
-		)
-		return
-	}
-	r.client = data.Admin
-}
-
 // buildCfg projects the model onto the write-side HookCfg.
 func (r *hookResource) buildCfg(m *hookModel) (hookCfg, error) {
 	cfg := hookCfg{Kind: m.Kind.ValueString(), Module: m.Module.ValueString()}
@@ -269,7 +261,8 @@ func (r *hookResource) buildCfg(m *hookModel) (hookCfg, error) {
 	}
 	if !m.Settings.IsNull() && !m.Settings.IsUnknown() {
 		raw := json.RawMessage(m.Settings.ValueString())
-		if !json.Valid(raw) || len(raw) == 0 || rawFirstByte(raw) != '{' {
+		object := bytes.TrimLeft(raw, " \t\r\n")
+		if len(object) == 0 || object[0] != '{' || !json.Valid(object) {
 			return cfg, fmt.Errorf("settings must be a valid JSON object")
 		}
 		cfg.Settings = raw
@@ -291,7 +284,7 @@ func (r *hookResource) Create(ctx context.Context, req resource.CreateRequest, r
 	}
 	body := registerHookReq{Name: plan.Name.ValueString(), Config: cfg}
 
-	httpResp, err := r.client.do(ctx, http.MethodPost, "/hooks", body, nil)
+	httpResp, err := r.client.do(ctx, http.MethodPost, hooksPath, body)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to register hook", err.Error())
 		return
@@ -321,7 +314,7 @@ func (r *hookResource) Read(ctx context.Context, req resource.ReadRequest, resp 
 		return
 	}
 
-	httpResp, err := r.client.do(ctx, http.MethodGet, "/hooks/"+url.PathEscape(state.Name.ValueString()), nil, nil)
+	httpResp, err := r.client.do(ctx, http.MethodGet, hookPath(state.Name.ValueString()), nil)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to read hook", err.Error())
 		return
@@ -361,7 +354,7 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	}
 	body := putHookReq{Config: cfg}
 
-	httpResp, err := r.client.do(ctx, http.MethodPut, "/hooks/"+url.PathEscape(plan.Name.ValueString()), body, nil)
+	httpResp, err := r.client.do(ctx, http.MethodPut, hookPath(plan.Name.ValueString()), body)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to update hook", err.Error())
 		return
@@ -390,7 +383,7 @@ func (r *hookResource) Delete(ctx context.Context, req resource.DeleteRequest, r
 		return
 	}
 
-	httpResp, err := r.client.do(ctx, http.MethodDelete, "/hooks/"+url.PathEscape(state.Name.ValueString()), nil, nil)
+	httpResp, err := r.client.do(ctx, http.MethodDelete, hookPath(state.Name.ValueString()), nil)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to delete hook", err.Error())
 		return
@@ -476,13 +469,4 @@ func knownStrings(list types.List, name string) ([]string, error) {
 		values = append(values, value.ValueString())
 	}
 	return values, nil
-}
-
-func rawFirstByte(raw []byte) byte {
-	for _, b := range raw {
-		if b != ' ' && b != '\n' && b != '\r' && b != '\t' {
-			return b
-		}
-	}
-	return 0
 }

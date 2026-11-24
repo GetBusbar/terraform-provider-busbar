@@ -67,7 +67,8 @@ func TestKeyCreateSendsMintSpecAndCapturesIssuedCredential(t *testing.T) {
 	if diagnostics := plan.Set(ctx, &m); diagnostics.HasError() {
 		t.Fatal(diagnostics)
 	}
-	r := virtualKeyResource{client: newAdminClient(server.URL, "token", server.Client())}
+	var r virtualKeyResource
+	r.client = newAdminClient(server.URL, "token", server.Client())
 	response := resource.CreateResponse{State: tfsdk.State{Schema: schemaResp.Schema}}
 	r.Create(ctx, resource.CreateRequest{Plan: plan}, &response)
 	if response.Diagnostics.HasError() {
@@ -117,7 +118,8 @@ func TestKeyUpdatePatchesGroupBindingAndEnabled(t *testing.T) {
 		t.Fatal(diagnostics)
 	}
 
-	r := virtualKeyResource{client: newAdminClient(server.URL, "token", server.Client())}
+	var r virtualKeyResource
+	r.client = newAdminClient(server.URL, "token", server.Client())
 	response := resource.UpdateResponse{State: state}
 	r.Update(ctx, resource.UpdateRequest{Plan: plan, State: state}, &response)
 	if response.Diagnostics.HasError() {

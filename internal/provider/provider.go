@@ -126,8 +126,8 @@ func (p *busbarProvider) Configure(ctx context.Context, req provider.ConfigureRe
 	}
 
 	// Attribute value wins; fall back to the environment.
-	endpoint := firstNonEmpty(cfg.Endpoint.ValueString(), os.Getenv(envEndpoint))
-	token := firstNonEmpty(cfg.Token.ValueString(), os.Getenv(envToken))
+	endpoint := configuredOrEnv(cfg.Endpoint, envEndpoint)
+	token := configuredOrEnv(cfg.Token, envToken)
 
 	if endpoint == "" {
 		resp.Diagnostics.AddAttributeError(path.Root("endpoint"),
@@ -230,13 +230,32 @@ func buildHTTPClient(cfg busbarProviderModel) (*http.Client, error) {
 	return adminHTTPClient(transport), nil
 }
 
-func firstNonEmpty(a, b string) string {
-	if a != "" {
-		return a
+func configuredOrEnv(configured types.String, environment string) string {
+	if value := configured.ValueString(); value != "" {
+		return value
 	}
-	return b
+	return os.Getenv(environment)
 }
 
 func adminHTTPClient(transport http.RoundTripper) *http.Client {
 	return &http.Client{Transport: transport, Timeout: 60 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+type managedResource struct {
+	client *adminClient
+}
+
+func (r *managedResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
+	if req.ProviderData == nil {
+		return
+	}
+	data, ok := req.ProviderData.(*providerData)
+	if !ok {
+		resp.Diagnostics.AddError(
+			"Unexpected resource configure type",
+			fmt.Sprintf("Expected *providerData, got %T. This is a provider bug.", req.ProviderData),
+		)
+		return
+	}
+	r.client = data.Admin
 }

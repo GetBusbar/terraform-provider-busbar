@@ -156,7 +156,7 @@ func (d *infoDataSource) Configure(_ context.Context, req datasource.ConfigureRe
 }
 
 func (d *infoDataSource) Read(ctx context.Context, _ datasource.ReadRequest, resp *datasource.ReadResponse) {
-	httpResp, err := d.client.do(ctx, http.MethodGet, "/info", nil, nil)
+	httpResp, err := d.client.do(ctx, http.MethodGet, "/info", nil)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to read busbar info", err.Error())
 		return

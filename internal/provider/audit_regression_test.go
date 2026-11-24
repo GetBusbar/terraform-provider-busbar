@@ -35,7 +35,7 @@ func TestAdminRedirectDoesNotDiscloseToken(t *testing.T) {
 	if c.Timeout <= 0 {
 		t.Fatal("admin requests need a finite timeout")
 	}
-	resp, err := newAdminClient(source.URL, "credential", c).do(context.Background(), http.MethodGet, "/info", nil, nil)
+	resp, err := newAdminClient(source.URL, "credential", c).do(context.Background(), http.MethodGet, "/info", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +172,8 @@ func TestHookReadEscapesIdentity(t *testing.T) {
 		w.WriteHeader(http.StatusNotFound)
 	}))
 	defer server.Close()
-	r := hookResource{client: newAdminClient(server.URL, "token", server.Client())}
+	var r hookResource
+	r.client = newAdminClient(server.URL, "token", server.Client())
 	ctx := context.Background()
 	var schemaResp resource.SchemaResponse
 	r.Schema(ctx, resource.SchemaRequest{}, &schemaResp)
@@ -196,7 +197,8 @@ func TestConfigApplyRequiresAcknowledgement(t *testing.T) {
 		_, _ = w.Write([]byte(`{"applied":false,"config_version":7}`))
 	}))
 	defer server.Close()
-	r := configResource{client: newAdminClient(server.URL, "token", server.Client())}
+	var r configResource
+	r.client = newAdminClient(server.URL, "token", server.Client())
 	var diagnostics diag.Diagnostics
 	if _, ok := r.apply(context.Background(), `{"config":{}}`, &diagnostics); ok || !diagnostics.HasError() {
 		t.Fatal("unacknowledged apply succeeded")
@@ -221,23 +223,23 @@ func TestHookSettingsSensitive(t *testing.T) {
 func TestMintedCredentialsMustBePresent(t *testing.T) {
 	token := "bearer"
 	for _, v := range []keyView{{}, {Token: new(string)}} {
-		if validateMintedCredentials(&v, "") == nil {
+		if _, err := v.mintedCredential(""); err == nil {
 			t.Fatal("missing token accepted")
 		}
 	}
 	v := keyView{Token: &token}
-	if validateMintedCredentials(&v, "") != nil {
+	if _, err := v.mintedCredential(""); err != nil {
 		t.Fatal("ordinary bearer rejected")
 	}
-	if validateMintedCredentials(&v, "sigv4") == nil {
+	if _, err := v.mintedCredential("sigv4"); err == nil {
 		t.Fatal("missing issued credential accepted")
 	}
 	v.Issued = []issuedCredential{{Kind: "other", PublicID: "id", Secret: "private"}}
-	if validateMintedCredentials(&v, "sigv4") == nil {
+	if _, err := v.mintedCredential("sigv4"); err == nil {
 		t.Fatal("issued credential of another kind accepted")
 	}
 	v.Issued = append(v.Issued, issuedCredential{Kind: "sigv4", PublicID: "AKIA", Secret: "private"})
-	if err := validateMintedCredentials(&v, "sigv4"); err != nil {
+	if _, err := v.mintedCredential("sigv4"); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -263,7 +265,8 @@ func TestIncompleteMintReportsErrorAndRetainsCleanupID(t *testing.T) {
 		_, _ = w.Write([]byte(`{"id":"vk_created","name":"key","allowed_pools":[],"group":null,"labels":{},"state":"active","created_at":1,"expires_at":2,"enabled":true}`))
 	}))
 	defer server.Close()
-	r := virtualKeyResource{client: newAdminClient(server.URL, "token", server.Client())}
+	var r virtualKeyResource
+	r.client = newAdminClient(server.URL, "token", server.Client())
 	ctx := context.Background()
 	var schemaResp resource.SchemaResponse
 	r.Schema(ctx, resource.SchemaRequest{}, &schemaResp)
@@ -319,7 +322,7 @@ func TestMalformedHTTPStatusDoesNotLeakPeerText(t *testing.T) {
 		_, _ = io.WriteString(connection, "private-response-value\r\n\r\n")
 	}))
 	defer server.Close()
-	_, err := newAdminClient(server.URL, "credential", server.Client()).do(context.Background(), http.MethodGet, "/info", nil, nil)
+	_, err := newAdminClient(server.URL, "credential", server.Client()).do(context.Background(), http.MethodGet, "/info", nil)
 	if err == nil || strings.Contains(err.Error(), "private-response-value") {
 		t.Fatalf("unsafe request error: %v", err)
 	}
@@ -337,7 +340,8 @@ func TestConfigUpdateSendsPlannedDocument(t *testing.T) {
 		_, _ = w.Write([]byte(`{"applied":true,"config_version":42}`))
 	}))
 	defer server.Close()
-	r := configResource{client: newAdminClient(server.URL, "token", server.Client())}
+	var r configResource
+	r.client = newAdminClient(server.URL, "token", server.Client())
 	ctx := context.Background()
 	var schemaResp resource.SchemaResponse
 	r.Schema(ctx, resource.SchemaRequest{}, &schemaResp)
@@ -390,7 +394,8 @@ func TestHookDeleteIdempotent(t *testing.T) {
 				w.WriteHeader(tc.status)
 			}))
 			defer server.Close()
-			r := hookResource{client: newAdminClient(server.URL, "token", server.Client())}
+			var r hookResource
+			r.client = newAdminClient(server.URL, "token", server.Client())
 			ctx := context.Background()
 			var schemaResp resource.SchemaResponse
 			r.Schema(ctx, resource.SchemaRequest{}, &schemaResp)
@@ -437,7 +442,8 @@ func TestVirtualKeyDeleteIdempotent(t *testing.T) {
 				w.WriteHeader(tc.status)
 			}))
 			defer server.Close()
-			r := virtualKeyResource{client: newAdminClient(server.URL, "token", server.Client())}
+			var r virtualKeyResource
+			r.client = newAdminClient(server.URL, "token", server.Client())
 			ctx := context.Background()
 			var schemaResp resource.SchemaResponse
 			r.Schema(ctx, resource.SchemaRequest{}, &schemaResp)
@@ -469,7 +475,8 @@ func TestConfigReadRefreshesVersion(t *testing.T) {
 		_, _ = w.Write([]byte(`{"version":42}`))
 	}))
 	defer server.Close()
-	r := configResource{client: newAdminClient(server.URL, "token", server.Client())}
+	var r configResource
+	r.client = newAdminClient(server.URL, "token", server.Client())
 	ctx := context.Background()
 	var schemaResp resource.SchemaResponse
 	r.Schema(ctx, resource.SchemaRequest{}, &schemaResp)
@@ -507,7 +514,8 @@ func TestKeyReadRemovesTombstone(t *testing.T) {
 		_, _ = w.Write([]byte(`{"id":"vk_deleted","name":"key","state":"tombstoned","enabled":false}`))
 	}))
 	defer server.Close()
-	r := virtualKeyResource{client: newAdminClient(server.URL, "token", server.Client())}
+	var r virtualKeyResource
+	r.client = newAdminClient(server.URL, "token", server.Client())
 	ctx := context.Background()
 	var schemaResp resource.SchemaResponse
 	r.Schema(ctx, resource.SchemaRequest{}, &schemaResp)

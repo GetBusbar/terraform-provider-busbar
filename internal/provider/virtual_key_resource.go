@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -20,6 +19,12 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
+const virtualKeysPath = "/keys"
+
+func virtualKeyPath(id string) string {
+	return virtualKeysPath + "/" + url.PathEscape(id)
+}
+
 // Ensure the resource satisfies the framework interfaces.
 var (
 	_ resource.Resource                   = (*virtualKeyResource)(nil)
@@ -34,7 +39,7 @@ var (
 // GET /keys/{id} refreshes its metadata, PATCH /keys/{id} changes its group
 // binding and enabled flag in place, and DELETE /keys/{id} deletes it.
 type virtualKeyResource struct {
-	client *adminClient
+	managedResource
 }
 
 // NewVirtualKeyResource is the resource factory registered on the provider.
@@ -76,19 +81,9 @@ type createKeyReq struct {
 // updateKeyReq is the PATCH /keys/{id} body (busbar UpdateKeyReq). Absent
 // members are left unchanged.
 type updateKeyReq struct {
-	Enabled *bool            `json:"enabled,omitempty"`
-	Group   *keyGroupBinding `json:"group,omitempty"`
-}
-
-// keyGroupBinding is the three-state PATCH group member: present with a name
-// rebinds the key, present as null unbinds it (the field is omitted when the
-// binding is unchanged).
-type keyGroupBinding struct {
-	name *string
-}
-
-func (b keyGroupBinding) MarshalJSON() ([]byte, error) {
-	return json.Marshal(b.name)
+	Enabled *bool `json:"enabled,omitempty"`
+	// A nil outer pointer omits group. A nil inner pointer explicitly unbinds it.
+	Group **string `json:"group,omitempty"`
 }
 
 // keyView is the GET/PATCH metadata response (busbar KeyView) plus the
@@ -232,21 +227,6 @@ func (r *virtualKeyResource) Schema(_ context.Context, _ resource.SchemaRequest,
 	}
 }
 
-func (r *virtualKeyResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
-	if req.ProviderData == nil {
-		return
-	}
-	data, ok := req.ProviderData.(*providerData)
-	if !ok {
-		resp.Diagnostics.AddError(
-			"Unexpected resource configure type",
-			fmt.Sprintf("Expected *providerData, got %T. This is a provider bug.", req.ProviderData),
-		)
-		return
-	}
-	r.client = data.Admin
-}
-
 // ValidateConfig refuses an expiry stated both ways before any remote mutation.
 func (r *virtualKeyResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
 	var cfg virtualKeyModel
@@ -300,7 +280,7 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 		body.Issue = []string{issue}
 	}
 
-	httpResp, err := r.client.do(ctx, http.MethodPost, "/keys", body, nil)
+	httpResp, err := r.client.do(ctx, http.MethodPost, virtualKeysPath, body)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to create virtual key", err.Error())
 		return
@@ -331,11 +311,12 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 	plan.Token = optString(view.Token)
 	plan.IssuedPublicID = types.StringNull()
 	plan.IssuedSecret = types.StringNull()
-	if credential := issuedOfKind(view.Issued, issue); credential != nil {
+	credential, err := view.mintedCredential(issue)
+	if credential != nil {
 		plan.IssuedPublicID = types.StringValue(credential.PublicID)
 		plan.IssuedSecret = types.StringValue(credential.Secret)
 	}
-	if err := validateMintedCredentials(&view, issue); err != nil {
+	if err != nil {
 		resp.Diagnostics.AddError("Incomplete virtual key create response", err.Error())
 	}
 	// Keep the returned ID even on an incomplete response so Terraform can clean up the minted key.
@@ -362,7 +343,7 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 		return
 	}
 
-	httpResp, err := r.client.do(ctx, http.MethodGet, "/keys/"+url.PathEscape(state.ID.ValueString()), nil, nil)
+	httpResp, err := r.client.do(ctx, http.MethodGet, virtualKeyPath(state.ID.ValueString()), nil)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to read virtual key", err.Error())
 		return
@@ -405,25 +386,23 @@ func (r *virtualKeyResource) Update(ctx context.Context, req resource.UpdateRequ
 
 	// Only group and enabled change in place; everything else replaces the key.
 	var body updateKeyReq
-	changed := false
 	if !plan.Group.IsUnknown() && !plan.Group.Equal(state.Group) {
-		body.Group = &keyGroupBinding{name: plan.Group.ValueStringPointer()}
-		changed = true
+		group := plan.Group.ValueStringPointer()
+		body.Group = &group
 	}
 	if !plan.Enabled.IsNull() && !plan.Enabled.IsUnknown() && !plan.Enabled.Equal(state.Enabled) {
 		body.Enabled = plan.Enabled.ValueBoolPointer()
-		changed = true
 	}
 
 	var view *keyView
-	if changed {
+	if body.Group != nil || body.Enabled != nil {
 		updated, ok := r.patch(ctx, state.ID.ValueString(), body, resp.Diagnostics.AddError)
 		if !ok {
 			return
 		}
 		view = updated
 	} else {
-		httpResp, err := r.client.do(ctx, http.MethodGet, "/keys/"+url.PathEscape(state.ID.ValueString()), nil, nil)
+		httpResp, err := r.client.do(ctx, http.MethodGet, virtualKeyPath(state.ID.ValueString()), nil)
 		if err != nil {
 			resp.Diagnostics.AddError("Failed to re-read virtual key after update", err.Error())
 			return
@@ -452,7 +431,7 @@ func (r *virtualKeyResource) Update(ctx context.Context, req resource.UpdateRequ
 
 // patch sends PATCH /keys/{id} and returns the updated key metadata.
 func (r *virtualKeyResource) patch(ctx context.Context, id string, body updateKeyReq, addError func(string, string)) (*keyView, bool) {
-	httpResp, err := r.client.do(ctx, http.MethodPatch, "/keys/"+url.PathEscape(id), body, nil)
+	httpResp, err := r.client.do(ctx, http.MethodPatch, virtualKeyPath(id), body)
 	if err != nil {
 		addError("Failed to update virtual key", err.Error())
 		return nil, false
@@ -479,7 +458,7 @@ func (r *virtualKeyResource) Delete(ctx context.Context, req resource.DeleteRequ
 		return
 	}
 
-	httpResp, err := r.client.do(ctx, http.MethodDelete, "/keys/"+url.PathEscape(state.ID.ValueString()), nil, nil)
+	httpResp, err := r.client.do(ctx, http.MethodDelete, virtualKeyPath(state.ID.ValueString()), nil)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to delete virtual key", err.Error())
 		return
@@ -560,18 +539,17 @@ func issuedOfKind(issued []issuedCredential, kind string) *issuedCredential {
 	return nil
 }
 
-// validateMintedCredentials checks the once-only credentials a mint must carry.
-func validateMintedCredentials(v *keyView, issue string) error {
+// mintedCredential returns the requested credential, including partial values
+// that Terraform must retain when the gateway returns an incomplete response.
+func (v *keyView) mintedCredential(issue string) (*issuedCredential, error) {
+	credential := issuedOfKind(v.Issued, issue)
 	if v.Token == nil || *v.Token == "" {
-		return fmt.Errorf("the gateway omitted the once-only signed token; the key cannot be used")
+		return credential, fmt.Errorf("the gateway omitted the once-only signed token; the key cannot be used")
 	}
-	if issue != "" {
-		credential := issuedOfKind(v.Issued, issue)
-		if credential == nil || credential.PublicID == "" || credential.Secret == "" {
-			return fmt.Errorf("the gateway omitted the requested once-only %s credential", issue)
-		}
+	if issue != "" && (credential == nil || credential.PublicID == "" || credential.Secret == "") {
+		return credential, fmt.Errorf("the gateway omitted the requested once-only %s credential", issue)
 	}
-	return nil
+	return credential, nil
 }
 
 // virtualKeyModelV0 is busbar_virtual_key state written by the 1.5 provider

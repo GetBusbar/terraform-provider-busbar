@@ -1,16 +1,19 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
@@ -37,7 +40,7 @@ const configSingletonID = "config"
 // next apply/reload/restart). config_version is process-local and resets to 0 on
 // a gateway restart.
 type configResource struct {
-	client *adminClient
+	managedResource
 }
 
 // NewConfigResource is the resource factory registered on the provider.
@@ -98,32 +101,15 @@ func (r *configResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 	}
 }
 
-func (r *configResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
-	if req.ProviderData == nil {
-		return
-	}
-	data, ok := req.ProviderData.(*providerData)
-	if !ok {
-		resp.Diagnostics.AddError(
-			"Unexpected resource configure type",
-			fmt.Sprintf("Expected *providerData, got %T. This is a provider bug.", req.ProviderData),
-		)
-		return
-	}
-	r.client = data.Admin
-}
-
 // apply POSTs the document to /config/apply and returns the new config_version.
-func (r *configResource) apply(ctx context.Context, document string, diags interface {
-	AddError(string, string)
-}) (int64, bool) {
-	var payload json.RawMessage = json.RawMessage(document)
-	if !json.Valid(payload) {
+func (r *configResource) apply(ctx context.Context, document string, diags *diag.Diagnostics) (int64, bool) {
+	payload, err := json.Marshal(json.RawMessage(document))
+	if err != nil {
 		diags.AddError("Invalid config document", "document must be valid JSON")
 		return 0, false
 	}
 
-	httpResp, err := r.client.do(ctx, http.MethodPost, "/config/apply", payload, nil)
+	httpResp, err := r.client.doJSON(ctx, http.MethodPost, "/config/apply", bytes.NewReader(payload))
 	if err != nil {
 		diags.AddError("Failed to apply config", err.Error())
 		return 0, false
@@ -149,19 +135,23 @@ func (r *configResource) apply(ctx context.Context, document string, diags inter
 }
 
 func (r *configResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
-	var plan configModel
-	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
-	if resp.Diagnostics.HasError() {
+	r.applyPlan(ctx, req.Plan, &resp.State, &resp.Diagnostics)
+}
+
+func (r *configResource) applyPlan(ctx context.Context, plan tfsdk.Plan, state *tfsdk.State, diags *diag.Diagnostics) {
+	var model configModel
+	diags.Append(plan.Get(ctx, &model)...)
+	if diags.HasError() {
 		return
 	}
 
-	version, ok := r.apply(ctx, plan.Document.ValueString(), &resp.Diagnostics)
+	version, ok := r.apply(ctx, model.Document.ValueString(), diags)
 	if !ok {
 		return
 	}
-	plan.ID = types.StringValue(configSingletonID)
-	plan.ConfigVersion = types.Int64Value(version)
-	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	model.ID = types.StringValue(configSingletonID)
+	model.ConfigVersion = types.Int64Value(version)
+	diags.Append(state.Set(ctx, &model)...)
 }
 
 func (r *configResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -174,7 +164,7 @@ func (r *configResource) Read(ctx context.Context, req resource.ReadRequest, res
 	// The apply document is the operator's desired input, which the gateway does
 	// not round-trip (GET /config is a redacted projection), so keep `document`
 	// as-is and refresh only config_version — the observable effect of an apply.
-	httpResp, err := r.client.do(ctx, http.MethodGet, "/config", nil, nil)
+	httpResp, err := r.client.do(ctx, http.MethodGet, "/config", nil)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to read config", err.Error())
 		return
@@ -200,19 +190,7 @@ func (r *configResource) Read(ctx context.Context, req resource.ReadRequest, res
 }
 
 func (r *configResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	var plan configModel
-	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-
-	version, ok := r.apply(ctx, plan.Document.ValueString(), &resp.Diagnostics)
-	if !ok {
-		return
-	}
-	plan.ID = types.StringValue(configSingletonID)
-	plan.ConfigVersion = types.Int64Value(version)
-	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	r.applyPlan(ctx, req.Plan, &resp.State, &resp.Diagnostics)
 }
 
 // Delete is a documented no-op: busbar has no "unapply". The running config stays
