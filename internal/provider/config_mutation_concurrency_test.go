@@ -39,7 +39,7 @@ func TestConfigMutationWaitCancellationDoesNotBlockReads(t *testing.T) {
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
 	defer release()
-	var secondDispatched atomic.Bool
+	var secondDispatched, deletionDispatched atomic.Bool
 	handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		switch {
 		case req.URL.Path == adminPrefix+"/hooks/first" && req.Method == http.MethodGet:
@@ -52,6 +52,9 @@ func TestConfigMutationWaitCancellationDoesNotBlockReads(t *testing.T) {
 				t.Error("update lost its read ETag")
 			}
 			_, _ = io.WriteString(w, `{"name":"first","kind":"tap","transport":{"kind":"plugin","target":"observer"},"phase":[]}`)
+		case req.URL.Path == adminPrefix+"/hooks/first" && req.Method == http.MethodDelete:
+			deletionDispatched.Store(true)
+			w.WriteHeader(http.StatusNoContent)
 		case req.URL.Path == adminPrefix+"/info" && req.Method == http.MethodGet:
 			_, _ = io.WriteString(w, `{}`)
 		default:
@@ -139,5 +142,15 @@ func TestConfigMutationWaitCancellationDoesNotBlockReads(t *testing.T) {
 	await(firstDone)
 	if firstResponse.Diagnostics.HasError() {
 		t.Fatalf("first update failed: %v", firstResponse.Diagnostics)
+	}
+
+	// A mutation after the transaction must be admitted even though an earlier
+	// waiter canceled. A deadline keeps a leaked gate from hanging the suite.
+	followCtx, stop := context.WithTimeout(ctx, 10*time.Second)
+	defer stop()
+	var deleted resource.DeleteResponse
+	first.Delete(followCtx, resource.DeleteRequest{State: firstResponse.State}, &deleted)
+	if deleted.Diagnostics.HasError() || !deletionDispatched.Load() {
+		t.Fatalf("subsequent hook mutation failed: %v", deleted.Diagnostics)
 	}
 }
