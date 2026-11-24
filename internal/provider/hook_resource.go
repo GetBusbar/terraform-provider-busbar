@@ -72,6 +72,8 @@ type hookCfg struct {
 	User      *string         `json:"user,omitempty"`
 	Priority  *int64          `json:"priority,omitempty"`
 	Phase     *[]string       `json:"phase,omitempty"`
+	Groups    *[]string       `json:"groups,omitempty"`
+	Signals   *[]string       `json:"signals,omitempty"`
 	OnEmpty   *string         `json:"on_empty,omitempty"`
 	Settings  json.RawMessage `json:"settings,omitempty"`
 	Global    *bool           `json:"global,omitempty"`
@@ -93,18 +95,21 @@ type putHookReq struct {
 // settings bag is projected as key names only (settings_keys), so settings
 // values are never read back.
 type hookView struct {
-	Name      string        `json:"name"`
-	Kind      string        `json:"kind"`
-	Transport hookTransport `json:"transport"`
-	Prompt    string        `json:"prompt"`
-	User      string        `json:"user"`
-	Priority  int64         `json:"priority"`
-	Phase     []string      `json:"phase"`
-	OnError   string        `json:"on_error"`
-	OnEmpty   *string       `json:"on_empty"`
-	Default   bool          `json:"default"`
-	TimeoutMS int64         `json:"timeout_ms"`
-	Global    bool          `json:"global"`
+	Name         string        `json:"name"`
+	Kind         string        `json:"kind"`
+	Transport    hookTransport `json:"transport"`
+	Prompt       string        `json:"prompt"`
+	User         string        `json:"user"`
+	Priority     int64         `json:"priority"`
+	Phase        []string      `json:"phase"`
+	OnError      string        `json:"on_error"`
+	OnEmpty      *string       `json:"on_empty"`
+	Default      bool          `json:"default"`
+	TimeoutMS    int64         `json:"timeout_ms"`
+	Global       bool          `json:"global"`
+	Groups       []string      `json:"groups"`
+	Signals      []string      `json:"signals"`
+	SettingsKeys []string      `json:"settings_keys"`
 }
 
 type hookTransport struct {
@@ -346,15 +351,78 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	// Configuration distinguishes an omitted computed value from an expression
+	// that is still unknown. Never replace a definition using the latter.
+	omittedSettings := plan.Settings.IsNull() || plan.Settings.IsUnknown()
+	if !req.Config.Raw.IsNull() {
+		var configured types.String
+		resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("settings"), &configured)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		if configured.IsUnknown() {
+			resp.Diagnostics.AddError("Unknown hook settings", "Hook settings must be known before replacing the definition.")
+			return
+		}
+		omittedSettings = configured.IsNull()
+	}
 
 	cfg, err := r.buildCfg(&plan)
 	if err != nil {
 		resp.Diagnostics.AddError("Invalid hook configuration", err.Error())
 		return
 	}
+	// PUT replaces the whole definition. Preserve the writable fields outside
+	// Terraform's attribute surface, using the same version for the replacement.
+	current, err := r.client.do(ctx, http.MethodGet, hookPath(plan.Name.ValueString()), nil)
+	if err != nil {
+		resp.Diagnostics.AddError("Failed to read hook before update", err.Error())
+		return
+	}
+	if current.StatusCode != http.StatusOK {
+		resp.Diagnostics.AddError("Failed to read hook before update", fmt.Sprintf("GET /api/v1/admin/hooks returned %d: %s", current.StatusCode, current.errorMessage()))
+		return
+	}
+	var existing hookView
+	if err := current.decode(&existing); err != nil {
+		resp.Diagnostics.AddError("Failed to decode hook before update", err.Error())
+		return
+	}
+	if existing.Name != plan.Name.ValueString() || existing.Groups == nil || existing.Signals == nil || existing.SettingsKeys == nil {
+		resp.Diagnostics.AddError("Incomplete hook read before update", "The gateway must return the matching hook name, groups, signals, and settings_keys before its definition can be safely replaced.")
+		return
+	}
+	if omittedSettings {
+		var prior types.String
+		if !req.State.Raw.IsNull() {
+			resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("settings"), &prior)...)
+			if resp.Diagnostics.HasError() {
+				return
+			}
+		}
+		if !prior.IsNull() && !prior.IsUnknown() {
+			if !hookSettingsKeysMatch(prior.ValueString(), existing.SettingsKeys) {
+				resp.Diagnostics.AddError("Hook settings cannot be preserved", "The stored settings do not match the gateway's current settings keys. Configure the complete settings object explicitly before updating this hook.")
+				return
+			}
+			cfg.Settings = json.RawMessage(prior.ValueString())
+			plan.Settings = prior
+		} else if len(existing.SettingsKeys) != 0 {
+			resp.Diagnostics.AddError("Hook settings cannot be recovered", "The gateway redacts settings values. Configure the complete settings object explicitly before updating this hook.")
+			return
+		} else {
+			cfg.Settings = nil
+			plan.Settings = types.StringValue("{}")
+		}
+	} else if plan.Settings.IsNull() || plan.Settings.IsUnknown() {
+		resp.Diagnostics.AddError("Unknown hook settings", "Hook settings must be known before replacing the definition.")
+		return
+	}
+	cfg.Groups = &existing.Groups
+	cfg.Signals = &existing.Signals
 	body := putHookReq{Config: cfg}
 
-	httpResp, err := r.client.do(ctx, http.MethodPut, hookPath(plan.Name.ValueString()), body)
+	httpResp, err := r.client.doIfMatch(ctx, http.MethodPut, hookPath(plan.Name.ValueString()), body, current.ETag)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to update hook", err.Error())
 		return
@@ -374,6 +442,22 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	}
 	applyHookView(&plan, &view)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+// The read projection exposes names only. Exact key agreement is required before
+// reusing stored values; it cannot establish whether remote values also changed.
+func hookSettingsKeysMatch(document string, keys []string) bool {
+	var settings map[string]json.RawMessage
+	if json.Unmarshal([]byte(document), &settings) != nil || settings == nil || len(settings) != len(keys) {
+		return false
+	}
+	for _, key := range keys {
+		if _, exists := settings[key]; !exists {
+			return false
+		}
+		delete(settings, key)
+	}
+	return true
 }
 
 func (r *hookResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -433,13 +517,9 @@ func applyHookView(m *hookModel, v *hookView) {
 	m.Prompt = types.StringValue(v.Prompt)
 	m.User = types.StringValue(v.User)
 	m.Priority = types.Int64Value(v.Priority)
-	// Phase is Optional+Computed: preserve the configured list when it is already
-	// set so that a semantically equivalent server response (e.g. expanded default
-	// stages for an empty configured list) does not cause an inconsistent-result
-	// error. Only populate from the server when the model has no prior value.
-	if m.Phase.IsNull() || m.Phase.IsUnknown() {
-		m.Phase = stringList(v.Phase)
-	}
+	// Phase is the canonical configured list; only fires_at expands defaults or
+	// normalizes the effective stage set. Refresh it to expose remote drift.
+	m.Phase = stringList(v.Phase)
 	m.Global = types.BoolValue(v.Global)
 	// The gateway projects settings as key names only: keep the configured
 	// write-only bag, and record the server default {} when none was configured.
