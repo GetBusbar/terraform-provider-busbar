@@ -25,28 +25,25 @@ type providerData struct {
 
 // adminClient is a minimal admin-API HTTP client: it prefixes the admin path,
 // sends the admin credential as Authorization: Bearer on every request (the only
-// scheme busbar 1.6.0 accepts), and returns the raw status, body and ETag.
+// scheme busbar 1.6.0 accepts), and returns the status and response body.
 type adminClient struct {
-	httpClient *http.Client
-	baseURL    string // endpoint with any trailing slash trimmed
-	token      string
+	httpClient    *http.Client
+	baseURL       string // includes the admin API prefix
+	authorization string
 }
 
 func newAdminClient(endpoint, token string, httpClient *http.Client) *adminClient {
 	return &adminClient{
-		httpClient: httpClient,
-		baseURL:    strings.TrimRight(endpoint, "/"),
-		token:      token,
+		httpClient:    httpClient,
+		baseURL:       strings.TrimRight(endpoint, "/") + adminPrefix,
+		authorization: "Bearer " + token,
 	}
 }
 
-// adminResponse is the decoded result of an admin call: the raw status, the
-// response body, and the parsed ETag (the config-plane version token, present on
-// hook/config mutations and reads). Callers branch on StatusCode.
+// adminResponse holds the status and body of an admin call.
 type adminResponse struct {
 	StatusCode int
 	Body       []byte
-	ETag       string // unquoted ETag value, e.g. "42" -> "42"; empty when absent
 }
 
 // adminError is the frozen v1 admin error envelope {"error":{"code,message}}.
@@ -69,11 +66,11 @@ func (c *adminClient) do(ctx context.Context, method, path string, body any, hea
 		reader = bytes.NewReader(raw)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+adminPrefix+path, reader)
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, reader)
 	if err != nil {
 		return nil, fmt.Errorf("building request: %w", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("Authorization", c.authorization)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -95,7 +92,6 @@ func (c *adminClient) do(ctx context.Context, method, path string, body any, hea
 	return &adminResponse{
 		StatusCode: resp.StatusCode,
 		Body:       raw,
-		ETag:       strings.Trim(resp.Header.Get("ETag"), `"`),
 	}, nil
 }
 

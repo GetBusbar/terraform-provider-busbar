@@ -91,18 +91,18 @@ func TestKeyPoolsAndSignedTokenContract(t *testing.T) {
 	// A configured empty allowlist reads back as the same empty list.
 	m := nullKeyModel("vk_1")
 	m.AllowedPools = types.ListValueMust(types.StringType, nil)
-	applyKeyView(context.Background(), &m, &view, func(a, b string) { t.Fatal(a, b) })
+	applyKeyView(&m, &view, func(a, b string) { t.Fatal(a, b) })
 	if m.AllowedPools.IsNull() || len(m.AllowedPools.Elements()) != 0 {
 		t.Fatal("configured empty allowlist changed")
 	}
 	// Deny by default: an omitted allowlist is stored as [] and stays omitted.
 	m = nullKeyModel("vk_1")
-	applyKeyView(context.Background(), &m, &view, func(a, b string) { t.Fatal(a, b) })
+	applyKeyView(&m, &view, func(a, b string) { t.Fatal(a, b) })
 	if !m.AllowedPools.IsNull() {
 		t.Fatal("omitted allowlist read back as a configured list")
 	}
 	view.AllowedPools = []string{"*"}
-	applyKeyView(context.Background(), &m, &view, func(a, b string) { t.Fatal(a, b) })
+	applyKeyView(&m, &view, func(a, b string) { t.Fatal(a, b) })
 	if len(m.AllowedPools.Elements()) != 1 {
 		t.Fatal("a server-side grant was hidden")
 	}

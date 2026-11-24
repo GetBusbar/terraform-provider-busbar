@@ -242,8 +242,9 @@ func (r *hookResource) buildCfg(m *hookModel) (hookCfg, error) {
 		cfg.Priority = m.Priority.ValueInt64Pointer()
 	}
 	if !m.Phase.IsNull() && !m.Phase.IsUnknown() {
-		phase := make([]string, 0, len(m.Phase.Elements()))
-		for _, element := range m.Phase.Elements() {
+		elements := m.Phase.Elements()
+		phase := make([]string, 0, len(elements))
+		for _, element := range elements {
 			stage, ok := element.(types.String)
 			if !ok || stage.IsNull() || stage.IsUnknown() {
 				return cfg, fmt.Errorf("phase must contain known, non-null stage names")
@@ -465,8 +466,9 @@ func stringList(values []string) types.List {
 
 // knownStrings extracts a list attribute whose elements must all be known strings.
 func knownStrings(list types.List, name string) ([]string, error) {
-	values := make([]string, 0, len(list.Elements()))
-	for _, element := range list.Elements() {
+	elements := list.Elements()
+	values := make([]string, 0, len(elements))
+	for _, element := range elements {
 		value, ok := element.(types.String)
 		if !ok || value.IsNull() || value.IsUnknown() {
 			return nil, fmt.Errorf("%s must contain known, non-null strings", name)
