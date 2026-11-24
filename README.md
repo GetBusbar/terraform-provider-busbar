@@ -113,16 +113,18 @@ config and hook tests bump the gateway's `config_version`.
 
 ## Publishing to the Terraform Registry
 
-`terraform-registry-manifest.json` (protocol 6.0), `.goreleaser.yml`, and the
-release workflow are in place. To publish under `registry.terraform.io/GetBusbar/busbar`:
+The `dev` branch contains the Registry manifest and GoReleaser configuration.
+Publishing requires running GoReleaser from a tagged checkout in a release
+environment with credentials for the GitHub repository:
 
-1. Create the GitHub repo `GetBusbar/terraform-provider-busbar` and push.
-2. Generate a GPG signing key; add `GPG_PRIVATE_KEY` (ASCII-armored) and, if the key
-   has one, `PASSPHRASE` as repository secrets. The release workflow exports the key
-   fingerprint to `GPG_FINGERPRINT` for GoReleaser.
-3. Register the provider on registry.terraform.io (add the GPG public key there).
-4. Push a `vX.Y.Z` tag — the release workflow runs GoReleaser and the registry ingests
-   the resulting GitHub release.
+1. Register the provider under `registry.terraform.io/GetBusbar/busbar` and add
+   its GPG public key.
+2. Import the signing key into the release environment and set `GPG_FINGERPRINT`.
+3. Run GoReleaser for the `vX.Y.Z` tag. The Registry ingests the archives,
+   manifest, checksums and detached checksum signature from the GitHub release.
+
+A tag triggers automated publication only when its commit contains an enabled
+release workflow.
 
 ## busbar 1.6.0
 
@@ -135,7 +137,11 @@ secret are returned once in `issued_public_id` and `issued_secret`.
 Hooks require `module`, the name of an installed signed hook plugin. The removed
 `socket` and `webhook` attributes are rejected. Hook settings and config documents
 are sensitive; settings values cannot be recovered by import from redacted reads.
-Protect Terraform state, which still contains these sensitive values in plaintext.
+When updating an imported hook with existing settings, supply the complete
+`settings` object. Set it to `"{}"` to clear the settings explicitly.
+The gateway exposes only setting names, so Terraform cannot detect a remote
+change to a value under an existing name. Protect Terraform state, which
+contains these sensitive values in plaintext.
 
 Admin requests have a 60-second timeout and a 16 MiB response limit. Redirects
 are not followed, and error response bodies are omitted from diagnostics to avoid

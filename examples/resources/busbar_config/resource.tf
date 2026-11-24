@@ -14,9 +14,12 @@ resource "busbar_config" "running" {
       providers = {
         anthropic = { api_key = { env = "ANTHROPIC_API_KEY" } }
       }
+      "identity-providers" = {
+        "admin-tokens" = { module = "admin-tokens", token = { env = "BUSBAR_ADMIN_TOKEN" } }
+      }
       auth = {
-        chain = ["keys"]
-        admin_auth = [{ "admin-tokens" = { token = { env = "BUSBAR_ADMIN_TOKEN" } } }]
+        chain      = ["keys"]
+        admin_auth = ["admin-tokens"]
       }
     }
     providers = {

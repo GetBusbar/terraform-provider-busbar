@@ -5,7 +5,7 @@
 # {name}_{version}_manifest.json.
 #
 # Signing needs a GPG private key imported into the runner and the key
-# fingerprint in the GPG_FINGERPRINT env var (see .github/workflows/release.yml).
+# fingerprint in the GPG_FINGERPRINT environment variable.
 version: 2
 
 before:

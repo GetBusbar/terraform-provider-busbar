@@ -40,10 +40,11 @@ func newAdminClient(endpoint, token string, httpClient *http.Client) *adminClien
 	}
 }
 
-// adminResponse holds the status and body of an admin call.
+// adminResponse holds the status, body, and ETag of an admin call.
 type adminResponse struct {
 	StatusCode int
 	Body       []byte
+	ETag       string
 }
 
 // adminError is the frozen v1 admin error envelope {"error":{"code,message}}.
@@ -55,6 +56,11 @@ type adminError struct {
 
 // do issues an admin request with an optional JSON body and an admin-relative path.
 func (c *adminClient) do(ctx context.Context, method, path string, body any) (*adminResponse, error) {
+	return c.doIfMatch(ctx, method, path, body, "")
+}
+
+// doIfMatch sends an optional exact ETag precondition with a JSON request.
+func (c *adminClient) doIfMatch(ctx context.Context, method, path string, body any, etag string) (*adminResponse, error) {
 	var reader io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -64,15 +70,22 @@ func (c *adminClient) do(ctx context.Context, method, path string, body any) (*a
 		reader = bytes.NewReader(raw)
 	}
 
-	return c.doJSON(ctx, method, path, reader)
+	return c.doJSONIfMatch(ctx, method, path, reader, etag)
 }
 
 func (c *adminClient) doJSON(ctx context.Context, method, path string, body io.Reader) (*adminResponse, error) {
+	return c.doJSONIfMatch(ctx, method, path, body, "")
+}
+
+func (c *adminClient) doJSONIfMatch(ctx context.Context, method, path string, body io.Reader, etag string) (*adminResponse, error) {
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
 	if err != nil {
 		return nil, fmt.Errorf("building request: %w", err)
 	}
 	req.Header.Set("Authorization", c.authorization)
+	if etag != "" {
+		req.Header.Set("If-Match", etag)
+	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -91,6 +104,7 @@ func (c *adminClient) doJSON(ctx context.Context, method, path string, body io.R
 	return &adminResponse{
 		StatusCode: resp.StatusCode,
 		Body:       raw,
+		ETag:       resp.Header.Get("ETag"),
 	}, nil
 }
 

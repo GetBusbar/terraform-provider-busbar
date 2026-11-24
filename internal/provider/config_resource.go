@@ -57,9 +57,10 @@ type configModel struct {
 
 // applyConfigView is the POST /config/apply response (busbar ConfigApplyView).
 type applyConfigView struct {
-	Applied       bool   `json:"applied"`
-	ConfigVersion int64  `json:"config_version"`
-	Note          string `json:"note"`
+	Applied       bool     `json:"applied"`
+	ConfigVersion int64    `json:"config_version"`
+	Note          string   `json:"note"`
+	ReloadToApply []string `json:"reload_to_apply"`
 }
 
 // effectiveConfigView is the GET /config response; only its version is tracked.
@@ -130,6 +131,9 @@ func (r *configResource) apply(ctx context.Context, document string, diags *diag
 	if !view.Applied {
 		diags.AddError("Config was not applied", "The gateway did not acknowledge applying the configuration.")
 		return 0, false
+	}
+	if len(view.ReloadToApply) > 0 {
+		diags.AddWarning("Gateway restart required", "The configuration was applied, but affected plane sections require a gateway restart before they can serve traffic. Persist the configuration in config.yaml before restarting, because full config applies are live-only.")
 	}
 	return view.ConfigVersion, true
 }
