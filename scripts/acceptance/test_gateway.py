@@ -117,6 +117,7 @@ exec sleep 120
             definition = {"kind": kind, "transport": {"target": module}}
             self.executable(self.bin / "curl", f'''#!/usr/bin/env python3
 import sys
+assert "--max-time" in sys.argv and float(sys.argv[sys.argv.index("--max-time") + 1]) > 0
 print({json.dumps(health)!r} if any(arg.endswith("/health") for arg in sys.argv) else {json.dumps(definition)!r})
 ''')
             try:
