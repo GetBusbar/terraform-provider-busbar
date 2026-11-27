@@ -1,6 +1,6 @@
 # terraform-provider-busbar
 
-[![codecov](https://codecov.io/gh/GetBusbar/terraform-provider-busbar/branch/dev/graph/badge.svg)](https://codecov.io/gh/GetBusbar/terraform-provider-busbar)
+[![codecov](https://codecov.io/gh/GetBusbar/busbar-iac-terraform/branch/dev/graph/badge.svg)](https://codecov.io/gh/GetBusbar/busbar-iac-terraform)
 
 Terraform provider for the [busbar](https://github.com/GetBusbar) LLM gateway, driving
 its admin API. This build targets the busbar 1.6.0 admin API.
