@@ -19,6 +19,8 @@ variables:
 
 # The runners are VMs: the Go toolchain must be on PATH (go.mod pins the version).
 go-check:
+  variables:
+    BUSBAR_JOB_SIZE: M # native compile job: honest host RAM admission charge
   extends: .go-setup
   stage: check
   script:
