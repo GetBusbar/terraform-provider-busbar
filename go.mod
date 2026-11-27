@@ -1,4 +1,4 @@
-module github.com/GetBusbar/busbar-iac-terraform
+module github.com/GetBusbar/terraform-provider-busbar
 
 go 1.26.11
 
