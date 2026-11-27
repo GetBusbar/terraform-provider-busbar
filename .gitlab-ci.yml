@@ -7,7 +7,7 @@ workflow:
 stages: [check]
 
 default:
-  tags: [arm]
+  tags: [native] # ordinary build, vet, tests: class native (Mac host), run once
   interruptible: true
   retry: { max: 2, when: [runner_system_failure, stuck_or_timeout_failure, scheduler_failure] }
 
@@ -15,7 +15,6 @@ variables:
   # Same shape as the plugin `ci` pods (2 CPU / 6Gi): an 8Gi request never fits beside them on a Mac, so
   # Kueue (BestEffortFIFO) admitted every smaller pod first and go-check waited out its 1h timeout.
   GOFLAGS: "-p=4"
-  BUSBAR_JOB_SIZE: L
   GIT_DEPTH: "1"
 
 # The runners are VMs: the Go toolchain must be on PATH (go.mod pins the version).
@@ -30,11 +29,12 @@ go-check:
     # Unit tests and the contract test against the vendored 1.6.0 api/openapi.json (no gateway needed).
     - go test ./...
 
-# The runner VMs carry no Go: install the sha256-pinned toolchain go.mod names.
+# The Mac host carries no Go: the sha256-pinned (go.dev) darwin-arm64 toolchain go.mod names, and every Go cache, in the
+# job's build dir outside the checkout (gofmt and ./... never walk them); the runner removes it after the job.
 .go-setup:
   before_script:
-    - curl -fsSL --retry 3 -o /tmp/go.tgz https://go.dev/dl/go1.26.11.linux-arm64.tar.gz
-    - echo "6c2f29b458b5add0835f18b776f69c8881a6d88428f1484a6da55755e620757e  /tmp/go.tgz" | sha256sum -c -
-    - mkdir -p $HOME/goroot && tar -C $HOME/goroot -xzf /tmp/go.tgz
-    - export PATH=$HOME/goroot/go/bin:$PATH GOTOOLCHAIN=local
+    - curl -fsSL --retry 3 -o $CI_BUILDS_DIR/go.tgz https://go.dev/dl/go1.26.11.darwin-arm64.tar.gz
+    - echo "e3a42e67a7a8acf450ebada2b074c7ca863000ca514907b7185b45e8f5cdff57  $CI_BUILDS_DIR/go.tgz" | shasum -a 256 -c -
+    - mkdir -p $CI_BUILDS_DIR/go-tool && tar -C $CI_BUILDS_DIR/go-tool -xzf $CI_BUILDS_DIR/go.tgz && rm $CI_BUILDS_DIR/go.tgz
+    - export PATH=$CI_BUILDS_DIR/go-tool/go/bin:$PATH GOTOOLCHAIN=local GOPATH=$CI_BUILDS_DIR/go-path GOCACHE=$CI_BUILDS_DIR/go-build
     - go version
