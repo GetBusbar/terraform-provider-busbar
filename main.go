@@ -8,7 +8,7 @@ import (
 	"flag"
 	"log"
 
-	"github.com/GetBusbar/busbar-iac-terraform/internal/provider"
+	"github.com/GetBusbar/terraform-provider-busbar/internal/provider"
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 )
 
