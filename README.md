@@ -110,8 +110,8 @@ the gateway. The same boot runs locally on Linux given the binaries:
 
 ```sh
 TF_ACC=1 \
-BUSBAR_HOST_BIN=/path/busbar-product-aarch64 \
-BUSBAR_PLUGIN_PACK=/path/busbar-plugin-pack-aarch64 \
+BUSBAR_HOST_BIN=/path/busbar-product-x86_64 \
+BUSBAR_PLUGIN_PACK=/path/busbar-plugin-pack-x86_64 \
 BUSBAR_FIXTURES="hook:busbar-hook-webrequest:webrequest:/path/libbusbar_hook_webrequest_plugin.so" \
 go test ./internal/provider/ -run TestAcc -v
 ```
