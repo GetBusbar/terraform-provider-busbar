@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -27,7 +28,8 @@ type openAPIDocument struct {
 }
 
 type openAPISchema struct {
-	Properties map[string]json.RawMessage `json:"properties"`
+	Properties        map[string]json.RawMessage `json:"properties"`
+	PatternProperties map[string]json.RawMessage `json:"patternProperties"`
 }
 
 type openAPIOperation struct {
@@ -95,6 +97,10 @@ func schemaProperties(t *testing.T, raw json.RawMessage) map[string]bool {
 	for name := range schema.Properties {
 		names[name] = true
 	}
+	// A member a pattern admits (the plane grants, allowed_<root term>) is kept as "~<pattern>".
+	for pattern := range schema.PatternProperties {
+		names["~"+pattern] = true
+	}
 	return names
 }
 
@@ -131,7 +137,7 @@ func jsonNames(v any) []string {
 func assertNamesInContract(t *testing.T, what string, names []string, contract map[string]bool) {
 	t.Helper()
 	for _, name := range names {
-		if !contract[name] {
+		if !contract[name] && !admittedByPattern(name, contract) {
 			t.Errorf("%s member %q is not in the 1.6.0 admin contract", what, name)
 		}
 	}
@@ -179,4 +185,14 @@ func TestAdminRequestsUseBearerCredential(t *testing.T) {
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("admin credential not sent as a bearer token (HTTP %d)", resp.StatusCode)
 	}
+}
+
+// admittedByPattern reports whether a patternProperties entry of the contract admits name.
+func admittedByPattern(name string, contract map[string]bool) bool {
+	for key := range contract {
+		if pattern, ok := strings.CutPrefix(key, "~"); ok && regexp.MustCompile(pattern).MatchString(name) {
+			return true
+		}
+	}
+	return false
 }

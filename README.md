@@ -103,16 +103,16 @@ Gated on `TF_ACC`. The suite (`TestAcc*`) runs the real Create, Read, Update,
 Import and Delete lifecycle of every resource against a live gateway and asserts
 on the gateway's own state through the admin API.
 
-CI (`acceptance`) boots the engine's published `latest-green` test-harness binary
-with signed fixture plugins built from their own repositories (admin-tokens,
-memory store, env secret, LLM plane, webrequest hook, http transport), runs the suite, and stops
+CI (`acceptance`) boots the engine's published `latest-green` default distribution
+(`busbar-product`) with the signed fixture plugin it does not link (the webrequest
+hook, built from its own repository), runs the suite, and stops
 the gateway. The same boot runs locally on Linux given the binaries:
 
 ```sh
 TF_ACC=1 \
-BUSBAR_HOST_BIN=/path/busbar-testharness-aarch64 \
+BUSBAR_HOST_BIN=/path/busbar-product-aarch64 \
 BUSBAR_PLUGIN_PACK=/path/busbar-plugin-pack-aarch64 \
-BUSBAR_FIXTURES="auth:busbar-auth-admin-tokens:admin-tokens:/path/libbusbar_auth_admin_tokens_plugin.so ..." \
+BUSBAR_FIXTURES="hook:busbar-hook-webrequest:webrequest:/path/libbusbar_hook_webrequest_plugin.so" \
 go test ./internal/provider/ -run TestAcc -v
 ```
 

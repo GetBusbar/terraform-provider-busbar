@@ -2,13 +2,13 @@ package provider
 
 // The live acceptance host. With TF_ACC set and no BUSBAR_ENDPOINT given, TestMain boots a
 // disposable busbar from the engine's published latest-green binaries (BUSBAR_HOST_BIN, the
-// test-harness build, and BUSBAR_PLUGIN_PACK), with the fixture plugins named in
+// default distribution busbar-product, and BUSBAR_PLUGIN_PACK), with the fixture plugins named in
 // BUSBAR_FIXTURES packed and signed by a key made for this run, then runs every test against
 // it and stops it. A run that names BUSBAR_ENDPOINT uses that gateway instead.
 //
 // BUSBAR_FIXTURES is a space-separated list of kind:name:alias:path entries, one per plugin
-// image (path is the built cdylib). The host needs an auth (admin-tokens), a store (memory)
-// and a secret (env) plugin; a hook plugin is the hook acceptance fixture.
+// image (path is the built cdylib): the plugins the product does not link, today the webrequest hook
+// the hook tests register.
 
 import (
 	"bufio"
