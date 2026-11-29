@@ -40,3 +40,27 @@ go-check:
     - mkdir -p $CI_BUILDS_DIR/go-tool && tar -C $CI_BUILDS_DIR/go-tool -xzf $CI_BUILDS_DIR/go.tgz && rm $CI_BUILDS_DIR/go.tgz
     - export PATH=$CI_BUILDS_DIR/go-tool/go/bin:$PATH GOTOOLCHAIN=local GOPATH=$CI_BUILDS_DIR/go-path GOCACHE=$CI_BUILDS_DIR/go-build
     - go version
+
+# scripts/acceptance/{gateway,test}.sh against fake cargo/curl/go (std-only Rust tests; no gateway needed).
+# gateway.sh still runs python3 (tomllib, 3.11+) heredocs and the Mac host has no such interpreter, so the sha256-pinned
+# python-build-standalone darwin-arm64 CPython is unpacked into the job's build dir (removed after the job).
+ci-checks:
+  stage: check
+  tags: [native]
+  variables:
+    BUSBAR_JOB_SIZE: S
+    RUSTUP_TOOLCHAIN: 1.98.0 # the native host's preinstalled toolchain
+    CARGO_HOME: $CI_PROJECT_DIR/.cargo-home
+    PY_URL: https://github.com/astral-sh/python-build-standalone/releases/download/20261124/cpython-3.12.16%2B20261124-aarch64-apple-darwin-install_only.tar.gz
+    PY_SHA256: 431b99a9c2cdd37ad9b06e425be0e520d2dbce0552abe454257abef592fe3634
+  script:
+    - export PY_DIR="$CI_BUILDS_DIR/python-$CI_JOB_ID"
+    - mkdir -p "$PY_DIR"
+    - curl -fsSL --retry 3 -o "$PY_DIR/python.tgz" "$PY_URL"
+    - echo "$PY_SHA256  $PY_DIR/python.tgz" | shasum -a 256 -c -
+    - tar -xzf "$PY_DIR/python.tgz" -C "$PY_DIR"
+    - export PATH="$PY_DIR/python/bin:$PATH"
+    - python3 --version
+    - cargo test --locked --manifest-path tools/ci-checks/Cargo.toml
+  after_script:
+    - rm -rf "$CI_BUILDS_DIR/python-$CI_JOB_ID"
