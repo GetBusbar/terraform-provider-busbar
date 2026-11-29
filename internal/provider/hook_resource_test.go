@@ -35,7 +35,7 @@ resource "busbar_hook" "test" {
   module     = "HOOK_MODULE"
   timeout_ms = 50
   priority   = 3
-  settings   = jsonencode({ threshold = 0.5 })
+  settings   = jsonencode({ url = "https://tfacc.example.com/gate" })
 }
 `, "HOOK_MODULE", module),
 				Check: resource.ComposeAggregateTestCheckFunc(
@@ -46,6 +46,7 @@ resource "busbar_hook" "test" {
 					resource.TestCheckResourceAttr("busbar_hook.test", "priority", "3"),
 					resource.TestCheckResourceAttr("busbar_hook.test", "prompt", "no"),
 					resource.TestCheckResourceAttr("busbar_hook.test", "on_error", "nothing"),
+					testAccCheckGateway("busbar_hook.test", "hooks", "name", map[string]string{"kind": "gate", "timeout_ms": "50", "priority": "3"}),
 				),
 			},
 			// Replace in place (PUT): change timeout, priority, and settings.
@@ -60,13 +61,14 @@ resource "busbar_hook" "test" {
   timeout_ms = 120
   priority   = 9
   on_error   = "reject"
-  settings   = jsonencode({ threshold = 0.9 })
+  settings   = jsonencode({ url = "https://tfacc.example.com/gate-v2", timeout_ms = 100 })
 }
 `, "HOOK_MODULE", module),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr("busbar_hook.test", "timeout_ms", "120"),
 					resource.TestCheckResourceAttr("busbar_hook.test", "priority", "9"),
 					resource.TestCheckResourceAttr("busbar_hook.test", "on_error", "reject"),
+					testAccCheckGateway("busbar_hook.test", "hooks", "name", map[string]string{"timeout_ms": "120", "priority": "9", "on_error": "reject"}),
 				),
 			},
 			// Import by name (the hook's identity is its name, not a synthetic id).

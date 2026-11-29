@@ -99,17 +99,31 @@ provider is dev-overridden, which is expected.
 
 ## Acceptance tests
 
-Gated on `TF_ACC`; require a reachable gateway:
+Gated on `TF_ACC`. The suite (`TestAcc*`) runs the real Create, Read, Update,
+Import and Delete lifecycle of every resource against a live gateway and asserts
+on the gateway's own state through the admin API.
+
+CI (`acceptance`) boots the engine's published `latest-green` test-harness binary
+with signed fixture plugins built from their own repositories (admin-tokens,
+memory store, env secret, LLM plane, webrequest hook, http transport), runs the suite, and stops
+the gateway. The same boot runs locally on Linux given the binaries:
 
 ```sh
-BUSBAR_ENDPOINT=http://localhost:8081 \
-BUSBAR_ADMIN_TOKEN=… \
-make testacc
+TF_ACC=1 \
+BUSBAR_HOST_BIN=/path/busbar-testharness-aarch64 \
+BUSBAR_PLUGIN_PACK=/path/busbar-plugin-pack-aarch64 \
+BUSBAR_FIXTURES="auth:busbar-auth-admin-tokens:admin-tokens:/path/libbusbar_auth_admin_tokens_plugin.so ..." \
+go test ./internal/provider/ -run TestAcc -v
 ```
 
-The suite (`TestAcc*`) runs the real Create→Read→Update→Delete→Import lifecycle for
-each resource against a live gateway. A disposable gateway is recommended, since the
-config and hook tests bump the gateway's `config_version`.
+Or point it at a running disposable gateway (`BUSBAR_ENDPOINT`,
+`BUSBAR_ADMIN_TOKEN`, `BUSBAR_TEST_HOOK_MODULE`, `BUSBAR_TEST_CONFIG_FILE`) and
+run `make testacc`. The config and hook tests bump the gateway's
+`config_version`.
+
+CI also fails when `api/openapi.json` is not byte-identical to the engine's
+`dist/default/openapi.json` at `latest-green`: refresh it, and the provider with
+it, when the engine contract moves.
 
 ## Publishing to the Terraform Registry
 
@@ -146,7 +160,7 @@ contains these sensitive values in plaintext.
 Admin requests have a 60-second timeout and a 16 MiB response limit. Redirects
 are not followed, and error response bodies are omitted from diagnostics to avoid
 credential disclosure. TLS configuration must be known before connection.
-Hook acceptance requires `BUSBAR_TEST_HOOK_MODULE` naming an installed gate plugin.
+Hook acceptance requires `BUSBAR_TEST_HOOK_MODULE` naming an installed hook plugin.
 
 ### Upgrading from the 1.5 provider
 

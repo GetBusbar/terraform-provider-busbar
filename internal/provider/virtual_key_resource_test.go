@@ -37,6 +37,7 @@ resource "busbar_virtual_key" "test" {
 					resource.TestCheckResourceAttrSet("busbar_virtual_key.test", "expires_at"),
 					// The signed token is captured once at create.
 					resource.TestCheckResourceAttrSet("busbar_virtual_key.test", "token"),
+					testAccCheckGateway("busbar_virtual_key.test", "keys", "id", map[string]string{"name": "tfacc-key", "enabled": "true", "state": "active"}),
 				),
 			},
 			// Disable in place (PATCH), keeping the key and its token.
@@ -53,6 +54,7 @@ resource "busbar_virtual_key" "test" {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr("busbar_virtual_key.test", "enabled", "false"),
 					resource.TestCheckResourceAttr("busbar_virtual_key.test", "state", "disabled"),
+					testAccCheckGateway("busbar_virtual_key.test", "keys", "id", map[string]string{"enabled": "false", "state": "disabled"}),
 					resource.TestCheckResourceAttrSet("busbar_virtual_key.test", "token"),
 				),
 			},

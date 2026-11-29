@@ -13,15 +13,15 @@ import (
 )
 
 // Reuse the exact disposable gateway config so applying the singleton preserves
-// the signed hook, identity provider, and authentication signing key.
+// the plugins, the operator credential, and the virtual-key signing key.
 func testAccConfigDocuments(t *testing.T) (string, string) {
 	t.Helper()
 	if os.Getenv("TF_ACC") == "" {
 		t.Skip("TF_ACC must be enabled for config acceptance")
 	}
-	data, err := os.ReadFile(os.Getenv("BUSBAR_TEST_CONFIG_FILE"))
+	data, err := os.ReadFile(os.Getenv(envHostConfig))
 	if err != nil {
-		t.Fatalf("read BUSBAR_TEST_CONFIG_FILE: %v", err)
+		t.Fatalf("read %s: %v", envHostConfig, err)
 	}
 	var config map[string]interface{}
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -29,33 +29,20 @@ func testAccConfigDocuments(t *testing.T) (string, string) {
 	if err := decoder.Decode(&config); err != nil {
 		t.Fatalf("decode acceptance boot config: %v", err)
 	}
-	providersPath, ok := config["providers_file"].(string)
-	if !ok || providersPath == "" {
-		t.Fatal("acceptance config is missing providers_file")
-	}
-	providers, err := os.ReadFile(providersPath)
-	if err != nil || !json.Valid(providers) {
-		t.Fatalf("read JSON acceptance provider catalog: %v", err)
-	}
 	document := func() string {
 		// Apply validates the proposed catalog independently; omission means empty.
-		// Carry the exact boot catalog, keeping number tokens intact in both documents.
-		payload, err := json.Marshal(map[string]interface{}{"config": config, "providers": json.RawMessage(providers)})
+		payload, err := json.Marshal(map[string]interface{}{"config": config})
 		if err != nil {
 			t.Fatalf("encode acceptance config: %v", err)
 		}
 		return fmt.Sprintf("provider \"busbar\" {}\nresource \"busbar_config\" \"test\" {\n document = %s\n}\n", strconv.Quote(string(payload)))
 	}
 	initial := document()
-	models, ok := config["models"].(map[string]interface{})
+	transport, ok := config["listen_insecure_transport"].(map[string]interface{})
 	if !ok {
-		t.Fatal("acceptance config is missing models")
+		t.Fatal("acceptance config is missing listen_insecure_transport")
 	}
-	model, ok := models["test-model"].(map[string]interface{})
-	if !ok {
-		t.Fatal("acceptance config is missing test-model")
-	}
-	model["max_concurrent"] = 2
+	transport["reason"] = "disposable acceptance host on loopback (updated by the config acceptance test)"
 	return initial, document()
 }
 

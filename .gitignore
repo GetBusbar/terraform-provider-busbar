@@ -10,6 +10,3 @@ crash.log
 
 # Local dev overrides / examples output
 *.dev.tfrc
-
-/tools/ci-checks/target
-/.cargo-home

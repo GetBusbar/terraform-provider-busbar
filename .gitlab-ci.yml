@@ -4,6 +4,12 @@ workflow:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
     - if: '$CI_PIPELINE_SOURCE == "web"'
 
+# The shared settings, job classes (.native, .linux) and caches (.trusted-cache), at a busbar-ci main commit.
+include:
+  - project: GetBusbar/busbar-ci
+    ref: 0cafc9ee25eed4ca20d570b586914bee435108ef
+    file: [templates/base.yml, templates/cache.yml]
+
 stages: [check]
 
 default:
@@ -16,6 +22,9 @@ variables:
   # Kueue (BestEffortFIFO) admitted every smaller pod first and go-check waited out its 1h timeout.
   GOFLAGS: "-p=4"
   GIT_DEPTH: "1"
+  ENGINE_REPO: https://git.getbusbar.dev/GetBusbar/busbar.git
+  ENGINE_FILES: $CI_API_V4_URL/projects/3/repository/files
+  PACKAGES_ENGINE: $CI_API_V4_URL/projects/3/packages/generic/busbar-dev-build # the binaries the engine latest-green job publishes
 
 # The runners are VMs: the Go toolchain must be on PATH (go.mod pins the version).
 go-check:
@@ -28,7 +37,7 @@ go-check:
     - test -z "$(gofmt -s -l .)" || { gofmt -s -l .; exit 1; }
     - go build ./...
     - go vet ./...
-    # Unit tests and the contract test against the vendored 1.6.0 api/openapi.json (no gateway needed).
+    # Unit tests and the contract test against the vendored api/openapi.json (no gateway needed).
     - go test ./...
 
 # The Mac host carries no Go: the sha256-pinned (go.dev) darwin-arm64 toolchain go.mod names, and every Go cache, in the
@@ -41,26 +50,64 @@ go-check:
     - export PATH=$CI_BUILDS_DIR/go-tool/go/bin:$PATH GOTOOLCHAIN=local GOPATH=$CI_BUILDS_DIR/go-path GOCACHE=$CI_BUILDS_DIR/go-build
     - go version
 
-# scripts/acceptance/{gateway,test}.sh against fake cargo/curl/go (std-only Rust tests; no gateway needed).
-# gateway.sh still runs python3 (tomllib, 3.11+) heredocs and the Mac host has no such interpreter, so the sha256-pinned
-# python-build-standalone darwin-arm64 CPython is unpacked into the job's build dir (removed after the job).
-ci-checks:
+# The engine contract: api/openapi.json must be byte-identical to the engine's dist/default/openapi.json at latest-green,
+# so an engine contract change turns this red until the vendored document and the provider are refreshed. No Linux code.
+contract:
+  extends: .native
   stage: check
-  tags: [native]
-  variables:
-    BUSBAR_JOB_SIZE: S
-    RUSTUP_TOOLCHAIN: 1.98.0 # the native host's preinstalled toolchain
-    CARGO_HOME: $CI_PROJECT_DIR/.cargo-home
-    PY_URL: https://github.com/astral-sh/python-build-standalone/releases/download/20261124/cpython-3.12.16%2B20261124-aarch64-apple-darwin-install_only.tar.gz
-    PY_SHA256: 431b99a9c2cdd37ad9b06e425be0e520d2dbce0552abe454257abef592fe3634
+  variables: {BUSBAR_JOB_SIZE: S}
   script:
-    - export PY_DIR="$CI_BUILDS_DIR/python-$CI_JOB_ID"
-    - mkdir -p "$PY_DIR"
-    - curl -fsSL --retry 3 -o "$PY_DIR/python.tgz" "$PY_URL"
-    - echo "$PY_SHA256  $PY_DIR/python.tgz" | shasum -a 256 -c -
-    - tar -xzf "$PY_DIR/python.tgz" -C "$PY_DIR"
-    - export PATH="$PY_DIR/python/bin:$PATH"
-    - python3 --version
-    - cargo test --locked --manifest-path tools/ci-checks/Cargo.toml
+    - ENGINE_SHA=$(git ls-remote $ENGINE_REPO refs/tags/latest-green 'refs/tags/latest-green^{}' | awk '{s=$1} END {print s}') && echo "engine latest-green $ENGINE_SHA" && test ${#ENGINE_SHA} -eq 40
+    - 'curl -fsS -H "JOB-TOKEN: $CI_JOB_TOKEN" -o "/tmp/openapi-$CI_JOB_ID.json" "$ENGINE_FILES/dist%2Fdefault%2Fopenapi.json/raw?ref=$ENGINE_SHA"'
+    - cmp api/openapi.json "/tmp/openapi-$CI_JOB_ID.json" || { echo "api/openapi.json is not the engine contract at latest-green $ENGINE_SHA; refresh it and the provider"; exit 1; }
   after_script:
-    - rm -rf "$CI_BUILDS_DIR/python-$CI_JOB_ID"
+    - rm -f "/tmp/openapi-$CI_JOB_ID.json"
+
+# Live acceptance (TF_ACC): a real busbar, the engine's published latest-green test-harness build, booted by the Go
+# TestMain (internal/provider/acc_host_test.go) with fixture plugins built here from their own repositories at the
+# commits below, packed and signed with a key made for the run. Every resource goes through create, read, update,
+# import and destroy; each step asserts on the gateway's own state through the admin API; the host is stopped after.
+acceptance: # linux: runs the engine's published Linux binary and the Linux plugin images it loads
+  extends: [.linux, .trusted-cache]
+  stage: check
+  needs: []
+  timeout: 60m
+  variables:
+    BUSBAR_JOB_SIZE: M # fixture plugin builds peak ~2.2 GiB, the host and go test far less
+    FX: /tmp/busbar-acc
+    FX_ADMIN_TOKENS: 3e85ae2ff52fc31d1c194b77a8f2fa29fadfb66d # GetBusbar/busbar-auth-admin-tokens
+    FX_STORE_MEMORY: 35d15f46fdf9b4c7bfdf6ade289e333e55b98dd1 # GetBusbar/busbar-store-memory
+    FX_SECRET_ENV: 0b165eeaa330cfbda9686f47eae6cfb1640f1cea # GetBusbar/busbar-secret-env
+    FX_PLANE_LLM: 20dec1ddc4ea5898f2c2f2ffab1b5e0379be343f # GetBusbar/busbar-plane-llm
+    FX_HOOK_WEBREQUEST: 659f6be621162f8433d9f75ff59a505bd9968640 # GetBusbar/busbar-hook-webrequest
+    FX_TRANSPORT_HTTP: 559a7eb8c634d866936a2b7c5cf209695566efd1 # GetBusbar/busbar-transport-http (the admin plane needs an http transport)
+    GOTOOLCHAIN: local
+    GOPATH: /tmp/go-path
+    GOCACHE: /tmp/go-build
+    TF_ACC: "1"
+    TF_ACC_TERRAFORM_PATH: /tmp/tf/terraform
+  before_script:
+    - ENGINE_SHA=$(git ls-remote $ENGINE_REPO refs/tags/latest-green 'refs/tags/latest-green^{}' | awk '{s=$1} END {print s}') && echo "engine latest-green $ENGINE_SHA" && test ${#ENGINE_SHA} -eq 40
+    - mkdir -p $FX/bin $FX/src /tmp/tf /tmp/go-tool
+    - 'curl -fsS -H "JOB-TOKEN: $CI_JOB_TOKEN" --output-dir $FX/bin -O "$PACKAGES_ENGINE/$ENGINE_SHA/SHA256SUMS" -O "$PACKAGES_ENGINE/$ENGINE_SHA/busbar-testharness-aarch64" -O "$PACKAGES_ENGINE/$ENGINE_SHA/busbar-plugin-pack-aarch64"'
+    - (cd $FX/bin && grep -E ' busbar-(testharness|plugin-pack)-aarch64$' SHA256SUMS | sha256sum -c -) && chmod 755 $FX/bin/busbar-testharness-aarch64 $FX/bin/busbar-plugin-pack-aarch64
+    - curl -fsSL --retry 3 -o /tmp/go.tgz https://go.dev/dl/go1.26.11.linux-arm64.tar.gz
+    - echo "6c2f29b458b5add0835f18b776f69c8881a6d88428f1484a6da55755e620757e  /tmp/go.tgz" | sha256sum -c - && tar -C /tmp/go-tool -xzf /tmp/go.tgz && rm /tmp/go.tgz
+    - curl -fsSL --retry 3 -o /tmp/tf.zip https://releases.hashicorp.com/terraform/1.17.2/terraform_1.17.2_linux_arm64.zip
+    - echo "858e08c181a76b6b223e8c767a8e983922eebe2d062db949a2de66ce040c368c  /tmp/tf.zip" | sha256sum -c - && unzip -q /tmp/tf.zip -d /tmp/tf && rm /tmp/tf.zip
+    - export PATH=/tmp/go-tool/go/bin:$PATH && go version && $TF_ACC_TERRAFORM_PATH version
+    - git clone -q --filter=blob:none https://git.getbusbar.dev/GetBusbar/busbar-auth-admin-tokens.git $FX/src/admin-tokens && git -C $FX/src/admin-tokens checkout -q $FX_ADMIN_TOKENS
+    - git clone -q --filter=blob:none https://git.getbusbar.dev/GetBusbar/busbar-store-memory.git $FX/src/store-memory && git -C $FX/src/store-memory checkout -q $FX_STORE_MEMORY
+    - git clone -q --filter=blob:none https://git.getbusbar.dev/GetBusbar/busbar-secret-env.git $FX/src/secret-env && git -C $FX/src/secret-env checkout -q $FX_SECRET_ENV
+    - git clone -q --filter=blob:none https://git.getbusbar.dev/GetBusbar/busbar-plane-llm.git $FX/src/plane-llm && git -C $FX/src/plane-llm checkout -q $FX_PLANE_LLM
+    - git clone -q --filter=blob:none https://git.getbusbar.dev/GetBusbar/busbar-hook-webrequest.git $FX/src/hook-webrequest && git -C $FX/src/hook-webrequest checkout -q $FX_HOOK_WEBREQUEST
+    - git clone -q --filter=blob:none https://git.getbusbar.dev/GetBusbar/busbar-transport-http.git $FX/src/transport-http && git -C $FX/src/transport-http checkout -q $FX_TRANSPORT_HTTP
+    - cargo build --locked --release --target-dir $FX/target --manifest-path $FX/src/admin-tokens/Cargo.toml -p busbar-auth-admin-tokens-plugin
+    - cargo build --locked --release --target-dir $FX/target --manifest-path $FX/src/store-memory/Cargo.toml -p busbar-store-memory-plugin --features dropped-in
+    - cargo build --locked --release --target-dir $FX/target --manifest-path $FX/src/secret-env/Cargo.toml -p busbar-secret-env-plugin --features dropped-in
+    - cargo build --locked --release --target-dir $FX/target --manifest-path $FX/src/plane-llm/Cargo.toml -p busbar-plane-models-plugin --features dropped-in
+    - cargo build --locked --release --target-dir $FX/target --manifest-path $FX/src/hook-webrequest/Cargo.toml -p busbar-hook-webrequest-plugin --features dropped-in
+    - cargo build --locked --release --target-dir $FX/target --manifest-path $FX/src/transport-http/Cargo.toml -p busbar-transport-http-plugin --features dropped-in
+  script:
+    - export BUSBAR_HOST_BIN=$FX/bin/busbar-testharness-aarch64 BUSBAR_PLUGIN_PACK=$FX/bin/busbar-plugin-pack-aarch64 BUSBAR_FIXTURES="auth:busbar-auth-admin-tokens:admin-tokens:$FX/target/release/libbusbar_auth_admin_tokens_plugin.so store:busbar-store-memory:memory:$FX/target/release/libbusbar_store_memory_plugin.so secret:busbar-secret-env:env:$FX/target/release/libbusbar_secret_env_plugin.so plane:busbar-plane-models:models:$FX/target/release/libbusbar_plane_models_plugin.so hook:busbar-hook-webrequest:webrequest:$FX/target/release/libbusbar_hook_webrequest_plugin.so transport:busbar-transport-http:http:$FX/target/release/libbusbar_transport_http_plugin.so"
+    - go test ./internal/provider/ -run '^TestAcc' -count=1 -v -timeout 30m
