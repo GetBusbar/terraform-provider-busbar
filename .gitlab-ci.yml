@@ -7,7 +7,7 @@ workflow:
 stages: [check]
 
 default:
-  tags: [native] # ordinary build, vet, tests: class native (Mac host), run once
+  tags: ["native${BUSBAR_POOL_SUFFIX}"] # ordinary build, vet, tests: class native (Mac host), run once
   interruptible: true
   retry: { max: 2, when: [runner_system_failure, stuck_or_timeout_failure, scheduler_failure] }
 
@@ -60,7 +60,7 @@ go-check:
 # python-build-standalone darwin-arm64 CPython is unpacked into the job's build dir (removed after the job).
 ci-checks:
   stage: check
-  tags: [native]
+  tags: ["native${BUSBAR_POOL_SUFFIX}"]
   variables:
     BUSBAR_JOB_SIZE: S
     RUSTUP_TOOLCHAIN: 1.98.0 # the native host's preinstalled toolchain
