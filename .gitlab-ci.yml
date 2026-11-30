@@ -25,6 +25,14 @@ go-check:
   stage: check
   script:
     - go version
+    # Per-job isolation: toolchain, GOPATH and GOCACHE must live in a dir unique to this job, never the shared $CI_BUILDS_DIR root.
+    - |
+      for v in "$GOPATH" "$GOCACHE" "$(command -v go)"; do
+        case "$v" in
+          *"-$CI_JOB_ID/"*|*"-$CI_JOB_ID") ;;
+          *) echo "FAIL: '$v' is not under a per-job dir (go-*-$CI_JOB_ID)"; exit 1 ;;
+        esac
+      done
     - test -z "$(gofmt -s -l .)" || { gofmt -s -l .; exit 1; }
     - go build ./...
     - go vet ./...
