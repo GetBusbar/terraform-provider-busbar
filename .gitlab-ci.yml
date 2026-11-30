@@ -12,8 +12,7 @@ default:
   retry: { max: 2, when: [runner_system_failure, stuck_or_timeout_failure, scheduler_failure] }
 
 variables:
-  # Same shape as the plugin `ci` pods (2 CPU / 6Gi): an 8Gi request never fits beside them on a Mac, so
-  # Kueue (BestEffortFIFO) admitted every smaller pod first and go-check waited out its 1h timeout.
+  # Go build parallelism for the native Mac host.
   GOFLAGS: "-p=4"
   GIT_DEPTH: "1"
 
@@ -25,21 +24,35 @@ go-check:
   stage: check
   script:
     - go version
+    # Per-job isolation: toolchain, GOPATH and GOCACHE must live in a dir unique to this job, never the shared $CI_BUILDS_DIR root.
+    - |
+      for v in "$GOPATH" "$GOCACHE" "$(command -v go)"; do
+        case "$v" in
+          *"-$CI_JOB_ID/"*|*"-$CI_JOB_ID") ;;
+          *) echo "FAIL: '$v' is not under a per-job dir (go-*-$CI_JOB_ID)"; exit 1 ;;
+        esac
+      done
     - test -z "$(gofmt -s -l .)" || { gofmt -s -l .; exit 1; }
     - go build ./...
     - go vet ./...
     # Unit tests and the contract test against the vendored 1.6.0 api/openapi.json (no gateway needed).
     - go test ./...
 
-# The Mac host carries no Go: the sha256-pinned (go.dev) darwin-arm64 toolchain go.mod names, and every Go cache, in the
-# job's build dir outside the checkout (gofmt and ./... never walk them); the runner removes it after the job.
+# The Mac host carries no Go: the sha256-pinned (go.dev) darwin-arm64 toolchain go.mod names, and every Go cache, live in a
+# per-job dir (unique by CI_JOB_ID, outside the checkout so gofmt and ./... never walk it), removed in after_script.
 .go-setup:
+  variables:
+    GO_JOB_DIR: /tmp/go-job-$CI_JOB_ID
   before_script:
-    - curl -fsSL --retry 3 -o $CI_BUILDS_DIR/go.tgz https://go.dev/dl/go1.26.11.darwin-arm64.tar.gz
-    - echo "e3a42e67a7a8acf450ebada2b074c7ca863000ca514907b7185b45e8f5cdff57  $CI_BUILDS_DIR/go.tgz" | shasum -a 256 -c -
-    - mkdir -p $CI_BUILDS_DIR/go-tool && tar -C $CI_BUILDS_DIR/go-tool -xzf $CI_BUILDS_DIR/go.tgz && rm $CI_BUILDS_DIR/go.tgz
-    - export PATH=$CI_BUILDS_DIR/go-tool/go/bin:$PATH GOTOOLCHAIN=local GOPATH=$CI_BUILDS_DIR/go-path GOCACHE=$CI_BUILDS_DIR/go-build
+    - mkdir -p "$GO_JOB_DIR"
+    - curl -fsSL --retry 3 -o "$GO_JOB_DIR/go.tgz" https://go.dev/dl/go1.26.11.darwin-arm64.tar.gz
+    - echo "e3a42e67a7a8acf450ebada2b074c7ca863000ca514907b7185b45e8f5cdff57  $GO_JOB_DIR/go.tgz" | shasum -a 256 -c -
+    - mkdir -p "$GO_JOB_DIR/tool" && tar -C "$GO_JOB_DIR/tool" -xzf "$GO_JOB_DIR/go.tgz" && rm "$GO_JOB_DIR/go.tgz"
+    - export PATH="$GO_JOB_DIR/tool/go/bin:$PATH" GOTOOLCHAIN=local GOPATH="$GO_JOB_DIR/path" GOCACHE="$GO_JOB_DIR/build"
     - go version
+  after_script:
+    - chmod -R u+w "$GO_JOB_DIR" 2>/dev/null || true # the module cache is read-only
+    - rm -rf "$GO_JOB_DIR"
 
 # scripts/acceptance/{gateway,test}.sh against fake cargo/curl/go (std-only Rust tests; no gateway needed).
 # gateway.sh still runs python3 (tomllib, 3.11+) heredocs and the Mac host has no such interpreter, so the sha256-pinned
@@ -63,4 +76,4 @@ ci-checks:
     - python3 --version
     - cargo test --locked --manifest-path tools/ci-checks/Cargo.toml
   after_script:
-    - rm -rf "$CI_BUILDS_DIR/python-$CI_JOB_ID"
+    - rm -rf "$CI_BUILDS_DIR/python-$CI_JOB_ID" "$CARGO_HOME"
