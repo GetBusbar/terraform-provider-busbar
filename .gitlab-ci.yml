@@ -24,6 +24,7 @@ go-check:
   extends: .go-setup
   stage: check
   script:
+    - sh scripts/ci/check-ci-config.sh .gitlab-ci.yml # workflow, retry and timeout self-check
     - go version
     # Per-job isolation: toolchain, GOPATH and GOCACHE must live in a dir unique to this job, never the shared $CI_BUILDS_DIR root.
     - |
