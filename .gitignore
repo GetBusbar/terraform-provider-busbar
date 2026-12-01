@@ -13,3 +13,6 @@ crash.log
 
 /tools/ci-checks/target
 /.cargo-home
+
+# The shared go archive (busbar-ci .trusted-go-cache), restored into the checkout by CI
+/.cache/
