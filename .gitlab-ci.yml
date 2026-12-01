@@ -1,7 +1,12 @@
+# dev always (as before, even while a dev->qa MR is open). Other branches: MR pipelines while an MR is open, branch
+# pipelines otherwise (a push to a branch with no MR still gets CI), never both.
 workflow:
   rules:
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_OPEN_MERGE_REQUESTS && $CI_PIPELINE_SOURCE == "push"'
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE == "push"'
     - if: '$CI_PIPELINE_SOURCE == "web"'
 
 stages: [check]
@@ -9,21 +14,23 @@ stages: [check]
 default:
   tags: ["native${BUSBAR_POOL_SUFFIX}"] # ordinary build, vet, tests: class native (Mac host), run once
   interruptible: true
-  retry: { max: 2, when: [runner_system_failure, stuck_or_timeout_failure, scheduler_failure] }
+  # A hang fails at the timeout and is reported, never retried (stuck_or_timeout_failure would triple it).
+  timeout: 30m
+  retry: { max: 2, when: [runner_system_failure, scheduler_failure] }
 
 variables:
   BUSBAR_POOL_SUFFIX: ""   # default for MRs and before the protected group variable exists; the protected group variable (infra gitlab/ pool_suffix.tf) overrides it on protected refs
-  # Go build parallelism for the native Mac host.
-  GOFLAGS: "-p=4"
   GIT_DEPTH: "1"
 
 # The runners are VMs: the Go toolchain must be on PATH (go.mod pins the version).
 go-check:
   variables:
     BUSBAR_JOB_SIZE: M # native compile job: honest host RAM admission charge
+    GOFLAGS: "-p=4" # Go build parallelism for the native Mac host
   extends: .go-setup
   stage: check
   script:
+    - sh scripts/ci/check-ci-config.sh .gitlab-ci.yml # workflow, retry and timeout self-check
     - go version
     # Per-job isolation: toolchain, GOPATH and GOCACHE must live in a dir unique to this job, never the shared $CI_BUILDS_DIR root.
     - |
@@ -38,17 +45,21 @@ go-check:
     - go vet ./...
     # Unit tests and the contract test against the vendored 1.6.0 api/openapi.json (no gateway needed).
     - go test ./...
+    # The committed registry docs (tfplugindocs via go generate) and go.mod/go.sum must match a fresh regenerate and tidy.
+    - go generate ./... && go mod tidy
+    - |
+      test -z "$(git status --porcelain)" || { git status --porcelain; git --no-pager diff; echo "FAIL: run make generate and go mod tidy, and commit the result"; exit 1; }
 
 # The Mac host carries no Go: the sha256-pinned (go.dev) darwin-arm64 toolchain go.mod names, and every Go cache, live in a
 # per-job dir (unique by CI_JOB_ID, outside the checkout so gofmt and ./... never walk it), removed in after_script.
+# Bump GO_VERSION together with GO_SHA256 and the go line in go.mod (GOTOOLCHAIN=local fails loudly on a mismatch).
 .go-setup:
   variables:
     GO_JOB_DIR: /tmp/go-job-$CI_JOB_ID
+    GO_VERSION: "1.26.11"
+    GO_SHA256: e3a42e67a7a8acf450ebada2b074c7ca863000ca514907b7185b45e8f5cdff57
   before_script:
-    - mkdir -p "$GO_JOB_DIR"
-    - curl -fsSL --retry 3 -o "$GO_JOB_DIR/go.tgz" https://go.dev/dl/go1.26.11.darwin-arm64.tar.gz
-    - echo "e3a42e67a7a8acf450ebada2b074c7ca863000ca514907b7185b45e8f5cdff57  $GO_JOB_DIR/go.tgz" | shasum -a 256 -c -
-    - mkdir -p "$GO_JOB_DIR/tool" && tar -C "$GO_JOB_DIR/tool" -xzf "$GO_JOB_DIR/go.tgz" && rm "$GO_JOB_DIR/go.tgz"
+    - sh scripts/ci/fetch-verified.sh "https://go.dev/dl/go$GO_VERSION.darwin-arm64.tar.gz" "$GO_SHA256" "$GO_JOB_DIR/tool"
     - export PATH="$GO_JOB_DIR/tool/go/bin:$PATH" GOTOOLCHAIN=local GOPATH="$GO_JOB_DIR/path" GOCACHE="$GO_JOB_DIR/build"
     - go version
   after_script:
@@ -57,27 +68,27 @@ go-check:
 
 # scripts/acceptance/{gateway,test}.sh against fake cargo/curl/go (std-only Rust tests; no gateway needed).
 # gateway.sh still runs python3 (tomllib, 3.11+) heredocs and the Mac host has no such interpreter, so the sha256-pinned
-# python-build-standalone darwin-arm64 CPython is unpacked into the job's build dir (removed after the job).
+# python-build-standalone darwin-arm64 CPython and CARGO_HOME live in a per-job dir outside the checkout, removed after the job.
+# Runs only when what it tests (or the pipeline config) changes.
 ci-checks:
   stage: check
   tags: ["native${BUSBAR_POOL_SUFFIX}"]
+  rules:
+    - changes: [scripts/acceptance/**/*, scripts/ci/**/*, tools/ci-checks/**/*, .gitlab-ci.yml]
   variables:
     BUSBAR_JOB_SIZE: S
     RUSTUP_TOOLCHAIN: 1.98.0 # the native host's preinstalled toolchain
-    CARGO_HOME: $CI_PROJECT_DIR/.cargo-home
+    CI_CHECKS_JOB_DIR: /tmp/ci-checks-job-$CI_JOB_ID
+    CARGO_HOME: /tmp/ci-checks-job-$CI_JOB_ID/cargo-home
     PY_URL: https://github.com/astral-sh/python-build-standalone/releases/download/20261124/cpython-3.12.16%2B20261124-aarch64-apple-darwin-install_only.tar.gz
     PY_SHA256: 431b99a9c2cdd37ad9b06e425be0e520d2dbce0552abe454257abef592fe3634
   script:
-    - export PY_DIR="$CI_BUILDS_DIR/python-$CI_JOB_ID"
-    - mkdir -p "$PY_DIR"
-    - curl -fsSL --retry 3 -o "$PY_DIR/python.tgz" "$PY_URL"
-    - echo "$PY_SHA256  $PY_DIR/python.tgz" | shasum -a 256 -c -
-    - tar -xzf "$PY_DIR/python.tgz" -C "$PY_DIR"
-    - export PATH="$PY_DIR/python/bin:$PATH"
+    - sh scripts/ci/fetch-verified.sh "$PY_URL" "$PY_SHA256" "$CI_CHECKS_JOB_DIR"
+    - export PATH="$CI_CHECKS_JOB_DIR/python/bin:$PATH"
     - python3 --version
     - cargo test --locked --manifest-path tools/ci-checks/Cargo.toml
   after_script:
-    - rm -rf "$CI_BUILDS_DIR/python-$CI_JOB_ID" "$CARGO_HOME"
+    - rm -rf "$CI_CHECKS_JOB_DIR"
 
 # Protected-ref pipelines (dev, main, qa, tags) must take protected runners: GitLab hands a protected job to
 # an unprotected runner that merge request code shares. BUSBAR_POOL_SUFFIX is a protected group variable
