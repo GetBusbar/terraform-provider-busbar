@@ -3,6 +3,7 @@
 workflow:
   rules:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      variables: {CACHE_POLICY: pull-push} # the protected dev pipeline alone writes the go archive (busbar-ci templates/cache.yml)
     - if: '$CI_OPEN_MERGE_REQUESTS && $CI_PIPELINE_SOURCE == "push"'
       when: never
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
@@ -21,26 +22,29 @@ default:
 variables:
   BUSBAR_POOL_SUFFIX: ""   # default for MRs and before the protected group variable exists; the protected group variable (infra gitlab/ pool_suffix.tf) overrides it on protected refs
   GIT_DEPTH: "1"
+  CACHE_POLICY: pull # busbar-ci templates/cache.yml: every pipeline reads the go archive; only the dev pipeline (workflow) writes it
+  CACHE_SCOPE: ""
 
 # The runners are VMs: the Go toolchain must be on PATH (go.mod pins the version).
 go-check:
   variables:
     BUSBAR_JOB_SIZE: M # native compile job: honest host RAM admission charge
-    GOFLAGS: "-p=4" # Go build parallelism for the native Mac host
-  extends: .go-setup
+    GOFLAGS: "-p=4 -modcacherw" # Go build parallelism for the native Mac host; a module cache the slot sweep can remove
+  extends: [.go-setup, .trusted-go-cache]
   stage: check
   script:
-    - sh scripts/ci/check-ci-config.sh .gitlab-ci.yml # workflow, retry and timeout self-check
+    - sh scripts/ci/check-ci-config.sh .gitlab-ci.yml # workflow, retry, timeout and go archive self-check
     - go version
-    # Per-job isolation: toolchain, GOPATH and GOCACHE must live in a dir unique to this job, never the shared $CI_BUILDS_DIR root.
+    # Per-job isolation: the toolchain lives in a dir unique to this job, never the shared $CI_BUILDS_DIR root; GOPATH and
+    # GOCACHE are the go archive's paths in this job's checkout (check-ci-config.sh).
     - |
-      for v in "$GOPATH" "$GOCACHE" "$(command -v go)"; do
+      for v in "$(command -v go)"; do
         case "$v" in
           *"-$CI_JOB_ID/"*|*"-$CI_JOB_ID") ;;
           *) echo "FAIL: '$v' is not under a per-job dir (go-*-$CI_JOB_ID)"; exit 1 ;;
         esac
       done
-    - test -z "$(gofmt -s -l .)" || { gofmt -s -l .; exit 1; }
+    - test -z "$(git ls-files -z '*.go' | xargs -0 gofmt -s -l)" || { git ls-files -z '*.go' | xargs -0 gofmt -s -l; exit 1; } # tracked files only: the go archive sits in the checkout
     - go build ./...
     - go vet ./...
     # Unit tests and the contract test against the vendored 1.6.0 api/openapi.json (no gateway needed).
@@ -50,8 +54,11 @@ go-check:
     - |
       test -z "$(git status --porcelain)" || { git status --porcelain; git --no-pager diff; echo "FAIL: run make generate and go mod tidy, and commit the result"; exit 1; }
 
-# The Mac host carries no Go: the sha256-pinned (go.dev) darwin-arm64 toolchain go.mod names, and every Go cache, live in a
-# per-job dir (unique by CI_JOB_ID, outside the checkout so gofmt and ./... never walk it), removed in after_script.
+# The Mac host carries no Go: the sha256-pinned (go.dev) darwin-arm64 toolchain go.mod names is unpacked into a per-job
+# dir (unique by CI_JOB_ID, outside the checkout), removed in after_script. Its archive, the modules and the build cache
+# come from the shared go archive (busbar-ci .trusted-go-cache: .cache/go and .cache/go-build in the checkout, git-ignored,
+# one archive per go.sum on the MinIO cache, read everywhere, written only by the dev pipeline), so a job reaches the WAN
+# only on a miss; the toolchain archive is checked against GO_SHA256 before every use.
 # Bump GO_VERSION together with GO_SHA256 and the go line in go.mod (GOTOOLCHAIN=local fails loudly on a mismatch).
 .go-setup:
   variables:
@@ -59,11 +66,11 @@ go-check:
     GO_VERSION: "1.26.11"
     GO_SHA256: e3a42e67a7a8acf450ebada2b074c7ca863000ca514907b7185b45e8f5cdff57
   before_script:
-    - sh scripts/ci/fetch-verified.sh "https://go.dev/dl/go$GO_VERSION.darwin-arm64.tar.gz" "$GO_SHA256" "$GO_JOB_DIR/tool"
-    - export PATH="$GO_JOB_DIR/tool/go/bin:$PATH" GOTOOLCHAIN=local GOPATH="$GO_JOB_DIR/path" GOCACHE="$GO_JOB_DIR/build"
+    - sh scripts/ci/fetch-verified.sh "https://go.dev/dl/go$GO_VERSION.darwin-arm64.tar.gz" "$GO_SHA256" "$GO_JOB_DIR/tool" "$CI_PROJECT_DIR/.cache/go/pkg/mod/cache/dl/go$GO_VERSION.darwin-arm64.tar.gz"
+    - export PATH="$GO_JOB_DIR/tool/go/bin:$PATH" GOTOOLCHAIN=local GOPATH="$CI_PROJECT_DIR/.cache/go" GOCACHE="$CI_PROJECT_DIR/.cache/go-build"
     - go version
   after_script:
-    - chmod -R u+w "$GO_JOB_DIR" 2>/dev/null || true # the module cache is read-only
+    - chmod -R u+w "$GO_JOB_DIR" 2>/dev/null || true
     - rm -rf "$GO_JOB_DIR"
 
 # scripts/acceptance/{gateway,test}.sh against fake cargo/curl/go (std-only Rust tests; no gateway needed).
@@ -102,3 +109,8 @@ ci-pool-tags:
       bad=$(awk '/^[[:space:]]*tags:[[:space:]]*\[(native|linux|x86)([^-[:alnum:]_]|$)/ {print FILENAME":"FNR": "$0}' .gitlab-ci.yml)
       if [ -n "$bad" ]; then echo "FAIL: protected-ref pipelines would run these on an unprotected runner (write the tag with the BUSBAR_POOL_SUFFIX suffix):"; echo "$bad"; exit 1; fi
       grep -q '^  BUSBAR_POOL_SUFFIX: ""' .gitlab-ci.yml || { echo 'FAIL: .gitlab-ci.yml does not declare the default BUSBAR_POOL_SUFFIX: "" under variables:'; exit 1; }
+
+include:
+  - project: GetBusbar/busbar-ci
+    ref: main
+    file: templates/cache.yml # .trusted-go-cache: the shared go archive go-check extends
