@@ -1,11 +1,15 @@
 #!/bin/sh
-# fetch-verified.sh URL SHA256 DEST: download a pinned tarball, check its SHA-256, unpack it into DEST (created if
-# missing) and remove the tarball. Shared by the Go toolchain and CPython installs in .gitlab-ci.yml.
+# fetch-verified.sh URL SHA256 DEST [ARCHIVE]: download a pinned tarball, check its SHA-256, unpack it into DEST (created
+# if missing). Shared by the Go toolchain and CPython installs in .gitlab-ci.yml. Without ARCHIVE the tarball is removed
+# after unpacking. With ARCHIVE it is kept there (a path inside a CI cache): it is downloaded only when the kept copy is
+# missing or fails its SHA-256, and checked before every use; other files beside it (an old version) are removed.
 set -eu
-url="$1" sha="$2" dest="$3"
+url="$1" sha="$2" dest="$3" keep="${4:-}"
 mkdir -p "$dest"
-tgz="$dest/.download.tgz"
-curl -fsSL --retry 3 -o "$tgz" "$url"
+tgz="${keep:-$dest/.download.tgz}"
+mkdir -p "$(dirname "$tgz")"
+if [ -n "$keep" ]; then find "$(dirname "$tgz")" -type f ! -name "$(basename "$tgz")" -delete; fi
+echo "$sha  $tgz" | shasum -a 256 -c - >/dev/null 2>&1 || curl -fsSL --retry 3 -o "$tgz" "$url"
 echo "$sha  $tgz" | shasum -a 256 -c -
 tar -xzf "$tgz" -C "$dest"
-rm -f "$tgz"
+if [ -z "$keep" ]; then rm -f "$tgz"; fi
