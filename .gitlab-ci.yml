@@ -2,6 +2,10 @@
 # pipelines otherwise (a push to a branch with no MR still gets CI), never both.
 workflow:
   rules:
+    - if: '$CI_COMMIT_TAG && $CI_COMMIT_TAG !~ /^v[0-9]/' # owner directive #50: release tags only (archive/* and every other tag never)
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH !~ /^(dev|qa|main|train\/.+)$/' # owner directive #50: branch pushes only on dev, qa, main and the merge train
+      when: never
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
       variables: {CACHE_POLICY: pull-push} # the protected dev pipeline alone writes the go archive (busbar-ci templates/cache.yml)
     - if: '$CI_OPEN_MERGE_REQUESTS && $CI_PIPELINE_SOURCE == "push"'
