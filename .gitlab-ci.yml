@@ -118,6 +118,9 @@ ci-pool-tags:
       grep -q '^  BUSBAR_POOL_SUFFIX: ""' .gitlab-ci.yml || { echo 'FAIL: .gitlab-ci.yml does not declare the default BUSBAR_POOL_SUFFIX: "" under variables:'; exit 1; }
 
 include:
+  - local: .gitlab/ci/protected-unix-guard.yml
+    rules:
+      - if: '$CI_COMMIT_REF_PROTECTED == "true" && $CI_PIPELINE_SOURCE != "merge_request_event"'
   - project: GetBusbar/busbar-ci
     ref: main
     file: templates/cache.yml # .trusted-go-cache: the shared go archive go-check extends

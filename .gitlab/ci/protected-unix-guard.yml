@@ -1,0 +1,3 @@
+# Only the checkout's pool guard receives this fallback on protected refs.
+ci-pool-tags:
+  variables: {BUSBAR_POOL_SUFFIX: "-protected"}
