@@ -105,6 +105,13 @@ ci-pool-tags:
   tags: ["native${BUSBAR_POOL_SUFFIX}"]
   interruptible: true
   script:
+    - |
+      awk '
+        /^ci-pool-tags:/ { guard = 1; next }
+        /^[^[:space:]#]/ { guard = 0 }
+        guard && /^  tags: \["nix\$\{BUSBAR_POOL_SUFFIX\}"\]/ { unix = 1 }
+        END { if (!unix) { print "ci-pool-tags requires the Unix pool for its ref"; exit 1 } }
+      ' .gitlab-ci.yml
     - |   # a literal unprotected class tag (native, linux, x86) in this repository's CI YAML is refused
       bad=$(awk '/^[[:space:]]*tags:[[:space:]]*\[(native|linux|x86)([^-[:alnum:]_]|$)/ {print FILENAME":"FNR": "$0}' .gitlab-ci.yml)
       if [ -n "$bad" ]; then echo "FAIL: protected-ref pipelines would run these on an unprotected runner (write the tag with the BUSBAR_POOL_SUFFIX suffix):"; echo "$bad"; exit 1; fi
