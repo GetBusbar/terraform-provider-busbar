@@ -29,7 +29,7 @@ variables:
 # The runners are VMs: the Go toolchain must be on PATH (go.mod pins the version).
 go-check:
   variables:
-    BUSBAR_JOB_SIZE: M # native compile job: honest host RAM admission charge
+    DISPATCH_JOB_SIZE: M # native compile job: honest host RAM admission charge
     GOFLAGS: "-p=4 -modcacherw" # Go build parallelism for the native Mac host; a module cache the slot sweep can remove
   extends: [.go-setup, .trusted-go-cache]
   stage: check
@@ -82,7 +82,7 @@ ci-checks:
   rules:
     - changes: [scripts/acceptance/**/*, scripts/ci/**/*, tools/ci-checks/**/*, .gitlab-ci.yml]
   variables:
-    BUSBAR_JOB_SIZE: S
+    DISPATCH_JOB_SIZE: S
     RUST_VERSION: "1.98.0"
     RUST_CARGO_SHA256: ae556d0783f4ab2a6fccd4674158df08cf36526b73de03b7fde0e10b2bfc3d2e
     RUST_COMPILER_SHA256: 7b39cbbb11995584741b5821511b8706ab8ecab3bc7e12b11fb1ab50cab9d079
