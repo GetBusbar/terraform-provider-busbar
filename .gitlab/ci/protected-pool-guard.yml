@@ -1,3 +1,3 @@
-# Keep the guard on the native protected class pending verified nix-protected routing.
+# Keep the guard on the confirmed macOS protected class pending verified nix-protected routing.
 ci-pool-tags:
-  variables: {BUSBAR_POOL_GUARD_TAG: native-protected}
+  variables: {BUSBAR_POOL_GUARD_TAG: mac-protected}
