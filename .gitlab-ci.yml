@@ -13,7 +13,7 @@ workflow:
 stages: [check]
 
 default:
-  tags: ["native${BUSBAR_POOL_SUFFIX}"] # ordinary build, vet, tests: class native (Mac host), run once
+  tags: ["mac${BUSBAR_POOL_SUFFIX}"] # build, vet and tests use the Darwin arm64 toolchain
   interruptible: true
   # A hang fails at the timeout and is reported, never retried (stuck_or_timeout_failure would triple it).
   timeout: 30m
@@ -21,6 +21,7 @@ default:
 
 variables:
   BUSBAR_POOL_SUFFIX: ""   # default for MRs and before the protected group variable exists; the protected group variable (infra gitlab/ pool_suffix.tf) overrides it on protected refs
+  BUSBAR_POOL_GUARD_TAG: nix # protected pipelines override this on the guard job itself
   GIT_DEPTH: "1"
   CACHE_POLICY: pull # busbar-ci templates/cache.yml: every pipeline reads the go archive; only the dev pipeline (workflow) writes it
   CACHE_SCOPE: ""
@@ -74,43 +75,68 @@ go-check:
     - rm -rf "$GO_JOB_DIR"
 
 # scripts/acceptance/{gateway,test}.sh against fake cargo/curl/go (std-only Rust tests; no gateway needed).
-# gateway.sh still runs python3 (tomllib, 3.11+) heredocs and the Mac host has no such interpreter, so the sha256-pinned
-# python-build-standalone darwin-arm64 CPython and CARGO_HOME live in a per-job dir outside the checkout, removed after the job.
+# The job installs pinned Darwin arm64 Rust and CPython in its own directory. gateway.sh needs Python 3.11+ for tomllib.
 # Runs only when what it tests (or the pipeline config) changes.
 ci-checks:
   stage: check
-  tags: ["native${BUSBAR_POOL_SUFFIX}"]
   rules:
     - changes: [scripts/acceptance/**/*, scripts/ci/**/*, tools/ci-checks/**/*, .gitlab-ci.yml]
   variables:
     BUSBAR_JOB_SIZE: S
-    RUSTUP_TOOLCHAIN: 1.98.0 # the native host's preinstalled toolchain
+    RUST_VERSION: "1.98.0"
+    RUST_CARGO_SHA256: ae556d0783f4ab2a6fccd4674158df08cf36526b73de03b7fde0e10b2bfc3d2e
+    RUST_COMPILER_SHA256: 7b39cbbb11995584741b5821511b8706ab8ecab3bc7e12b11fb1ab50cab9d079
+    RUST_STD_SHA256: 49dc82ff5b6fb033baa6e85635ed9cf07a27e5297a22314808ab4cf65a81335a
     CI_CHECKS_JOB_DIR: /tmp/ci-checks-job-$CI_JOB_ID
     CARGO_HOME: /tmp/ci-checks-job-$CI_JOB_ID/cargo-home
     PY_URL: https://github.com/astral-sh/python-build-standalone/releases/download/20261124/cpython-3.12.16%2B20261124-aarch64-apple-darwin-install_only.tar.gz
     PY_SHA256: 431b99a9c2cdd37ad9b06e425be0e520d2dbce0552abe454257abef592fe3634
   script:
     - sh scripts/ci/fetch-verified.sh "$PY_URL" "$PY_SHA256" "$CI_CHECKS_JOB_DIR"
-    - export PATH="$CI_CHECKS_JOB_DIR/python/bin:$PATH"
+    - |
+      set -e
+      rust_target="$RUST_VERSION-aarch64-apple-darwin"
+      for component in "cargo:$RUST_CARGO_SHA256" "rustc:$RUST_COMPILER_SHA256" "rust-std:$RUST_STD_SHA256"; do
+        package="${component%%:*}-$rust_target"
+        sh scripts/ci/fetch-verified.sh "https://static.rust-lang.org/dist/$package.tar.gz" "${component#*:}" "$CI_CHECKS_JOB_DIR"
+        sh "$CI_CHECKS_JOB_DIR/$package/install.sh" --prefix="$CI_CHECKS_JOB_DIR/rust" --disable-ldconfig
+        rm -rf "$CI_CHECKS_JOB_DIR/$package"
+      done
+    - export PATH="$CI_CHECKS_JOB_DIR/python/bin:$CI_CHECKS_JOB_DIR/rust/bin:$PATH"
     - python3 --version
     - cargo test --locked --manifest-path tools/ci-checks/Cargo.toml
   after_script:
     - rm -rf "$CI_CHECKS_JOB_DIR"
 
-# Protected-ref pipelines (dev, main, qa, tags) must take protected runners: GitLab hands a protected job to
-# an unprotected runner that merge request code shares. BUSBAR_POOL_SUFFIX is a protected group variable
-# ("-protected" on protected refs, empty elsewhere), so a class tag is written "native${BUSBAR_POOL_SUFFIX}".
+# Protected-ref pipelines (dev, main, qa, tags) must use protected runners to keep them apart from shared MR jobs.
+# BUSBAR_POOL_SUFFIX is a protected group variable
+# ("-protected" on protected refs, empty elsewhere), so the Darwin tag is written "mac${BUSBAR_POOL_SUFFIX}".
 ci-pool-tags:
   stage: check
-  tags: ["native${BUSBAR_POOL_SUFFIX}"]
+  tags: ["${BUSBAR_POOL_GUARD_TAG}"]
   interruptible: true
   script:
-    - |   # a literal unprotected class tag (native, linux, x86) in this repository's CI YAML is refused
-      bad=$(awk '/^[[:space:]]*tags:[[:space:]]*\[(native|linux|x86)([^-[:alnum:]_]|$)/ {print FILENAME":"FNR": "$0}' .gitlab-ci.yml)
+    - |
+      awk '
+        /^ci-pool-tags:/ { guard = 1; next }
+        /^[^[:space:]#]/ { guard = 0 }
+        guard && /^  tags: \["\$\{BUSBAR_POOL_GUARD_TAG\}"\]/ { routed = 1 }
+        END { if (!routed) { print "ci-pool-tags requires the pool tag for its ref"; exit 1 } }
+      ' .gitlab-ci.yml
+      expected=nix
+      if [ "$CI_COMMIT_REF_PROTECTED" = true ] && [ "$CI_PIPELINE_SOURCE" != merge_request_event ]; then
+        expected=mac-protected
+      fi
+      test "$BUSBAR_POOL_GUARD_TAG" = "$expected" || { echo "FAIL: ci-pool-tags requires $expected for this ref"; exit 1; }
+    - |   # Refuse literal unprotected class tags in the CI YAML.
+      bad=$(awk '/^[[:space:]]*tags:[[:space:]]*\[["\047]?(mac|native|nix|linux|x86)([^-[:alnum:]_$]|$)/ {print FILENAME":"FNR": "$0}' .gitlab-ci.yml)
       if [ -n "$bad" ]; then echo "FAIL: protected-ref pipelines would run these on an unprotected runner (write the tag with the BUSBAR_POOL_SUFFIX suffix):"; echo "$bad"; exit 1; fi
       grep -q '^  BUSBAR_POOL_SUFFIX: ""' .gitlab-ci.yml || { echo 'FAIL: .gitlab-ci.yml does not declare the default BUSBAR_POOL_SUFFIX: "" under variables:'; exit 1; }
 
 include:
+  - local: .gitlab/ci/protected-pool-guard.yml
+    rules:
+      - if: '$CI_COMMIT_REF_PROTECTED == "true" && $CI_PIPELINE_SOURCE != "merge_request_event"'
   - project: GetBusbar/busbar-ci
     ref: main
     file: templates/cache.yml # .trusted-go-cache: the shared go archive go-check extends
