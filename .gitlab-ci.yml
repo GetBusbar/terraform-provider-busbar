@@ -21,6 +21,7 @@ default:
 
 variables:
   BUSBAR_POOL_SUFFIX: ""   # default for MRs and before the protected group variable exists; the protected group variable (infra gitlab/ pool_suffix.tf) overrides it on protected refs
+  BUSBAR_POOL_GUARD_TAG: nix # protected pipelines override this on the guard job itself
   GIT_DEPTH: "1"
   CACHE_POLICY: pull # busbar-ci templates/cache.yml: every pipeline reads the go archive; only the dev pipeline (workflow) writes it
   CACHE_SCOPE: ""
@@ -102,23 +103,28 @@ ci-checks:
 # ("-protected" on protected refs, empty elsewhere), so a class tag is written "native${BUSBAR_POOL_SUFFIX}".
 ci-pool-tags:
   stage: check
-  tags: ["nix${BUSBAR_POOL_SUFFIX}"]
+  tags: ["${BUSBAR_POOL_GUARD_TAG}"]
   interruptible: true
   script:
     - |
       awk '
         /^ci-pool-tags:/ { guard = 1; next }
         /^[^[:space:]#]/ { guard = 0 }
-        guard && /^  tags: \["nix\$\{BUSBAR_POOL_SUFFIX\}"\]/ { unix = 1 }
-        END { if (!unix) { print "ci-pool-tags requires the Unix pool for its ref"; exit 1 } }
+        guard && /^  tags: \["\$\{BUSBAR_POOL_GUARD_TAG\}"\]/ { routed = 1 }
+        END { if (!routed) { print "ci-pool-tags requires the pool tag for its ref"; exit 1 } }
       ' .gitlab-ci.yml
-    - |   # a literal unprotected class tag (native, linux, x86) in this repository's CI YAML is refused
+      expected=nix
+      if [ "$CI_COMMIT_REF_PROTECTED" = true ] && [ "$CI_PIPELINE_SOURCE" != merge_request_event ]; then
+        expected=native-protected
+      fi
+      test "$BUSBAR_POOL_GUARD_TAG" = "$expected" || { echo "FAIL: ci-pool-tags requires $expected for this ref"; exit 1; }
+    - |   # a literal unprotected class tag (native, nix, linux, x86) in this repository's CI YAML is refused
       bad=$(awk '/^[[:space:]]*tags:[[:space:]]*\[(native|nix|linux|x86)([^-[:alnum:]_]|$)/ {print FILENAME":"FNR": "$0}' .gitlab-ci.yml)
       if [ -n "$bad" ]; then echo "FAIL: protected-ref pipelines would run these on an unprotected runner (write the tag with the BUSBAR_POOL_SUFFIX suffix):"; echo "$bad"; exit 1; fi
       grep -q '^  BUSBAR_POOL_SUFFIX: ""' .gitlab-ci.yml || { echo 'FAIL: .gitlab-ci.yml does not declare the default BUSBAR_POOL_SUFFIX: "" under variables:'; exit 1; }
 
 include:
-  - local: .gitlab/ci/protected-unix-guard.yml
+  - local: .gitlab/ci/protected-pool-guard.yml
     rules:
       - if: '$CI_COMMIT_REF_PROTECTED == "true" && $CI_PIPELINE_SOURCE != "merge_request_event"'
   - project: GetBusbar/busbar-ci
