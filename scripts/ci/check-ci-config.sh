@@ -15,6 +15,10 @@ grep -Eq "^ *- if: '\\\$CI_OPEN_MERGE_REQUESTS && \\\$CI_PIPELINE_SOURCE == \"pu
   fail "workflow:rules lacks the '\$CI_OPEN_MERGE_REQUESTS && push -> never' rule (duplicate pipelines on MR branches)"
 grep -Eq "^ *- if: '\\\$CI_COMMIT_BRANCH && \\\$CI_PIPELINE_SOURCE == \"push\"'" "$f" ||
   fail "workflow:rules lacks a branch push rule (a push to a branch with no open MR gets no pipeline)"
+grep -Fq -- "- if: '\$CI_PIPELINE_SOURCE == \"push\" && \$CI_COMMIT_BRANCH && \$CI_COMMIT_BRANCH !~ /^(dev|qa|main|train\\/.+)\$/'" "$f" ||
+  fail "workflow:rules lacks the never-guard for pushes to branches other than dev, qa, main and train/* (owner directive #50)"
+grep -Fq -- "- if: '\$CI_COMMIT_TAG && \$CI_COMMIT_TAG !~ /^v[0-9]/'" "$f" ||
+  fail "workflow:rules lacks the never-guard for tags other than v* releases (owner directive #50)"
 grep -Eq '^ *retry:.*stuck_or_timeout_failure' "$f" && fail "retry.when includes stuck_or_timeout_failure"
 grep -Eq '^  timeout: [0-9]+ ?m' "$f" || fail "default: sets no job timeout"
 grep -Eq "file: templates/cache.yml" "$f" || fail "busbar-ci templates/cache.yml is not included"
