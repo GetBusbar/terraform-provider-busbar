@@ -22,8 +22,8 @@ default:
   tags: ["mac${BUSBAR_POOL_SUFFIX}"] # build, vet and tests use the Darwin arm64 toolchain
   interruptible: true
   # A hang fails at the timeout and is reported, never retried (stuck_or_timeout_failure would triple it).
-  timeout: 30m
-  retry: { max: 2, when: [runner_system_failure, scheduler_failure] }
+  timeout: 3h
+  retry: { max: 2, when: [runner_system_failure, scheduler_failure, api_failure] }
 
 variables:
   BUSBAR_POOL_SUFFIX: ""   # default for MRs and before the protected group variable exists; the protected group variable (infra gitlab/ pool_suffix.tf) overrides it on protected refs

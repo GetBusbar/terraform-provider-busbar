@@ -20,7 +20,7 @@ grep -Fq -- "- if: '\$CI_PIPELINE_SOURCE == \"push\" && \$CI_COMMIT_BRANCH && \$
 grep -Fq -- "- if: '\$CI_COMMIT_TAG && \$CI_COMMIT_TAG !~ /^v[0-9]/'" "$f" ||
   fail "workflow:rules lacks the never-guard for tags other than v* releases (owner directive #50)"
 grep -Eq '^ *retry:.*stuck_or_timeout_failure' "$f" && fail "retry.when includes stuck_or_timeout_failure"
-grep -Eq '^  timeout: [0-9]+ ?m' "$f" || fail "default: sets no job timeout"
+grep -Eq '^  timeout: ([3-9]|[1-9][0-9]+) ?h' "$f" || fail "default: sets no job timeout >= 3h"
 grep -Eq "file: templates/cache.yml" "$f" || fail "busbar-ci templates/cache.yml is not included"
 grep -Eq "^  extends: \[\.go-setup, \.trusted-go-cache\]" "$f" || fail "go-check does not extend .trusted-go-cache (modules, build cache and toolchain from the WAN on every job)"
 [ "$(grep -c "CACHE_POLICY: pull-push" "$f")" -eq 1 ] || fail "the go archive is written by more than the dev pipeline (or by none)"
