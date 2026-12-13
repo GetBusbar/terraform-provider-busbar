@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -24,8 +25,9 @@ import (
 )
 
 const (
-	virtualKeysPath = "/keys"
-	keyETagState    = "key_etag"
+	virtualKeysPath   = "/keys"
+	keyETagState      = "key_etag"
+	pendingMintPrefix = "terraform-mint-"
 )
 
 func virtualKeyPath(id string) string {
@@ -331,8 +333,15 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 		body.Issue = []string{issue}
 	}
 
-	view, err := r.mint(ctx, body)
+	view, pending, err := r.mint(ctx, body)
 	if err != nil {
+		if pending != "" {
+			// A non-null state survives a failed create. The pending ID is
+			// recognizable even when the next apply skips refresh.
+			plan.ID = types.StringValue(pending)
+			resp.Diagnostics.Append(resp.State.Set(context.WithoutCancel(ctx), &plan)...)
+			finalizePartialState(&resp.State, &resp.Diagnostics)
+		}
 		resp.Diagnostics.AddError("Failed to create virtual key", err.Error())
 		return
 	}
@@ -359,7 +368,7 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 	// Keep the returned ID even on an incomplete response so Terraform can clean up the minted key.
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 	if resp.Private != nil && strongETag(view.ETag) {
-		resp.Diagnostics.Append(resp.Private.SetKey(ctx, keyETagState, encodeKeyETag(view.ETag))...)
+		resp.Diagnostics.Append(resp.Private.SetKey(ctx, keyETagState, encodeETag(view.ETag))...)
 	}
 	if disable && (view.Enabled == nil || *view.Enabled) {
 		if resp.Diagnostics.HasError() {
@@ -384,7 +393,7 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 		applyKeyView(&plan, updated, resp.Diagnostics.AddError)
 		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 		if resp.Private != nil {
-			resp.Diagnostics.Append(resp.Private.SetKey(ctx, keyETagState, encodeKeyETag(updated.ETag))...)
+			resp.Diagnostics.Append(resp.Private.SetKey(ctx, keyETagState, encodeETag(updated.ETag))...)
 		}
 	}
 }
@@ -396,7 +405,22 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 		return
 	}
 
-	view, err := r.readKey(ctx, state.ID.ValueString())
+	id := state.ID.ValueString()
+	var minted *keyView
+	if strings.HasPrefix(id, pendingMintPrefix) {
+		var err error
+		minted, err = r.resolveMint(ctx, id)
+		if err != nil {
+			resp.Diagnostics.AddError("Pending virtual key mint", err.Error())
+			return
+		}
+		if minted == nil {
+			resp.State.RemoveResource(ctx)
+			return
+		}
+		id = minted.ID
+	}
+	view, err := r.readKey(ctx, id)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to read virtual key", err.Error())
 		return
@@ -407,12 +431,19 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 	}
 
 	applyKeyView(&state, view, resp.Diagnostics.AddError)
+	if minted != nil {
+		state.Token = optString(minted.Token)
+		if credential, _ := minted.mintedCredential(state.Issue.ValueString()); credential != nil {
+			state.IssuedPublicID = types.StringValue(credential.PublicID)
+			state.IssuedSecret = types.StringValue(credential.Secret)
+		}
+	}
 	if resp.Diagnostics.HasError() {
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 	if resp.Private != nil {
-		resp.Diagnostics.Append(resp.Private.SetKey(ctx, keyETagState, encodeKeyETag(view.ETag))...)
+		resp.Diagnostics.Append(resp.Private.SetKey(ctx, keyETagState, encodeETag(view.ETag))...)
 	}
 }
 
@@ -436,6 +467,10 @@ func (r *virtualKeyResource) Update(ctx context.Context, req resource.UpdateRequ
 
 	var view *keyView
 	id := state.ID.ValueString()
+	if strings.HasPrefix(id, pendingMintPrefix) {
+		resp.Diagnostics.AddError("Pending virtual key mint", "Refresh and create a new plan to reconcile the pending mint.")
+		return
+	}
 	if body.Group != nil || body.Enabled != nil {
 		storedETag, diags := req.Private.GetKey(ctx, keyETagState)
 		resp.Diagnostics.Append(diags...)
@@ -479,19 +514,19 @@ func (r *virtualKeyResource) Update(ctx context.Context, req resource.UpdateRequ
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 	if resp.Private != nil {
-		resp.Diagnostics.Append(resp.Private.SetKey(ctx, keyETagState, encodeKeyETag(view.ETag))...)
+		resp.Diagnostics.Append(resp.Private.SetKey(ctx, keyETagState, encodeETag(view.ETag))...)
 	}
 }
 
 // mint retries only with the same action and exact bytes, then reads its receipt.
-func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyView, error) {
+func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyView, string, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, adminRequestError(err)
+		return nil, "", adminRequestError(err)
 	}
-	action := "terraform-mint-" + rand.Text()
+	action := pendingMintPrefix + rand.Text()
 	payload, err := json.Marshal(body)
 	if err != nil {
-		return nil, fmt.Errorf("could not encode the mint request")
+		return nil, "", fmt.Errorf("could not encode the mint request")
 	}
 	post := func(ctx context.Context) (*keyView, bool, error) {
 		response, err := r.client.doJSONWithHeaders(ctx, http.MethodPost, virtualKeysPath, bytes.NewReader(payload), "", action)
@@ -515,7 +550,7 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 	}
 	view, uncertain, err := post(ctx)
 	if !uncertain {
-		return view, err
+		return view, "", err
 	}
 
 	recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
@@ -527,15 +562,40 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 	}
 	if replay != nil {
 		if view != nil && replay.ID != view.ID {
-			return view, nil
+			return view, "", nil
 		}
 		view = replay
 		if view.Token != nil && *view.Token != "" {
-			return view, nil
+			return view, "", nil
 		}
 	}
-	response, lookupErr := r.client.do(recovery, http.MethodGet, "/operations/"+url.PathEscape(action), nil)
-	if lookupErr == nil && response.StatusCode == http.StatusOK {
+	minted, lookupErr := r.resolveMint(recovery, action)
+	if lookupErr == nil {
+		if minted == nil && view == nil {
+			return nil, "", fmt.Errorf("the gateway rejected mint operation %s", action)
+		}
+		if minted != nil && (view == nil || view.ID == minted.ID) {
+			readback, err := r.readKey(recovery, minted.ID)
+			if err == nil && readback != nil && readback.State != "tombstoned" {
+				readback.Token, readback.Issued = minted.Token, minted.Issued
+				return readback, "", nil
+			}
+			if view == nil {
+				view = minted
+			}
+		}
+	}
+	if view != nil {
+		return view, "", nil
+	}
+	return nil, action, lookupErr
+}
+
+// A missing receipt may have expired. Only an explicit rejection establishes
+// that it is safe to discard the pending action without revoking a key.
+func (r *virtualKeyResource) resolveMint(ctx context.Context, action string) (*keyView, error) {
+	response, err := r.client.do(ctx, http.MethodGet, "/operations/"+url.PathEscape(action), nil)
+	if err == nil && response.StatusCode == http.StatusOK {
 		var receipt struct {
 			Action   string          `json:"idempotency_key"`
 			State    string          `json:"state"`
@@ -543,35 +603,17 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 			Response json.RawMessage `json:"response"`
 		}
 		if response.decode(&receipt) == nil && receipt.Action == action {
-			if view == nil && receipt.State == "rejected" {
-				return nil, fmt.Errorf("the gateway rejected mint operation %s (status %d)", action, receipt.Status)
+			if receipt.State == "rejected" {
+				return nil, nil
 			}
 			var minted keyView
 			if receipt.State == "applied" && receipt.Status == http.StatusCreated && json.Unmarshal(receipt.Response, &minted) == nil &&
-				minted.ID != "" && (view == nil || view.ID == minted.ID) {
-				readback, err := r.readKey(recovery, minted.ID)
-				if err == nil && readback != nil && readback.State != "tombstoned" {
-					readback.Token, readback.Issued = minted.Token, minted.Issued
-					return readback, nil
-				}
-				if view == nil {
-					view = &minted
-				}
+				minted.ID != "" && !strings.HasPrefix(minted.ID, pendingMintPrefix) {
+				return &minted, nil
 			}
 		}
 	}
-	if view != nil {
-		return view, nil
-	}
-	return nil, fmt.Errorf("mint outcome could not be confirmed for operation %s; check /operations/%s before starting a new mint", action, action)
-}
-
-func encodeKeyETag(etag string) []byte {
-	if etag == "" {
-		return nil
-	}
-	encoded, _ := json.Marshal(etag)
-	return encoded
+	return nil, fmt.Errorf("mint outcome could not be confirmed for operation %s; check /operations/%s and reconcile the pending mint before removing it from Terraform state", action, action)
 }
 
 func keyETag(response *adminResponse, view *keyView) string {
@@ -723,7 +765,19 @@ func (r *virtualKeyResource) Delete(ctx context.Context, req resource.DeleteRequ
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if err := r.deleteKey(ctx, state.ID.ValueString()); err != nil {
+	id := state.ID.ValueString()
+	if strings.HasPrefix(id, pendingMintPrefix) {
+		minted, err := r.resolveMint(ctx, id)
+		if err != nil {
+			resp.Diagnostics.AddError("Pending virtual key mint", err.Error())
+			return
+		}
+		if minted == nil {
+			return
+		}
+		id = minted.ID
+	}
+	if err := r.deleteKey(ctx, id); err != nil {
 		resp.Diagnostics.AddError("Failed to delete virtual key", err.Error())
 	}
 }

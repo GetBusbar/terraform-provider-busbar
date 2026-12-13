@@ -119,9 +119,8 @@ struct GatewayCleanup(PathBuf);
 
 impl Drop for GatewayCleanup {
     fn drop(&mut self) {
-        let pid = fs::read_to_string(&self.0).or_else(|_| {
-            fs::read_to_string(self.0.with_extension("pending"))
-        });
+        let pid = fs::read_to_string(&self.0)
+            .or_else(|_| fs::read_to_string(self.0.with_extension("pending")));
         if let Ok(pid) = pid {
             let pid = pid.trim();
             if pid.parse::<u32>().is_ok_and(|value| value > 1) {
@@ -350,7 +349,10 @@ fn boot_requires_archive_and_checks_live_module() {
     executable(&f.bin.join("curl"), FAKE_CURL);
     for (index, (module, kind, health, expect_ok)) in cases.into_iter().enumerate() {
         let pid_file = f.root.join(format!("child-{index}"));
-        f.env.insert("CHILD_PID_FILE".into(), pid_file.to_string_lossy().into_owned());
+        f.env.insert(
+            "CHILD_PID_FILE".into(),
+            pid_file.to_string_lossy().into_owned(),
+        );
         let _cleanup = GatewayCleanup(pid_file.clone());
         fs::write(
             f.root.join("definition.json"),
@@ -452,7 +454,7 @@ fn acceptance_hook_refuses_missing_required_configuration() {
 }
 
 #[test]
-fn ci_config_rejects_missing_workflow_action_reordering_and_job_timeout() {
+fn ci_config_rejects_workflow_rule_changes_and_missing_job_timeout() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let f = Fixture::new("ci-config");
     let repo = repo();
@@ -469,11 +471,25 @@ fn ci_config_rejects_missing_workflow_action_reordering_and_job_timeout() {
     let result = run(&original);
     assert!(result.status.success(), "{:?}", result);
 
+    let unconditional = original.replacen("  rules:\n", "  rules:\n    - when: always\n", 1);
+    let extra_key = original.replacen(
+        "      when: never\n",
+        "      when: never\n      allow_failure: true\n",
+        1,
+    );
+    for mutated in [unconditional, extra_key] {
+        let result = run(&mutated);
+        assert!(!result.status.success(), "{:?}", result);
+        assert!(String::from_utf8_lossy(&result.stdout).contains("workflow rules changed"));
+    }
+
     let suppression = "    - if: '$CI_OPEN_MERGE_REQUESTS && $CI_PIPELINE_SOURCE == \"push\"'\n      when: never\n";
     let dev = "    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'\n      variables: {CACHE_POLICY: pull-push}";
     let no_action = original.replace(suppression, suppression.lines().next().unwrap());
     assert!(!run(&no_action).status.success());
-    let wrong_order = original.replace(suppression, "").replace(dev, &format!("{suppression}{dev}"));
+    let wrong_order = original
+        .replace(suppression, "")
+        .replace(dev, &format!("{suppression}{dev}"));
     assert!(!run(&wrong_order).status.success());
     let no_timeout = original.replace("ci-checks:\n  timeout: 3h\n", "ci-checks:\n");
     assert!(!run(&no_timeout).status.success());

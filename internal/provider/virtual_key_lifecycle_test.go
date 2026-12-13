@@ -7,12 +7,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
 func keySchema(t *testing.T) resource.SchemaResponse {
@@ -142,6 +145,53 @@ func TestKeyUpdatePatchesGroupBindingAndEnabled(t *testing.T) {
 	}
 	if !updated.Group.IsNull() || updated.Enabled.ValueBool() || updated.State.ValueString() != "disabled" || updated.Token.ValueString() != "signed" {
 		t.Fatalf("update not applied: %+v", updated)
+	}
+}
+
+func TestKeyUpdateRejectsChangedLegacyBaseline(t *testing.T) {
+	ctx := context.Background()
+	var gets, patches atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != adminPrefix+"/keys/vk_1" {
+			t.Errorf("unexpected path %s", req.URL.Path)
+		}
+		switch req.Method {
+		case http.MethodGet:
+			gets.Add(1)
+			w.Header().Set("ETag", `"key.2"`)
+			_, _ = io.WriteString(w, `{"id":"vk_1","name":"key","group":"other-team","state":"active","enabled":true,"created_at":10,"expires_at":99}`)
+		case http.MethodPatch:
+			patches.Add(1)
+			w.WriteHeader(http.StatusBadRequest)
+		default:
+			t.Errorf("unexpected method %s", req.Method)
+		}
+	}))
+	defer server.Close()
+	schema := keySchema(t).Schema
+	prior := nullKeyModel("vk_1")
+	prior.Group = types.StringValue("eng")
+	prior.Enabled = types.BoolValue(true)
+	prior.State = types.StringValue("active")
+	prior.CreatedAt = types.Int64Value(10)
+	prior.ExpiresAt = types.Int64Value(99)
+	state := tfsdk.State{Schema: schema}
+	if diags := state.Set(ctx, &prior); diags.HasError() {
+		t.Fatal(diags)
+	}
+	planned := prior
+	planned.Enabled = types.BoolValue(false)
+	plan := tfsdk.Plan{Schema: schema}
+	if diags := plan.Set(ctx, &planned); diags.HasError() {
+		t.Fatal(diags)
+	}
+	var r virtualKeyResource
+	r.client = newAdminClient(server.URL, "token", server.Client())
+	response := resource.UpdateResponse{State: state}
+	r.Update(ctx, resource.UpdateRequest{State: state, Plan: plan}, &response)
+	assertDiagnostic(t, response.Diagnostics, "Virtual key changed since planning")
+	if gets.Load() != 1 || patches.Load() != 0 {
+		t.Fatalf("GETs = %d, PATCHes = %d", gets.Load(), patches.Load())
 	}
 }
 
@@ -387,5 +437,116 @@ func TestKeyMintRecoversAppliedReceipt(t *testing.T) {
 	}
 	if model.ID.ValueString() != "vk_recovered" || !model.Token.IsNull() || len(requests) != 4 {
 		t.Fatalf("mint recovery lost its key identity or skipped readback: %v", requests)
+	}
+}
+
+func TestKeyMintReconcilesPersistedPendingAction(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		receipt       string
+		expectedID    string
+		wantReadError string
+		wantDelete    int32
+	}{
+		{"applied", `"state":"applied","status":201,"response":{"id":"vk_recovered","token":"signed"}`, "vk_recovered", "", 1},
+		{"rejected", `"state":"rejected","status":400`, "", "", 0},
+		{"in_flight", `"state":"in_flight"`, "", "Pending virtual key mint", 0},
+		{"expired_or_unknown", "", "", "Pending virtual key mint", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			var posts, lookups, deletes atomic.Int32
+			var action atomic.Value
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				switch req.Method + " " + req.URL.Path {
+				case "POST " + adminPrefix + "/keys":
+					id := req.Header.Get("Idempotency-Key")
+					if posts.Add(1) == 1 {
+						action.Store(id)
+					}
+					if !strings.HasPrefix(id, pendingMintPrefix) || id != action.Load() {
+						t.Errorf("POST did not reuse mint identity: %q", id)
+					}
+					w.WriteHeader(http.StatusServiceUnavailable)
+				case "GET " + adminPrefix + "/keys/vk_recovered":
+					w.Header().Set("ETag", `"key.1"`)
+					_, _ = io.WriteString(w, `{"id":"vk_recovered","name":"key","state":"active","enabled":true,"created_at":10}`)
+				case "DELETE " + adminPrefix + "/keys/vk_recovered":
+					deletes.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					id, ok := action.Load().(string)
+					if !ok || req.Method != http.MethodGet || req.URL.Path != adminPrefix+"/operations/"+id {
+						t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					if lookups.Add(1) == 1 {
+						w.WriteHeader(http.StatusServiceUnavailable)
+					} else if tc.receipt == "" {
+						w.WriteHeader(http.StatusNotFound)
+					} else {
+						_, _ = io.WriteString(w, `{"idempotency_key":"`+id+`",`+tc.receipt+`}`)
+					}
+				}
+			}))
+			defer server.Close()
+
+			schema := keySchema(t).Schema
+			plan := tfsdk.Plan{Schema: schema}
+			model := unknownKeyPlan()
+			if diags := plan.Set(ctx, &model); diags.HasError() {
+				t.Fatal(diags)
+			}
+			r := virtualKeyResource{}
+			r.client = newAdminClient(server.URL, "token", server.Client())
+			created := resource.CreateResponse{State: tfsdk.State{Schema: schema}}
+			r.Create(ctx, resource.CreateRequest{Plan: plan}, &created)
+			assertDiagnostic(t, created.Diagnostics, "Failed to create virtual key")
+			if created.State.Raw.IsNull() || !created.State.Raw.IsFullyKnown() {
+				t.Fatal("failed mint did not return persistable pending state")
+			}
+			typ := schema.Type().TerraformType(ctx)
+			encoded, err := created.State.Raw.MarshalMsgPack(typ)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := tftypes.ValueFromMsgPack(encoded, typ)
+			if err != nil {
+				t.Fatal(err)
+			}
+			prior := tfsdk.State{Schema: schema, Raw: raw}
+			if diags := prior.Get(ctx, &model); diags.HasError() || model.ID.ValueString() != action.Load() {
+				t.Fatalf("pending mint identity was lost: %s %v", model.ID, diags)
+			}
+			nextApply := virtualKeyResource{}
+			nextApply.client = newAdminClient(server.URL, "token", server.Client())
+			read := resource.ReadResponse{State: prior}
+			nextApply.Read(ctx, resource.ReadRequest{State: prior}, &read)
+			assertDiagnostic(t, read.Diagnostics, tc.wantReadError)
+			if tc.wantReadError != "" {
+				if !read.State.Raw.Equal(prior.Raw) {
+					t.Fatal("refresh discarded unresolved mint state")
+				}
+			} else if tc.expectedID == "" {
+				if !read.State.Raw.IsNull() {
+					t.Fatal("rejected mint survived refresh")
+				}
+			} else {
+				var recovered virtualKeyModel
+				if diags := read.State.Get(ctx, &recovered); diags.HasError() || recovered.ID.ValueString() != tc.expectedID || recovered.Token.ValueString() != "signed" {
+					t.Fatalf("receipt did not restore key and credentials: %v", diags)
+				}
+			}
+
+			// A replacement with refresh disabled must also resolve the saved
+			// action before Terraform can complete deletion and call Create.
+			var deleted resource.DeleteResponse
+			nextApply.Delete(ctx, resource.DeleteRequest{State: prior}, &deleted)
+			assertDiagnostic(t, deleted.Diagnostics, tc.wantReadError)
+			if posts.Load() != 2 || deletes.Load() != tc.wantDelete || lookups.Load() != 3 {
+				t.Fatalf("POSTs = %d, DELETEs = %d, operation lookups = %d", posts.Load(), deletes.Load(), lookups.Load())
+			}
+		})
 	}
 }

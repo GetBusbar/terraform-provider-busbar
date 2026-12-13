@@ -15,13 +15,14 @@ fail() { echo "FAIL: $*"; rc=1; }
 workflow=$(awk '
   /^workflow:/ { workflow = 1; next }
   workflow && /^[^[:space:]#]/ { exit }
-  workflow && /^    - if:/ { print; next }
-  workflow && /^      (when|variables):/ { sub(/ #.*/, ""); print }
+  workflow && /^[[:space:]]*($|#)/ { next }
+  workflow { sub(/ #.*/, ""); print }
 ' "$f")
 # The protected release rule can also be supplied by the mirror job change.
 mirror_rule="    - if: '\$CI_COMMIT_REF_PROTECTED == \"true\" && \$CI_COMMIT_TAG =~ /^v[0-9]/'"
 workflow=$(printf '%s\n' "$workflow" | awk -v rule="$mirror_rule" '$0 != rule')
 expected=$(cat <<'RULES'
+  rules:
     - if: '$CI_COMMIT_TAG && $CI_COMMIT_TAG !~ /^v[0-9]/'
       when: never
     - if: '$CI_COMMIT_TAG && $CI_PIPELINE_SOURCE == "push"'

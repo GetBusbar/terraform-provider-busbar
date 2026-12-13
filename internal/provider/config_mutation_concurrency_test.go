@@ -178,8 +178,13 @@ func TestConfigMutationWaitCancellationDoesNotBlockReads(t *testing.T) {
 	// waiter canceled. A deadline keeps a leaked gate from hanging the suite.
 	followCtx, stop := context.WithTimeout(ctx, 10*time.Second)
 	defer stop()
+	deleteReq := resource.DeleteRequest{State: firstResponse.State}
+	initializePrivate(&deleteReq.Private)
+	if diags := deleteReq.Private.SetKey(ctx, hookETagState, encodeETag(hookGeneration7)); diags.HasError() {
+		t.Fatal(diags)
+	}
 	var deleted resource.DeleteResponse
-	first.Delete(followCtx, resource.DeleteRequest{State: firstResponse.State}, &deleted)
+	first.Delete(followCtx, deleteReq, &deleted)
 	if deleted.Diagnostics.HasError() || !deletionDispatched.Load() {
 		t.Fatalf("subsequent hook mutation failed: %v", deleted.Diagnostics)
 	}

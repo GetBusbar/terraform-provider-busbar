@@ -405,8 +405,13 @@ func TestHookDeleteIdempotent(t *testing.T) {
 			if diagnostics := state.Set(ctx, &m); diagnostics.HasError() {
 				t.Fatal(diagnostics)
 			}
+			deleteReq := resource.DeleteRequest{State: state}
+			initializePrivate(&deleteReq.Private)
+			if diags := deleteReq.Private.SetKey(ctx, hookETagState, encodeETag(hookGeneration7)); diags.HasError() {
+				t.Fatal(diags)
+			}
 			response := resource.DeleteResponse{State: state}
-			r.Delete(ctx, resource.DeleteRequest{State: state}, &response)
+			r.Delete(ctx, deleteReq, &response)
 			if response.Diagnostics.HasError() != tc.wantError {
 				t.Fatalf("diagnostics error = %v, want %v: %v", response.Diagnostics.HasError(), tc.wantError, response.Diagnostics)
 			}
@@ -453,8 +458,13 @@ func TestVirtualKeyDeleteIdempotent(t *testing.T) {
 			if diagnostics := state.Set(ctx, &m); diagnostics.HasError() {
 				t.Fatal(diagnostics)
 			}
+			deleteReq := resource.DeleteRequest{State: state}
+			initializePrivate(&deleteReq.Private)
+			if diags := deleteReq.Private.SetKey(ctx, hookETagState, encodeETag(hookGeneration7)); diags.HasError() {
+				t.Fatal(diags)
+			}
 			response := resource.DeleteResponse{State: state}
-			r.Delete(ctx, resource.DeleteRequest{State: state}, &response)
+			r.Delete(ctx, deleteReq, &response)
 			if response.Diagnostics.HasError() != tc.wantError {
 				t.Fatalf("diagnostics error = %v, want %v: %v", response.Diagnostics.HasError(), tc.wantError, response.Diagnostics)
 			}
