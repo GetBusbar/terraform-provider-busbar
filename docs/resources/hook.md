@@ -8,9 +8,7 @@ description: |-
 
 # busbar_hook (Resource)
 
-A routing hook backed by an installed signed plugin (POST/GET/PUT/DELETE /api/v1/admin/hooks). Creating a hook requires the `get_hooks` admin verb to check the registry and the `post_hooks` verb to register it. Refresh and recovery after an interrupted registration use `get_hooks_name`. Changing the immutable `kind`, `prompt`, or `user` grants replaces the hook.
-
-Settings are sensitive and write-only on current gateways. If the configuration generation has changed since Terraform last wrote nonempty settings, supply the complete `settings` object before updating the hook. Import leaves settings unset because the gateway exposes only their names.
+A routing hook backed by an installed signed plugin (POST/GET/PUT/DELETE /api/v1/admin/hooks). Creating a hook requires the get_hooks and post_hooks admin verbs. The grant fields kind, prompt, and user are immutable; changing them replaces the hook. Settings are sensitive and write-only on current gateways; import cannot recover them.
 
 ## Example Usage
 

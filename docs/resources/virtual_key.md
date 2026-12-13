@@ -10,8 +10,6 @@ description: |-
 
 A busbar virtual key: a signed, expiring bearer token. A key is pure identity: budgets and rate limits live on the gateway group it binds to. Access is deny by default: a key reaches only the pools in allowed_pools. The token is returned once at creation and stored as a sensitive value.
 
-If a mint loses its response, Terraform can track the pending operation until the gateway confirms its outcome. Recovery requires the `get_operations_key` admin verb. A missing receipt may have expired. If the gateway no longer has the receipt, reconcile the mint in the gateway before removing the pending instance from Terraform state and applying again.
-
 ## Example Usage
 
 ```terraform
