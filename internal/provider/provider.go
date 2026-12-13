@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -148,8 +149,12 @@ func (p *busbarProvider) Configure(ctx context.Context, req provider.ConfigureRe
 		resp.Diagnostics.AddAttributeError(path.Root("endpoint"), "Invalid busbar endpoint", "Use an absolute HTTP or HTTPS URL without credentials, query, or fragment.")
 		return
 	}
-	if strings.IndexFunc(token, unicode.IsControl) >= 0 {
-		resp.Diagnostics.AddAttributeError(path.Root("token"), "Invalid busbar token", "The admin token must not contain control characters.")
+	if parsed.Scheme == "http" && !cfg.Insecure.ValueBool() && !isLoopbackHost(parsed.Hostname()) {
+		resp.Diagnostics.AddAttributeError(path.Root("endpoint"), "Insecure busbar endpoint", "Plaintext http:// endpoints are allowed only for loopback hosts unless insecure = true is set.")
+		return
+	}
+	if strings.TrimSpace(token) == "" || strings.IndexFunc(token, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }) >= 0 {
+		resp.Diagnostics.AddAttributeError(path.Root("token"), "Invalid busbar token", "The admin token must not be empty or contain control or whitespace characters.")
 		return
 	}
 	httpClient, err := buildHTTPClient(cfg)
@@ -235,6 +240,14 @@ func configuredOrEnv(configured types.String, environment string) string {
 		return value
 	}
 	return os.Getenv(environment)
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func adminHTTPClient(transport http.RoundTripper) *http.Client {
