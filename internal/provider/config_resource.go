@@ -57,15 +57,15 @@ type configModel struct {
 
 // applyConfigView is the POST /config/apply response (busbar ConfigApplyView).
 type applyConfigView struct {
-	Applied       bool     `json:"applied"`
-	ConfigVersion int64    `json:"config_version"`
+	Applied       *bool    `json:"applied"`
+	ConfigVersion *int64   `json:"config_version"`
 	Note          string   `json:"note"`
 	ReloadToApply []string `json:"reload_to_apply"`
 }
 
 // effectiveConfigView is the GET /config response; only its version is tracked.
 type effectiveConfigView struct {
-	Version int64 `json:"version"`
+	Version *int64 `json:"version"`
 }
 
 func (r *configResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -134,14 +134,18 @@ func (r *configResource) apply(ctx context.Context, document string, diags *diag
 		diags.AddError("Failed to decode config apply response", err.Error())
 		return 0, false
 	}
-	if !view.Applied {
+	if view.Applied == nil || !*view.Applied {
 		diags.AddError("Config was not applied", "The gateway did not acknowledge applying the configuration.")
+		return 0, false
+	}
+	if view.ConfigVersion == nil {
+		diags.AddError("Incomplete config apply response", "The gateway omitted config_version.")
 		return 0, false
 	}
 	if len(view.ReloadToApply) > 0 {
 		diags.AddWarning("Gateway restart required", "The configuration was applied, but affected plane sections require a gateway restart before they can serve traffic. Persist the configuration in config.yaml before restarting, because full config applies are live-only.")
 	}
-	return view.ConfigVersion, true
+	return *view.ConfigVersion, true
 }
 
 func (r *configResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -192,10 +196,14 @@ func (r *configResource) Read(ctx context.Context, req resource.ReadRequest, res
 		resp.Diagnostics.AddError("Failed to decode config read response", err.Error())
 		return
 	}
+	if view.Version == nil {
+		resp.Diagnostics.AddError("Incomplete config read response", "The gateway omitted version.")
+		return
+	}
 	if state.ID.IsNull() {
 		state.ID = types.StringValue(configSingletonID)
 	}
-	state.ConfigVersion = types.Int64Value(view.Version)
+	state.ConfigVersion = types.Int64Value(*view.Version)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 

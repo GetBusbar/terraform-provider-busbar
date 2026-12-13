@@ -18,6 +18,7 @@ func TestInfoReadbackProjectsInfoView(t *testing.T) {
 	}{
 		{"nullable_start", "7", "null", false},
 		{"exact_signed_limit", "9223372036854775807", "9007199254740993", false},
+		{"missing_fields", "", "", true},
 		{"unsigned_overflow", "18446744073709551615", "null", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -27,6 +28,10 @@ func TestInfoReadbackProjectsInfoView(t *testing.T) {
 					t.Errorf("unexpected info request: %s %s", req.Method, req.URL.Path)
 				}
 				w.Header().Set("Content-Type", "application/json")
+				if tc.name == "missing_fields" {
+					_, _ = w.Write([]byte(`{}`))
+					return
+				}
 				_, _ = fmt.Fprintf(w, `{"version":"1.6.0","api_revision":1,"build":{"auth_modules":["admin-tokens"],"hook_plugins":["ranking"],"weighted_floor":true},"incarnation":null,"node_id":"node_0123456789abcdef","deployment_id":null,"started_at_ms":%s,"config_generation":%s,"warnings":[{"code":"overlay_ignored","message":"m","since_ms":1}],"crypto":{"validated_mode":false,"validation":null}}`, tc.startedAt, tc.generation)
 			}))
 			defer server.Close()
@@ -51,7 +56,7 @@ func TestInfoReadbackProjectsInfoView(t *testing.T) {
 			if state.NodeID.ValueString() != "node_0123456789abcdef" || !state.DeploymentID.IsNull() || !state.Incarnation.IsNull() || !state.CryptoValidation.IsNull() {
 				t.Fatalf("nullable identity changed: %+v", state)
 			}
-			if len(state.WarningCodes.Elements()) != 1 {
+			if !state.WarningCodes.Equal(stringList([]string{"overlay_ignored"})) {
 				t.Fatalf("warning codes lost: %s", state.WarningCodes)
 			}
 			if tc.startedAt == "null" {

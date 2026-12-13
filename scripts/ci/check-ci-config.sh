@@ -11,22 +11,61 @@ set -eu
 f="${1:-.gitlab-ci.yml}"
 rc=0
 fail() { echo "FAIL: $*"; rc=1; }
-grep -Eq "^ *- if: '\\\$CI_OPEN_MERGE_REQUESTS && \\\$CI_PIPELINE_SOURCE == \"push\"'" "$f" ||
-  fail "workflow:rules lacks the '\$CI_OPEN_MERGE_REQUESTS && push -> never' rule (duplicate pipelines on MR branches)"
-grep -Eq "^ *- if: '\\\$CI_COMMIT_BRANCH && \\\$CI_PIPELINE_SOURCE == \"push\"'" "$f" ||
-  fail "workflow:rules lacks a branch push rule (a push to a branch with no open MR gets no pipeline)"
-grep -Fq -- "- if: '\$CI_PIPELINE_SOURCE == \"push\" && \$CI_COMMIT_BRANCH && \$CI_COMMIT_BRANCH !~ /^(dev|qa|main|train\\/.+)\$/'" "$f" ||
-  fail "workflow:rules lacks the never-guard for pushes to branches other than dev, qa, main and train/* (owner directive #50)"
-grep -Fq -- "- if: '\$CI_COMMIT_TAG && \$CI_COMMIT_TAG !~ /^v[0-9]/'" "$f" ||
-  fail "workflow:rules lacks the never-guard for tags other than v* releases (owner directive #50)"
+# Match the rules together with their actions, in first-match order.
+workflow=$(awk '
+  /^workflow:/ { workflow = 1; next }
+  workflow && /^[^[:space:]#]/ { exit }
+  workflow && /^    - if:/ { print; next }
+  workflow && /^      (when|variables):/ { sub(/ #.*/, ""); print }
+' "$f")
+# The protected release rule can also be supplied by the mirror job change.
+mirror_rule="    - if: '\$CI_COMMIT_REF_PROTECTED == \"true\" && \$CI_COMMIT_TAG =~ /^v[0-9]/'"
+workflow=$(printf '%s\n' "$workflow" | awk -v rule="$mirror_rule" '$0 != rule')
+expected=$(cat <<'RULES'
+    - if: '$CI_COMMIT_TAG && $CI_COMMIT_TAG !~ /^v[0-9]/'
+      when: never
+    - if: '$CI_COMMIT_TAG && $CI_PIPELINE_SOURCE == "push"'
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH !~ /^(dev|qa|main|train\/.+)$/'
+      when: never
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      variables: {CACHE_POLICY: pull-push}
+    - if: '$CI_OPEN_MERGE_REQUESTS && $CI_PIPELINE_SOURCE == "push"'
+      when: never
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE == "push"'
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+RULES
+)
+[ "$workflow" = "$expected" ] ||
+  fail "workflow rules changed: expected release pushes, the default-branch exception, and qa pushes only when no MR is open"
+for job in go-check ci-checks ci-pool-tags; do
+  awk -v job="$job" '
+    $0 == job ":" { active = 1; next }
+    /^[^[:space:]#]/ { active = 0 }
+    active && /^  timeout: 3h[[:space:]]*$/ { timeout = 1 }
+    END { exit !timeout }
+  ' "$f" || fail "$job must explicitly set timeout: 3h"
+done
 grep -Eq '^ *retry:.*stuck_or_timeout_failure' "$f" && fail "retry.when includes stuck_or_timeout_failure"
-grep -Eq '^  timeout: ([3-9]|[1-9][0-9]+) ?h' "$f" || fail "default: sets no job timeout >= 3h"
+awk '
+  /^default:/ { active = 1; next }
+  /^[^[:space:]#]/ { active = 0 }
+  active && /^  timeout: 3h[[:space:]]*$/ { timeout = 1 }
+  END { exit !timeout }
+' "$f" || fail "default: must set timeout: 3h"
 grep -Eq "file: templates/cache.yml" "$f" || fail "busbar-ci templates/cache.yml is not included"
 grep -Eq "^  extends: \[\.go-setup, \.trusted-go-cache\]" "$f" || fail "go-check does not extend .trusted-go-cache (modules, build cache and toolchain from the WAN on every job)"
 [ "$(grep -c "CACHE_POLICY: pull-push" "$f")" -eq 1 ] || fail "the go archive is written by more than the dev pipeline (or by none)"
 grep -Eq "^  CACHE_POLICY: pull( |$)" "$f" || fail "the default CACHE_POLICY is not read-only"
 grep -q 'GOPATH="$CI_PROJECT_DIR/.cache/go" GOCACHE="$CI_PROJECT_DIR/.cache/go-build"' "$f" || fail "GOPATH and GOCACHE are not the .trusted-go-cache paths"
 grep -q '"$GO_JOB_DIR/tool" "$CI_PROJECT_DIR/.cache/go/pkg/mod/cache/dl/' "$f" || fail "the Go toolchain archive is not kept in the go archive"
-grep -q "shasum -a 256 -c - >/dev/null 2>&1 || curl" "$(dirname "$0")/fetch-verified.sh" || fail "fetch-verified.sh downloads a kept archive on every job, not only on a miss"
+awk '
+  /^if ! .*shasum -a 256 -c - >\/dev\/null 2>&1; then$/ { section = 1; next }
+  section == 1 && /^  curl / { section = 2; next }
+  section == 2 && /^  .*shasum -a 256 -c -$/ { section = 3; next }
+  section == 3 && /^fi$/ { section = 4; next }
+  /shasum -a 256|curl -/ { bad = 1 }
+  END { exit (section != 4 || bad) }
+' "$(dirname "$0")/fetch-verified.sh" || fail "fetch-verified.sh must download and reverify only after a cache miss"
 [ "$rc" -eq 0 ] && echo "OK: $f workflow, retry, timeout and go archive rules"
 exit "$rc"

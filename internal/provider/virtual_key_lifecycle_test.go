@@ -50,6 +50,9 @@ func TestKeyCreateSendsMintSpecAndCapturesIssuedCredential(t *testing.T) {
 		if r.Method != http.MethodPost || r.URL.Path != adminPrefix+"/keys" {
 			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
 		}
+		if r.Header.Get("Idempotency-Key") == "" {
+			t.Error("mint lacks an action identity")
+		}
 		assertJSONBody(t, r, `{"name":"key","allowed_pools":["*"],"group":"eng","labels":{"team":"a"},"expires_in":"7d","issue":["sigv4"]}`)
 		w.WriteHeader(http.StatusCreated)
 		_, _ = io.WriteString(w, `{"id":"vk_1","name":"key","allowed_pools":["*"],"group":"eng","labels":{"team":"a"},"state":"active","enabled":true,"created_at":10,"expires_at":99,"token":"signed","issued":[{"kind":"sigv4","public_id":"AKIA1","secret":"private"}]}`)
@@ -88,6 +91,14 @@ func TestKeyCreateSendsMintSpecAndCapturesIssuedCredential(t *testing.T) {
 
 func TestKeyUpdatePatchesGroupBindingAndEnabled(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.Header().Set("ETag", `"key.1"`)
+			_, _ = io.WriteString(w, `{"id":"vk_1","name":"key","group":"eng","state":"active","enabled":true,"created_at":10,"expires_at":99}`)
+			return
+		}
+		if r.Header.Get("If-Match") != `"key.1"` {
+			t.Error("patch lacks the baseline ETag")
+		}
 		if r.Method != http.MethodPatch || r.URL.Path != adminPrefix+"/keys/vk_1" {
 			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
 		}
@@ -176,13 +187,19 @@ func TestKeyStateUpgradeFromV0(t *testing.T) {
 	}
 }
 
-func TestKeyCreateDisabledRevokesKeyWhenDisablePatchFails(t *testing.T) {
+func TestKeyCreateDisabled(t *testing.T) {
 	for name, tc := range map[string]struct {
 		patchStatus     int
 		patchBody       string
 		deleteStatus    int
 		wantStateAbsent bool
+		wantSuccess     bool
 	}{
+		"disable succeeds and retains minted credentials": {
+			patchStatus: http.StatusOK,
+			patchBody:   `{"id":"vk_disabled","name":"key","state":"disabled","enabled":false,"created_at":10,"expires_at":99}`,
+			wantSuccess: true,
+		},
 		"patch rejected and delete succeeds": {
 			patchStatus:     http.StatusInternalServerError,
 			patchBody:       `{"error":{"code":"internal_error","message":"boom"}}`,
@@ -208,8 +225,9 @@ func TestKeyCreateDisabledRevokesKeyWhenDisablePatchFails(t *testing.T) {
 				methods = append(methods, r.Method+" "+r.URL.Path)
 				switch r.Method {
 				case http.MethodPost:
+					w.Header().Set("ETag", `"key.1"`)
 					w.WriteHeader(http.StatusCreated)
-					_, _ = io.WriteString(w, `{"id":"vk_disabled","name":"key","allowed_pools":[],"group":null,"labels":{},"state":"active","enabled":true,"created_at":10,"expires_at":99,"token":"signed"}`)
+					_, _ = io.WriteString(w, `{"id":"vk_disabled","name":"key","allowed_pools":[],"group":null,"labels":{},"state":"active","enabled":true,"created_at":10,"expires_at":99,"token":"signed","issued":[{"kind":"sigv4","public_id":"public","secret":"private"}]}`)
 				case http.MethodPatch:
 					assertJSONBody(t, r, `{"enabled":false}`)
 					w.WriteHeader(tc.patchStatus)
@@ -226,6 +244,7 @@ func TestKeyCreateDisabledRevokesKeyWhenDisablePatchFails(t *testing.T) {
 			schemaResp := keySchema(t)
 			m := unknownKeyPlan()
 			m.Enabled = types.BoolValue(false)
+			m.Issue = types.StringValue("sigv4")
 			plan := tfsdk.Plan{Schema: schemaResp.Schema}
 			if diagnostics := plan.Set(ctx, &m); diagnostics.HasError() {
 				t.Fatal(diagnostics)
@@ -235,13 +254,15 @@ func TestKeyCreateDisabledRevokesKeyWhenDisablePatchFails(t *testing.T) {
 			r.client = newAdminClient(server.URL, "token", server.Client())
 			response := resource.CreateResponse{State: tfsdk.State{Schema: schemaResp.Schema}}
 			r.Create(ctx, resource.CreateRequest{Plan: plan}, &response)
-			if !response.Diagnostics.HasError() {
-				t.Fatal("expected create error when post-mint disable fails")
+			if response.Diagnostics.HasError() == tc.wantSuccess {
+				t.Fatalf("unexpected create diagnostics: %v", response.Diagnostics)
 			}
 			wantMethods := []string{
 				http.MethodPost + " " + adminPrefix + "/keys",
 				http.MethodPatch + " " + adminPrefix + "/keys/vk_disabled",
-				http.MethodDelete + " " + adminPrefix + "/keys/vk_disabled",
+			}
+			if !tc.wantSuccess {
+				wantMethods = append(wantMethods, http.MethodDelete+" "+adminPrefix+"/keys/vk_disabled")
 			}
 			if !reflect.DeepEqual(methods, wantMethods) {
 				t.Fatalf("requests = %v, want %v", methods, wantMethods)
@@ -255,10 +276,116 @@ func TestKeyCreateDisabledRevokesKeyWhenDisablePatchFails(t *testing.T) {
 				if diagnostics := response.State.Get(ctx, &state); diagnostics.HasError() {
 					t.Fatal(diagnostics)
 				}
+				if tc.wantSuccess && (!state.Enabled.Equal(types.BoolValue(false)) || state.Token.ValueString() != "signed" ||
+					state.IssuedPublicID.ValueString() != "public" || state.IssuedSecret.ValueString() != "private") {
+					t.Fatal("disabled create lost the disabled flag or minted credentials")
+				}
 				if state.ID.ValueString() != "vk_disabled" {
 					t.Fatalf("state ID = %q, want vk_disabled for cleanup when revoke fails", state.ID.ValueString())
 				}
 			}
 		})
+	}
+}
+
+func TestKeyMutationAppliedReceipts(t *testing.T) {
+	for _, tc := range []struct {
+		name, view string
+		operation  string
+		wantOK     bool
+	}{
+		{"confirmed patch", `{"id":"vk_1","enabled":false,"state":"disabled"}`, "key.patch", true},
+		{"unconfirmed patch", `{"id":"vk_1","enabled":true,"state":"active"}`, "key.patch", false},
+		{"wrong key patch", `{"id":"vk_2","enabled":false,"state":"disabled"}`, "key.patch", false},
+		{"confirmed delete", `{"id":"vk_1","state":"tombstoned"}`, "key.delete", true},
+		{"unconfirmed delete", `{"id":"vk_1","enabled":false,"state":"disabled"}`, "key.delete", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.Method == http.MethodGet {
+					_, _ = io.WriteString(w, tc.view)
+					return
+				}
+				w.WriteHeader(http.StatusConflict)
+				_, _ = io.WriteString(w, `{"error":{"code":"mutation_applied"},"effect":"applied","resource":"key:vk_1","operation":"`+tc.operation+`"}`)
+			}))
+			defer server.Close()
+			var r virtualKeyResource
+			r.client = newAdminClient(server.URL, "token", server.Client())
+			ctx := context.Background()
+			var ok bool
+			if tc.operation == "key.patch" {
+				_, ok = r.patch(ctx, "vk_1", `"key.1"`, updateKeyReq{Enabled: new(bool)}, func(string, string) {})
+			} else {
+				ok = r.deleteKey(ctx, "vk_1") == nil
+			}
+			if ok != tc.wantOK {
+				t.Fatalf("mutation reconciled = %t, want %t", ok, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestKeyRollbackAfterApplyCancellation(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodDelete || req.URL.Path != adminPrefix+"/keys/vk_minted" {
+			t.Errorf("unexpected cleanup request: %s %s", req.Method, req.URL.Path)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var r virtualKeyResource
+	r.client = newAdminClient(server.URL, "token", server.Client())
+	if !r.revokeMintedKey(ctx, "vk_minted", func(summary, detail string) { t.Error(summary, detail) }) {
+		t.Fatal("canceled apply prevented cleanup")
+	}
+}
+
+func TestKeyMintRecoversAppliedReceipt(t *testing.T) {
+	var requests []string
+	var action string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		requests = append(requests, req.Method+" "+req.URL.Path)
+		switch req.URL.Path {
+		case adminPrefix + "/keys":
+			got := req.Header.Get("Idempotency-Key")
+			if action == "" {
+				action = got
+			}
+			if got == "" || got != action {
+				t.Error("mint replay changed the action identity")
+			}
+			assertJSONBody(t, req, `{"name":"key"}`)
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case adminPrefix + "/operations/" + action:
+			_, _ = io.WriteString(w, `{"idempotency_key":"`+action+`","state":"applied","status":201,"response":{"id":"vk_recovered"}}`)
+		case adminPrefix + "/keys/vk_recovered":
+			_, _ = io.WriteString(w, `{"id":"vk_recovered","name":"key","enabled":true,"state":"active"}`)
+		default:
+			t.Errorf("unexpected recovery request: %s", req.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	var r virtualKeyResource
+	r.client = newAdminClient(server.URL, "token", server.Client())
+	ctx := context.Background()
+	plan := tfsdk.Plan{Schema: keySchema(t).Schema}
+	model := unknownKeyPlan()
+	if diags := plan.Set(ctx, &model); diags.HasError() {
+		t.Fatal(diags)
+	}
+	response := resource.CreateResponse{State: tfsdk.State{Schema: plan.Schema}}
+	r.Create(ctx, resource.CreateRequest{Plan: plan}, &response)
+	if !response.Diagnostics.HasError() {
+		t.Fatal("a durable receipt without the once-only token must report an error")
+	}
+	if diags := response.State.Get(ctx, &model); diags.HasError() {
+		t.Fatal(diags)
+	}
+	if model.ID.ValueString() != "vk_recovered" || !model.Token.IsNull() || len(requests) != 4 {
+		t.Fatalf("mint recovery lost its key identity or skipped readback: %v", requests)
 	}
 }

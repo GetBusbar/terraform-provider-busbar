@@ -111,21 +111,29 @@ func TestHookPhaseRequestsAndReadback(t *testing.T) {
 				calls := 0
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 					calls++
+					if method == http.MethodPost && calls == 1 {
+						if req.Method != http.MethodGet || req.URL.Path != adminPrefix+"/hooks" {
+							t.Errorf("preliminary request = %s %s, want registry GET", req.Method, req.URL.Path)
+						}
+						w.Header().Set("ETag", `"dep_0123456789abcdef0123456789abcdef.7"`)
+						_, _ = io.WriteString(w, `{"items":[],"next_cursor":null}`)
+						return
+					}
 					if method == http.MethodPut && calls == 1 {
 						if req.Method != http.MethodGet || req.URL.Path != adminPrefix+"/hooks/observer" {
 							t.Errorf("preliminary request = %s %s, want hook GET", req.Method, req.URL.Path)
 						}
 						w.Header().Set("ETag", `"dep_0123456789abcdef0123456789abcdef.7"`)
-						_, _ = io.WriteString(w, `{"name":"observer","kind":"tap","transport":{"kind":"plugin","target":"observer"},"phase":[],"groups":["team-a","team-b"],"signals":["candidate_latency_p95_ms","candidate_route_cost"],"settings_keys":[]}`)
+						_, _ = io.WriteString(w, `{"name":"observer","kind":"tap","transport":{"kind":"plugin","target":"observer"},"prompt":"ro","user":"ro","phase":[],"groups":["team-a","team-b"],"signals":["candidate_latency_p95_ms","candidate_route_cost"],"settings_keys":[]}`)
 						return
 					}
-					mutationCall := 1
-					if method == http.MethodPut {
-						mutationCall = 2
-					}
+					const mutationCall = 2
 					wantPath := adminPrefix + "/hooks/observer"
-					if calls == 1 && method == http.MethodPost {
+					if calls == mutationCall && method == http.MethodPost {
 						wantPath = adminPrefix + "/hooks"
+						if req.Header.Get("If-Match") != `"dep_0123456789abcdef0123456789abcdef.7"` {
+							t.Error("hook creation lost its registry ETag")
+						}
 					}
 					if req.URL.Path != wantPath {
 						t.Errorf("path = %q, want %q", req.URL.Path, wantPath)
@@ -140,7 +148,7 @@ func TestHookPhaseRequestsAndReadback(t *testing.T) {
 						}
 						configJSON := tc.configJSON
 						if method == http.MethodPut {
-							configJSON = configJSON[:len(configJSON)-1] + `,"groups":["team-a","team-b"],"signals":["candidate_latency_p95_ms","candidate_route_cost"]}`
+							configJSON = configJSON[:len(configJSON)-1] + `,"prompt":"ro","user":"ro","groups":["team-a","team-b"],"signals":["candidate_latency_p95_ms","candidate_route_cost"]}`
 							if got := req.Header.Get("If-Match"); got != `"dep_0123456789abcdef0123456789abcdef.7"` {
 								t.Errorf("If-Match = %q, want exact prior ETag", got)
 							}
@@ -162,7 +170,7 @@ func TestHookPhaseRequestsAndReadback(t *testing.T) {
 					} else if req.Method != http.MethodGet {
 						t.Errorf("refresh method = %q, want GET", req.Method)
 					}
-					if calls == 1 && method == http.MethodPost {
+					if calls == mutationCall && method == http.MethodPost {
 						w.WriteHeader(http.StatusCreated)
 					}
 					phaseJSON, firesJSON := tc.phaseJSON, tc.firesJSON
@@ -218,10 +226,7 @@ func TestHookPhaseRequestsAndReadback(t *testing.T) {
 					wantReadPhase = tc.wantReadPhase
 				}
 				assertPhase(readResponse.State, wantReadPhase)
-				wantCalls := 2
-				if method == http.MethodPut {
-					wantCalls = 3
-				}
+				const wantCalls = 3
 				if calls != wantCalls {
 					t.Fatalf("HTTP requests = %d, want %d", calls, wantCalls)
 				}

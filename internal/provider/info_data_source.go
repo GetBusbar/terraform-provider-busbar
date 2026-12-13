@@ -51,24 +51,24 @@ type infoModel struct {
 
 // infoResponse is the wire shape decoded from /info (busbar InfoView).
 type infoResponse struct {
-	Version          string  `json:"version"`
-	APIRevision      uint32  `json:"api_revision"`
-	ConfigGeneration uint64  `json:"config_generation"`
-	StartedAtMS      *uint64 `json:"started_at_ms"`
-	NodeID           *string `json:"node_id"`
-	DeploymentID     *string `json:"deployment_id"`
-	Incarnation      *string `json:"incarnation"`
+	Version          *string         `json:"version"`
+	APIRevision      *uint32         `json:"api_revision"`
+	ConfigGeneration *uint64         `json:"config_generation"`
+	StartedAtMS      json.RawMessage `json:"started_at_ms"`
+	NodeID           *string         `json:"node_id"`
+	DeploymentID     *string         `json:"deployment_id"`
+	Incarnation      json.RawMessage `json:"incarnation"`
 	Build            struct {
 		AuthModules   []string `json:"auth_modules"`
 		HookPlugins   []string `json:"hook_plugins"`
-		WeightedFloor bool     `json:"weighted_floor"`
+		WeightedFloor *bool    `json:"weighted_floor"`
 	} `json:"build"`
 	Crypto struct {
-		ValidatedMode bool    `json:"validated_mode"`
-		Validation    *string `json:"validation"`
+		ValidatedMode *bool           `json:"validated_mode"`
+		Validation    json.RawMessage `json:"validation"`
 	} `json:"crypto"`
 	Warnings []struct {
-		Code string `json:"code"`
+		Code *string `json:"code"`
 	} `json:"warnings"`
 }
 
@@ -174,14 +174,29 @@ func (d *infoDataSource) Read(ctx context.Context, _ datasource.ReadRequest, res
 		resp.Diagnostics.AddError("Failed to decode busbar info response", "The gateway returned an info response that cannot be represented by the Terraform data source.")
 		return
 	}
-	generation, ok := signedInt64(info.ConfigGeneration)
+	if info.Version == nil || info.APIRevision == nil || info.ConfigGeneration == nil ||
+		info.StartedAtMS == nil || info.Incarnation == nil || info.Warnings == nil ||
+		info.Build.AuthModules == nil || info.Build.HookPlugins == nil || info.Build.WeightedFloor == nil ||
+		info.Crypto.ValidatedMode == nil || info.Crypto.Validation == nil {
+		resp.Diagnostics.AddError("Incomplete busbar info response", "The gateway omitted a required info, build, or crypto field.")
+		return
+	}
+	var started *uint64
+	var incarnation, validation *string
+	if json.Unmarshal(info.StartedAtMS, &started) != nil ||
+		json.Unmarshal(info.Incarnation, &incarnation) != nil ||
+		json.Unmarshal(info.Crypto.Validation, &validation) != nil {
+		resp.Diagnostics.AddError("Invalid busbar info response", "A nullable info field has an invalid type.")
+		return
+	}
+	generation, ok := signedInt64(*info.ConfigGeneration)
 	if !ok {
 		resp.Diagnostics.AddError("Failed to decode busbar info response", "config_generation exceeds the Terraform integer range.")
 		return
 	}
 	startedAt := types.Int64Null()
-	if info.StartedAtMS != nil {
-		value, ok := signedInt64(*info.StartedAtMS)
+	if started != nil {
+		value, ok := signedInt64(*started)
 		if !ok {
 			resp.Diagnostics.AddError("Failed to decode busbar info response", "started_at_ms exceeds the Terraform integer range.")
 			return
@@ -191,34 +206,30 @@ func (d *infoDataSource) Read(ctx context.Context, _ datasource.ReadRequest, res
 
 	codes := make([]attr.Value, len(info.Warnings))
 	for i, warning := range info.Warnings {
-		codes[i] = types.StringValue(warning.Code)
+		if warning.Code == nil {
+			resp.Diagnostics.AddError("Incomplete busbar info warning", "The gateway omitted a warning code.")
+			return
+		}
+		codes[i] = types.StringValue(*warning.Code)
 	}
 
 	state := infoModel{
-		Version:          types.StringValue(info.Version),
-		APIRevision:      types.Int64Value(int64(info.APIRevision)),
+		Version:          types.StringValue(*info.Version),
+		APIRevision:      types.Int64Value(int64(*info.APIRevision)),
 		ConfigGeneration: types.Int64Value(generation),
 		StartedAtMS:      startedAt,
 		NodeID:           optString(info.NodeID),
 		DeploymentID:     optString(info.DeploymentID),
-		Incarnation:      optString(info.Incarnation),
-		AuthModules:      nullableStringList(info.Build.AuthModules),
-		HookPlugins:      nullableStringList(info.Build.HookPlugins),
-		WeightedFloor:    types.BoolValue(info.Build.WeightedFloor),
-		ValidatedCrypto:  types.BoolValue(info.Crypto.ValidatedMode),
-		CryptoValidation: optString(info.Crypto.Validation),
+		Incarnation:      optString(incarnation),
+		AuthModules:      stringList(info.Build.AuthModules),
+		HookPlugins:      stringList(info.Build.HookPlugins),
+		WeightedFloor:    types.BoolValue(*info.Build.WeightedFloor),
+		ValidatedCrypto:  types.BoolValue(*info.Crypto.ValidatedMode),
+		CryptoValidation: optString(validation),
 		WarningCodes:     types.ListValueMust(types.StringType, codes),
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
-}
-
-// nullableStringList preserves omitted and explicitly empty wire lists.
-func nullableStringList(values []string) types.List {
-	if values == nil {
-		return types.ListNull(types.StringType)
-	}
-	return stringList(values)
 }
 
 // signedInt64 projects an unsigned wire integer into Terraform's Int64 range.

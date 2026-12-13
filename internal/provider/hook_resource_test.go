@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"crypto/rand"
 	"os"
 	"strings"
 	"testing"
@@ -19,6 +20,8 @@ func TestAccHookResource(t *testing.T) {
 		}
 		t.Skip("set BUSBAR_TEST_HOOK_MODULE to an installed signed gate plugin for hook acceptance")
 	}
+	name := "tfacc-hook-" + rand.Text()
+	replacements := strings.NewReplacer("HOOK_NAME", name, "HOOK_MODULE", module)
 	resource.Test(t, resource.TestCase{
 		CheckDestroy:             testAccCheckDestroyed("busbar_hook", "hooks", "name", false),
 		PreCheck:                 func() { testAccPreCheck(t) },
@@ -26,20 +29,20 @@ func TestAccHookResource(t *testing.T) {
 		Steps: []resource.TestStep{
 			// Register + Read.
 			{
-				Config: strings.ReplaceAll(`
+				Config: replacements.Replace(`
 provider "busbar" {}
 
 resource "busbar_hook" "test" {
-  name       = "tfacc-hook"
+  name       = "HOOK_NAME"
   kind       = "gate"
   module     = "HOOK_MODULE"
   timeout_ms = 50
   priority   = 3
   settings   = jsonencode({ threshold = 0.5 })
 }
-`, "HOOK_MODULE", module),
+`),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr("busbar_hook.test", "name", "tfacc-hook"),
+					resource.TestCheckResourceAttr("busbar_hook.test", "name", name),
 					resource.TestCheckResourceAttr("busbar_hook.test", "kind", "gate"),
 					resource.TestCheckResourceAttr("busbar_hook.test", "module", module),
 					resource.TestCheckResourceAttr("busbar_hook.test", "timeout_ms", "50"),
@@ -50,11 +53,11 @@ resource "busbar_hook" "test" {
 			},
 			// Replace in place (PUT): change timeout, priority, and settings.
 			{
-				Config: strings.ReplaceAll(`
+				Config: replacements.Replace(`
 provider "busbar" {}
 
 resource "busbar_hook" "test" {
-  name       = "tfacc-hook"
+  name       = "HOOK_NAME"
   kind       = "gate"
   module     = "HOOK_MODULE"
   timeout_ms = 120
@@ -62,7 +65,7 @@ resource "busbar_hook" "test" {
   on_error   = "reject"
   settings   = jsonencode({ threshold = 0.9 })
 }
-`, "HOOK_MODULE", module),
+`),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr("busbar_hook.test", "timeout_ms", "120"),
 					resource.TestCheckResourceAttr("busbar_hook.test", "priority", "9"),
@@ -73,7 +76,7 @@ resource "busbar_hook" "test" {
 			{
 				ResourceName:                         "busbar_hook.test",
 				ImportState:                          true,
-				ImportStateId:                        "tfacc-hook",
+				ImportStateId:                        name,
 				ImportStateVerify:                    true,
 				ImportStateVerifyIdentifierAttribute: "name",
 				ImportStateVerifyIgnore:              []string{"settings"},

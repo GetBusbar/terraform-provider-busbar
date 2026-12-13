@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -39,7 +40,7 @@ func TestConfigMutationWaitCancellationDoesNotBlockReads(t *testing.T) {
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
 	defer release()
-	var secondDispatched, deletionDispatched atomic.Bool
+	var secondDispatched, deletionDispatched, hookPutComplete atomic.Bool
 	handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		switch {
 		case req.URL.Path == adminPrefix+"/hooks/first" && req.Method == http.MethodGet:
@@ -47,7 +48,14 @@ func TestConfigMutationWaitCancellationDoesNotBlockReads(t *testing.T) {
 			<-releaseFirst
 			w.Header().Set("ETag", `"dep_0123456789abcdef0123456789abcdef.7"`)
 			_, _ = io.WriteString(w, `{"name":"first","kind":"tap","transport":{"kind":"plugin","target":"observer"},"phase":[],"groups":[],"signals":[],"settings_keys":[]}`)
+		case req.URL.Path == adminPrefix+"/config/apply" && req.Method == http.MethodPost:
+			secondDispatched.Store(true)
+			if !hookPutComplete.Load() {
+				t.Error("config POST reached the gateway before hook PUT completed")
+			}
+			_, _ = io.WriteString(w, `{"applied":true,"config_version":8}`)
 		case req.URL.Path == adminPrefix+"/hooks/first" && req.Method == http.MethodPut:
+			defer hookPutComplete.Store(true)
 			if req.Header.Get("If-Match") != `"dep_0123456789abcdef0123456789abcdef.7"` {
 				t.Error("update lost its read ETag")
 			}
@@ -76,7 +84,8 @@ func TestConfigMutationWaitCancellationDoesNotBlockReads(t *testing.T) {
 		return recorder.Result(), nil
 	})})
 	var first, second hookResource
-	first.client, second.client = client, client
+	var config configResource
+	first.client, second.client, config.client = client, client, client
 	var schemaResponse resource.SchemaResponse
 	first.Schema(ctx, resource.SchemaRequest{}, &schemaResponse)
 	makePlan := func(name string) (tfsdk.Plan, tfsdk.State) {
@@ -138,8 +147,29 @@ func TestConfigMutationWaitCancellationDoesNotBlockReads(t *testing.T) {
 		}
 	}()
 	await(readDone)
+	configDone := make(chan struct{})
+	configWait := &mutationWaitContext{Context: ctx, observed: make(chan struct{})}
+	go func() {
+		defer close(configDone)
+		var diagnostics diag.Diagnostics
+		if version, ok := config.apply(configWait, `{"config":{}}`, &diagnostics); !ok || version != 8 {
+			t.Errorf("config apply failed: %v", diagnostics)
+		}
+	}()
+	// A valid config apply reaches the mutation gate before its transport.
+	select {
+	case <-configDone:
+		t.Error("config apply completed while hook GET was held")
+	case <-configWait.observed:
+	case <-watchdog.C:
+		t.Fatal("config apply did not reach the mutation gate")
+	}
 	release()
+	await(configDone)
 	await(firstDone)
+	if !secondDispatched.Load() {
+		t.Error("config apply did not send its POST")
+	}
 	if firstResponse.Diagnostics.HasError() {
 		t.Fatalf("first update failed: %v", firstResponse.Diagnostics)
 	}

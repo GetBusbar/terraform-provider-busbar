@@ -7,9 +7,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
@@ -33,8 +37,10 @@ func TestHookUpdateReadBeforeReplace(t *testing.T) {
 		{name: "stale_version_no_retry", getStatus: 200, etag: `"dep_0123456789abcdef0123456789abcdef.7"`, settings: types.StringValue(`{}`), putStatus: 409, wantPut: true, wantError: true},
 		{name: "import_null_settings", getStatus: 200, getBody: `{"name":"observer","groups":[],"signals":[],"settings_keys":["credential"]}`, settings: types.StringNull(), wantError: true},
 		{name: "import_unknown_settings", getStatus: 200, getBody: `{"name":"observer","groups":[],"signals":[],"settings_keys":["credential"]}`, settings: types.StringUnknown(), wantError: true},
-		{name: "explicit_empty_settings_clears", getStatus: 200, getBody: `{"name":"observer","groups":[],"signals":[],"settings_keys":["credential"]}`, settings: types.StringValue(`{}`), putStatus: 200, wantPut: true},
-		{name: "absent_etag", getStatus: 200, settings: types.StringValue(`{}`), putStatus: 200, wantPut: true},
+		{name: "explicit_empty_settings_clears", getStatus: 200, etag: `"dep_0123456789abcdef0123456789abcdef.7"`, getBody: `{"name":"observer","groups":[],"signals":[],"settings_keys":["credential"]}`, settings: types.StringValue(`{}`), putStatus: 200, wantPut: true},
+		{name: "absent_etag", getStatus: 200, settings: types.StringValue(`{}`), wantError: true},
+		{name: "wildcard_etag", getStatus: 200, etag: "*", settings: types.StringValue("{}"), wantError: true},
+		{name: "weak_etag", getStatus: 200, etag: `W/"generation"`, settings: types.StringValue("{}"), wantError: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -116,5 +122,86 @@ func TestHookUpdateReadBeforeReplace(t *testing.T) {
 				t.Fatalf("calls = %v, want %v", calls, wantCalls)
 			}
 		})
+	}
+}
+
+func TestHookGrantPlanModifiers(t *testing.T) {
+	ctx := context.Background()
+	var schemaResponse resource.SchemaResponse
+	(&hookResource{}).Schema(ctx, resource.SchemaRequest{}, &schemaResponse)
+	state := tfsdk.State{Schema: schemaResponse.Schema}
+	prior := nullHookModel("observer")
+	prior.Prompt, prior.User = types.StringValue("ro"), types.StringValue("ro")
+	if diags := state.Set(ctx, &prior); diags.HasError() {
+		t.Fatal(diags)
+	}
+	for _, attribute := range []string{"prompt", "user"} {
+		for _, tc := range []struct {
+			name               string
+			config, plan, want types.String
+			replace            bool
+		}{
+			{"omitted", types.StringNull(), types.StringUnknown(), types.StringValue("ro"), false},
+			{"explicit change", types.StringValue("no"), types.StringValue("no"), types.StringValue("no"), true},
+		} {
+			t.Run(attribute+"/"+tc.name, func(t *testing.T) {
+				req := planmodifier.StringRequest{
+					Path:        path.Root(attribute),
+					State:       state,
+					StateValue:  types.StringValue("ro"),
+					ConfigValue: tc.config,
+					PlanValue:   tc.plan,
+					Plan:        tfsdk.Plan{Raw: state.Raw, Schema: schemaResponse.Schema},
+				}
+				var replaced bool
+				for _, modifier := range schemaResponse.Schema.Attributes[attribute].(schema.StringAttribute).PlanModifiers {
+					resp := planmodifier.StringResponse{PlanValue: req.PlanValue}
+					modifier.PlanModifyString(ctx, req, &resp)
+					if resp.Diagnostics.HasError() {
+						t.Fatal(resp.Diagnostics)
+					}
+					req.PlanValue = resp.PlanValue
+					replaced = replaced || resp.RequiresReplace
+				}
+				if replaced != tc.replace || !req.PlanValue.Equal(tc.want) {
+					t.Fatalf("planned %s, replacement %t", req.PlanValue, replaced)
+				}
+			})
+		}
+	}
+}
+
+func TestHookCreateRejectsExistingName(t *testing.T) {
+	ctx := context.Background()
+	var posts int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodGet || req.URL.Path != adminPrefix+"/hooks" {
+			posts++
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("ETag", `"dep_0123456789abcdef0123456789abcdef.7"`)
+		if req.URL.Query().Get("cursor") == "" {
+			_, _ = io.WriteString(w, `{"items":[{"name":"first"}],"next_cursor":"next"}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"items":[{"name":"observer"}],"next_cursor":null}`)
+	}))
+	defer server.Close()
+
+	var r hookResource
+	r.client = newAdminClient(server.URL, "token", server.Client())
+	var schemaResponse resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &schemaResponse)
+	model := nullHookModel("observer")
+	model.Kind, model.Module = types.StringValue("tap"), types.StringValue("observer")
+	plan := tfsdk.Plan{Schema: schemaResponse.Schema}
+	if diags := plan.Set(ctx, &model); diags.HasError() {
+		t.Fatal(diags)
+	}
+	response := resource.CreateResponse{State: tfsdk.State{Schema: schemaResponse.Schema}}
+	r.Create(ctx, resource.CreateRequest{Plan: plan}, &response)
+	if posts != 0 || !response.Diagnostics.HasError() || !strings.Contains(response.Diagnostics[0].Detail(), "import") {
+		t.Fatalf("collision did not produce an import diagnostic without writing: %v", response.Diagnostics)
 	}
 }

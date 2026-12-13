@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -72,5 +73,48 @@ func TestHookFallbackFieldsReadback(t *testing.T) {
 				t.Fatalf("readback on_empty=%s default=%s, want on_empty=%s default=%s", model.OnEmpty, model.Default, tc.wantOnEmpty, tc.wantDefault)
 			}
 		})
+	}
+}
+
+func TestHookReadbackDetectsSettingKeysAndKeepsExactTimeout(t *testing.T) {
+	ctx := context.Background()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"name":"observer","kind":"tap","transport":{"kind":"plugin","target":"observer"},"timeout_ms":18446744073709551615,"settings_keys":["remote"]}`)
+	}))
+	defer server.Close()
+	var r hookResource
+	r.client = newAdminClient(server.URL, "token", server.Client())
+	var schemaResponse resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &schemaResponse)
+	for _, settings := range []types.String{types.StringNull(), types.StringValue(`{"local":1}`), types.StringValue(`{"remote":1}`)} {
+		model := nullHookModel("observer")
+		model.Settings = settings
+		state := tfsdk.State{Schema: schemaResponse.Schema}
+		if diags := state.Set(ctx, &model); diags.HasError() {
+			t.Fatal(diags)
+		}
+		response := resource.ReadResponse{State: state}
+		r.Read(ctx, resource.ReadRequest{State: state}, &response)
+		if response.Diagnostics.HasError() {
+			t.Fatal(response.Diagnostics)
+		}
+		if diags := response.State.Get(ctx, &model); diags.HasError() {
+			t.Fatal(diags)
+		}
+		wantSettings := settings
+		if settings.ValueString() == `{"local":1}` {
+			wantSettings = types.StringNull()
+		}
+		if !model.Settings.Equal(wantSettings) {
+			t.Fatal("refresh did not preserve matching or imported settings and clear drift")
+		}
+		cfg, err := r.buildCfg(&model)
+		if err != nil {
+			t.Fatal(err)
+		}
+		timeout, err := json.Marshal(cfg.TimeoutMS)
+		if err != nil || string(timeout) != "18446744073709551615" {
+			t.Fatalf("unsigned timeout did not round-trip: %s, %v", timeout, err)
+		}
 	}
 }

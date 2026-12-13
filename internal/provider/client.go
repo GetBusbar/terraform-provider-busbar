@@ -78,6 +78,19 @@ type adminError struct {
 	} `json:"error"`
 }
 
+// strongETag accepts one quoted, non-weak entity tag.
+func strongETag(tag string) bool {
+	if len(tag) < 3 || tag[0] != '"' || tag[len(tag)-1] != '"' {
+		return false
+	}
+	for i := 1; i < len(tag)-1; i++ {
+		if tag[i] < 0x21 || tag[i] == '"' || tag[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 // do issues an admin request with an optional JSON body and an admin-relative path.
 func (c *adminClient) do(ctx context.Context, method, path string, body any) (*adminResponse, error) {
 	return c.doIfMatch(ctx, method, path, body, "")
@@ -102,6 +115,10 @@ func (c *adminClient) doJSON(ctx context.Context, method, path string, body io.R
 }
 
 func (c *adminClient) doJSONIfMatch(ctx context.Context, method, path string, body io.Reader, etag string) (*adminResponse, error) {
+	return c.doJSONWithHeaders(ctx, method, path, body, etag, "")
+}
+
+func (c *adminClient) doJSONWithHeaders(ctx context.Context, method, path string, body io.Reader, etag, action string) (*adminResponse, error) {
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
 	if err != nil {
 		return nil, fmt.Errorf("building request: %w", err)
@@ -109,6 +126,9 @@ func (c *adminClient) doJSONIfMatch(ctx context.Context, method, path string, bo
 	req.Header.Set("Authorization", c.authorization)
 	if etag != "" {
 		req.Header.Set("If-Match", etag)
+	}
+	if action != "" {
+		req.Header.Set("Idempotency-Key", action)
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -128,7 +148,7 @@ func (c *adminClient) doJSONIfMatch(ctx context.Context, method, path string, bo
 	return &adminResponse{
 		StatusCode: resp.StatusCode,
 		Body:       raw,
-		ETag:       resp.Header.Get("ETag"),
+		ETag:       strings.Join(resp.Header.Values("ETag"), ","),
 	}, nil
 }
 
@@ -176,4 +196,18 @@ func adminRequestError(err error) error {
 		return fmt.Errorf("admin request timed out")
 	}
 	return fmt.Errorf("admin request failed; check the endpoint, TLS configuration, and network connectivity")
+}
+
+// mutationApplied recognizes a committed key mutation with failed readback.
+func (r *adminResponse) mutationApplied(operation, id string) bool {
+	if r.StatusCode != http.StatusConflict || r.errorMessage() != "mutation_applied" {
+		return false
+	}
+	var receipt struct {
+		Effect    string `json:"effect"`
+		Operation string `json:"operation"`
+		Resource  string `json:"resource"`
+	}
+	return r.decode(&receipt) == nil && receipt.Effect == "applied" &&
+		receipt.Operation == operation && receipt.Resource == "key:"+id
 }

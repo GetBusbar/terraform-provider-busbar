@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"net/http"
 	"net/url"
 
@@ -48,7 +49,7 @@ type hookModel struct {
 	Kind      types.String `tfsdk:"kind"`
 	Socket    types.String `tfsdk:"socket"`
 	Webhook   types.String `tfsdk:"webhook"`
-	TimeoutMS types.Int64  `tfsdk:"timeout_ms"`
+	TimeoutMS types.Number `tfsdk:"timeout_ms"`
 	OnError   types.String `tfsdk:"on_error"`
 	Prompt    types.String `tfsdk:"prompt"`
 	User      types.String `tfsdk:"user"`
@@ -66,7 +67,7 @@ type hookModel struct {
 type hookCfg struct {
 	Kind      string          `json:"kind"`
 	Module    string          `json:"module"`
-	TimeoutMS *int64          `json:"timeout_ms,omitempty"`
+	TimeoutMS *uint64         `json:"timeout_ms,omitempty"`
 	OnError   *string         `json:"on_error,omitempty"`
 	Prompt    *string         `json:"prompt,omitempty"`
 	User      *string         `json:"user,omitempty"`
@@ -105,7 +106,7 @@ type hookView struct {
 	OnError      string        `json:"on_error"`
 	OnEmpty      *string       `json:"on_empty"`
 	Default      bool          `json:"default"`
-	TimeoutMS    int64         `json:"timeout_ms"`
+	TimeoutMS    uint64        `json:"timeout_ms"`
 	Global       bool          `json:"global"`
 	Groups       []string      `json:"groups"`
 	Signals      []string      `json:"signals"`
@@ -151,7 +152,7 @@ func (r *hookResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 				Optional:           true,
 				Description:        "Unsupported since busbar 1.5; use module and plugin settings.",
 			},
-			"timeout_ms": schema.Int64Attribute{
+			"timeout_ms": schema.NumberAttribute{
 				Optional:    true,
 				Computed:    true,
 				Description: "Per-call timeout in milliseconds. Defaults to 1.",
@@ -167,6 +168,7 @@ func (r *hookResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 				Description: "Prompt-content access grant: no, ro, or rw. Defaults to no. Immutable grant; " +
 					"changing it replaces the hook. (rw is invalid on a tap.)",
 				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
 					stringplanmodifier.RequiresReplace(),
 				},
 			},
@@ -175,6 +177,7 @@ func (r *hookResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 				Computed:    true,
 				Description: "Caller-identity access grant: no or ro. Defaults to no. Immutable grant; changing it replaces the hook.",
 				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
 					stringplanmodifier.RequiresReplace(),
 				},
 			},
@@ -224,7 +227,11 @@ func (r *hookResource) buildCfg(m *hookModel) (hookCfg, error) {
 		return cfg, fmt.Errorf("socket and webhook were removed in busbar 1.5; use module and plugin settings")
 	}
 	if !m.TimeoutMS.IsNull() && !m.TimeoutMS.IsUnknown() {
-		cfg.TimeoutMS = m.TimeoutMS.ValueInt64Pointer()
+		timeout, accuracy := m.TimeoutMS.ValueBigFloat().Uint64()
+		if accuracy != big.Exact {
+			return cfg, fmt.Errorf("timeout_ms must be an unsigned 64-bit integer")
+		}
+		cfg.TimeoutMS = &timeout
 	}
 	if !m.OnError.IsNull() && !m.OnError.IsUnknown() {
 		cfg.OnError = m.OnError.ValueStringPointer()
@@ -295,13 +302,17 @@ func (r *hookResource) Create(ctx context.Context, req resource.CreateRequest, r
 	}
 	defer r.client.unlockConfigMutation()
 
-	httpResp, err := r.client.do(ctx, http.MethodPost, hooksPath, body)
+	etag, err := r.hookCreateVersion(ctx, body.Name)
+	if err != nil {
+		resp.Diagnostics.AddError("Cannot create hook", err.Error())
+		return
+	}
+	httpResp, err := r.client.doIfMatch(ctx, http.MethodPost, hooksPath, body, etag)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to register hook", err.Error())
 		return
 	}
-	// New name -> 201; a same-grant re-register -> 200. Both are success.
-	if httpResp.StatusCode != http.StatusCreated && httpResp.StatusCode != http.StatusOK {
+	if httpResp.StatusCode != http.StatusCreated {
 		resp.Diagnostics.AddError(
 			"busbar rejected the hook registration",
 			fmt.Sprintf("POST /api/v1/admin/hooks returned %d: %s", httpResp.StatusCode, httpResp.errorMessage()),
@@ -314,8 +325,64 @@ func (r *hookResource) Create(ctx context.Context, req resource.CreateRequest, r
 		resp.Diagnostics.AddError("Failed to decode hook registration response", err.Error())
 		return
 	}
+	if view.Name == "" || view.Name != plan.Name.ValueString() {
+		resp.Diagnostics.AddError("Mismatched hook response", "The gateway must return the requested hook name.")
+		return
+	}
 	applyHookView(&plan, &view)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+// hookCreateVersion checks every page at one configuration generation.
+func (r *hookResource) hookCreateVersion(ctx context.Context, name string) (string, error) {
+	var version, cursor string
+	seen := make(map[string]bool)
+	for {
+		endpoint := hooksPath
+		if cursor != "" {
+			endpoint += "?cursor=" + url.QueryEscape(cursor)
+		}
+		response, err := r.client.do(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return "", err
+		}
+		if response.StatusCode != http.StatusOK || !strongETag(response.ETag) || (version != "" && version != response.ETag) {
+			return "", fmt.Errorf("could not read the hook registry at a single configuration generation")
+		}
+		version = response.ETag
+		var page struct {
+			Items []struct {
+				Name string `json:"name"`
+			} `json:"items"`
+			Next json.RawMessage `json:"next_cursor"`
+		}
+		if err := response.decode(&page); err != nil {
+			return "", err
+		}
+		if page.Items == nil || page.Next == nil {
+			return "", fmt.Errorf("the gateway returned an incomplete hook registry page")
+		}
+		for _, hook := range page.Items {
+			if hook.Name == "" {
+				return "", fmt.Errorf("the gateway omitted a hook name")
+			}
+			if hook.Name == name {
+				return "", fmt.Errorf("hook %q already exists; import it before managing it with Terraform", name)
+			}
+		}
+		var next *string
+		if err := json.Unmarshal(page.Next, &next); err != nil {
+			return "", fmt.Errorf("the gateway returned an invalid hook registry cursor")
+		}
+		if next == nil {
+			return version, nil
+		}
+		cursor = *next
+		if cursor == "" || seen[cursor] {
+			return "", fmt.Errorf("the gateway returned an invalid hook registry cursor")
+		}
+		seen[cursor] = true
+	}
 }
 
 func (r *hookResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -346,6 +413,13 @@ func (r *hookResource) Read(ctx context.Context, req resource.ReadRequest, resp 
 	if err := httpResp.decode(&view); err != nil {
 		resp.Diagnostics.AddError("Failed to decode hook read response", err.Error())
 		return
+	}
+	if view.Name == "" || view.Name != state.Name.ValueString() {
+		resp.Diagnostics.AddError("Mismatched hook response", "The gateway must return the requested hook name.")
+		return
+	}
+	if !state.Settings.IsNull() && !state.Settings.IsUnknown() && view.SettingsKeys != nil && !hookSettingsKeysMatch(state.Settings.ValueString(), view.SettingsKeys) {
+		state.Settings = types.StringNull()
 	}
 	applyHookView(&state, &view)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
@@ -404,6 +478,37 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 		resp.Diagnostics.AddError("Incomplete hook read before update", "The gateway must return the matching hook name, groups, signals, and settings_keys before its definition can be safely replaced.")
 		return
 	}
+	if !strongETag(current.ETag) {
+		resp.Diagnostics.AddError("Invalid hook ETag", "The gateway must return a strong configuration ETag before the hook can be updated.")
+		return
+	}
+	for _, grant := range []struct {
+		name    string
+		planned types.String
+		live    string
+		body    **string
+	}{
+		{"prompt", plan.Prompt, existing.Prompt, &cfg.Prompt},
+		{"user", plan.User, existing.User, &cfg.User},
+	} {
+		configured := grant.planned
+		if !req.Config.Raw.IsNull() {
+			resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root(grant.name), &configured)...)
+		}
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		if configured.IsNull() || (req.Config.Raw.IsNull() && configured.IsUnknown()) {
+			if !grant.planned.IsNull() && !grant.planned.IsUnknown() && grant.planned.ValueString() != grant.live {
+				resp.Diagnostics.AddError("Hook grant changed since planning", "Refresh and create a new plan before updating this hook.")
+				return
+			}
+			*grant.body = &grant.live
+		} else if configured.IsUnknown() {
+			resp.Diagnostics.AddError("Unknown hook grant", "Hook grants must be known before updating the definition.")
+			return
+		}
+	}
 	if omittedSettings {
 		var prior types.String
 		if !req.State.Raw.IsNull() {
@@ -450,6 +555,10 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	var view hookView
 	if err := httpResp.decode(&view); err != nil {
 		resp.Diagnostics.AddError("Failed to decode hook update response", err.Error())
+		return
+	}
+	if view.Name == "" || view.Name != plan.Name.ValueString() {
+		resp.Diagnostics.AddError("Mismatched hook response", "The gateway must return the requested hook name.")
 		return
 	}
 	applyHookView(&plan, &view)
@@ -528,7 +637,7 @@ func applyHookView(m *hookModel, v *hookView) {
 		m.Socket = types.StringNull()
 		m.Webhook = types.StringNull()
 	}
-	m.TimeoutMS = types.Int64Value(v.TimeoutMS)
+	m.TimeoutMS = types.NumberValue(new(big.Float).SetUint64(v.TimeoutMS))
 	m.OnError = types.StringValue(v.OnError)
 	m.OnEmpty = optString(v.OnEmpty)
 	m.Default = types.BoolValue(v.Default)
