@@ -175,3 +175,90 @@ func TestKeyStateUpgradeFromV0(t *testing.T) {
 		t.Fatalf("AWS credential pair not carried as the sigv4 issued credential: %+v", upgraded)
 	}
 }
+
+func TestKeyCreateDisabledRevokesKeyWhenDisablePatchFails(t *testing.T) {
+	for name, tc := range map[string]struct {
+		patchStatus     int
+		patchBody       string
+		deleteStatus    int
+		wantStateAbsent bool
+	}{
+		"patch rejected and delete succeeds": {
+			patchStatus:     http.StatusInternalServerError,
+			patchBody:       `{"error":{"code":"internal_error","message":"boom"}}`,
+			deleteStatus:    http.StatusNoContent,
+			wantStateAbsent: true,
+		},
+		"patch leaves key enabled and delete succeeds": {
+			patchStatus:     http.StatusOK,
+			patchBody:       `{"id":"vk_disabled","name":"key","allowed_pools":[],"group":null,"labels":{},"state":"active","enabled":true,"created_at":10,"expires_at":99}`,
+			deleteStatus:    http.StatusNoContent,
+			wantStateAbsent: true,
+		},
+		"patch rejected and delete fails retains state for cleanup": {
+			patchStatus:     http.StatusInternalServerError,
+			patchBody:       `{"error":{"code":"internal_error","message":"boom"}}`,
+			deleteStatus:    http.StatusInternalServerError,
+			wantStateAbsent: false,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var methods []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				methods = append(methods, r.Method+" "+r.URL.Path)
+				switch r.Method {
+				case http.MethodPost:
+					w.WriteHeader(http.StatusCreated)
+					_, _ = io.WriteString(w, `{"id":"vk_disabled","name":"key","allowed_pools":[],"group":null,"labels":{},"state":"active","enabled":true,"created_at":10,"expires_at":99,"token":"signed"}`)
+				case http.MethodPatch:
+					assertJSONBody(t, r, `{"enabled":false}`)
+					w.WriteHeader(tc.patchStatus)
+					_, _ = io.WriteString(w, tc.patchBody)
+				case http.MethodDelete:
+					w.WriteHeader(tc.deleteStatus)
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+				}
+			}))
+			defer server.Close()
+
+			ctx := context.Background()
+			schemaResp := keySchema(t)
+			m := unknownKeyPlan()
+			m.Enabled = types.BoolValue(false)
+			plan := tfsdk.Plan{Schema: schemaResp.Schema}
+			if diagnostics := plan.Set(ctx, &m); diagnostics.HasError() {
+				t.Fatal(diagnostics)
+			}
+
+			var r virtualKeyResource
+			r.client = newAdminClient(server.URL, "token", server.Client())
+			response := resource.CreateResponse{State: tfsdk.State{Schema: schemaResp.Schema}}
+			r.Create(ctx, resource.CreateRequest{Plan: plan}, &response)
+			if !response.Diagnostics.HasError() {
+				t.Fatal("expected create error when post-mint disable fails")
+			}
+			wantMethods := []string{
+				http.MethodPost + " " + adminPrefix + "/keys",
+				http.MethodPatch + " " + adminPrefix + "/keys/vk_disabled",
+				http.MethodDelete + " " + adminPrefix + "/keys/vk_disabled",
+			}
+			if !reflect.DeepEqual(methods, wantMethods) {
+				t.Fatalf("requests = %v, want %v", methods, wantMethods)
+			}
+			if tc.wantStateAbsent {
+				if !response.State.Raw.IsNull() {
+					t.Fatal("revoked key must be removed from state")
+				}
+			} else {
+				var state virtualKeyModel
+				if diagnostics := response.State.Get(ctx, &state); diagnostics.HasError() {
+					t.Fatal(diagnostics)
+				}
+				if state.ID.ValueString() != "vk_disabled" {
+					t.Fatalf("state ID = %q, want vk_disabled for cleanup when revoke fails", state.ID.ValueString())
+				}
+			}
+		})
+	}
+}

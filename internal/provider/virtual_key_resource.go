@@ -321,18 +321,34 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 	}
 	// Keep the returned ID even on an incomplete response so Terraform can clean up the minted key.
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-
 	if disable && view.Enabled {
+		if resp.Diagnostics.HasError() {
+			if r.revokeMintedKey(ctx, plan.ID.ValueString(), resp.Diagnostics.AddError) {
+				resp.State.RemoveResource(ctx)
+			}
+			return
+		}
 		disabled := false
 		updated, ok := r.patch(ctx, plan.ID.ValueString(), updateKeyReq{Enabled: &disabled}, resp.Diagnostics.AddError)
+		if ok && updated.Enabled {
+			resp.Diagnostics.AddError(
+				"busbar left the virtual key enabled",
+				fmt.Sprintf("PATCH /api/v1/admin/keys/%s returned enabled=true after requesting enabled=false.", plan.ID.ValueString()),
+			)
+			ok = false
+		}
 		if !ok {
+			if r.revokeMintedKey(ctx, plan.ID.ValueString(), resp.Diagnostics.AddError) {
+				resp.State.RemoveResource(ctx)
+			}
 			return
 		}
 		applyKeyView(&plan, updated, resp.Diagnostics.AddError)
 		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+		return
+	}
+	if resp.Diagnostics.HasError() {
+		return
 	}
 }
 
@@ -449,6 +465,25 @@ func (r *virtualKeyResource) patch(ctx context.Context, id string, body updateKe
 		return nil, false
 	}
 	return &view, true
+}
+
+// revokeMintedKey deletes a freshly minted key whose post-mint disable failed
+// so a key configured with enabled = false is not left live on the gateway.
+// It returns true when the key is confirmed absent (204 or 404).
+func (r *virtualKeyResource) revokeMintedKey(ctx context.Context, id string, addError func(string, string)) bool {
+	httpResp, err := r.client.do(ctx, http.MethodDelete, virtualKeyPath(id), nil)
+	if err != nil {
+		addError("Failed to revoke virtual key after disable failure", err.Error())
+		return false
+	}
+	if httpResp.StatusCode != http.StatusNoContent && httpResp.StatusCode != http.StatusNotFound {
+		addError(
+			"busbar rejected virtual key revocation after disable failure",
+			fmt.Sprintf("DELETE /api/v1/admin/keys/%s returned %d: %s", id, httpResp.StatusCode, httpResp.errorMessage()),
+		)
+		return false
+	}
+	return true
 }
 
 func (r *virtualKeyResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
