@@ -10,15 +10,18 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
 const (
-	hookGeneration7 = `"dep_0123456789abcdef0123456789abcdef.7"`
-	hookGeneration8 = `"dep_0123456789abcdef0123456789abcdef.8"`
-	observerView    = `{"name":"observer","kind":"gate","transport":{"kind":"plugin","target":"observer"},"prompt":"ro","user":"no","phase":[],"groups":[],"signals":[],"settings_keys":["threshold"],"priority":9}`
+	hookGeneration7  = `"dep_0123456789abcdef0123456789abcdef.7"`
+	hookGeneration8  = `"dep_0123456789abcdef0123456789abcdef.8"`
+	hookGeneration9  = `"dep_0123456789abcdef0123456789abcdef.9"`
+	hookGeneration10 = `"dep_0123456789abcdef0123456789abcdef.10"`
+	observerView     = `{"on_error":"reject","on_empty":null,"timeout_ms":0,"default":false,"global":false,"fires_at":[],"attachments":[],"name":"observer","kind":"gate","transport":{"kind":"plugin","target":"observer"},"prompt":"ro","user":"no","phase":[],"groups":[],"signals":[],"settings_keys":["threshold"],"priority":9}`
 )
 
 // The framework allocates private data in the server. Direct resource tests
@@ -72,11 +75,8 @@ func TestHookCreateReconcilesIncompleteRegistration(t *testing.T) {
 		{"acknowledged_valid_body", "valid", "", "", true, hookGeneration8, ""},
 		{"malformed_201", "malformed", hookGeneration8, observerView, true, hookGeneration8, ""},
 		{"truncated_201", "truncated", hookGeneration8, observerView, true, hookGeneration8, ""},
-		{"lost_post_response", "lost", hookGeneration8, observerView, true, hookGeneration8, ""},
+		{"lost_post_response", "lost", hookGeneration8, observerView, false, "", "Hook registration could not be confirmed"},
 		{"acknowledged_readback_unavailable", "malformed", "", "", true, hookGeneration8, "Hook registered but readback failed"},
-		{"lost_response_old_generation", "lost", hookGeneration7, observerView, false, "", "Hook registration could not be confirmed"},
-		{"lost_response_different_module", "lost", hookGeneration8, strings.Replace(observerView, `"target":"observer"`, `"target":"replacement"`, 1), false, "", "Hook registration could not be confirmed"},
-		{"lost_response_different_grant", "lost", hookGeneration8, strings.Replace(observerView, `"prompt":"ro"`, `"prompt":"no"`, 1), false, "", "Hook registration could not be confirmed"},
 		{"denied_registry_preflight", "", "", "", false, "", "Cannot create hook"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -143,11 +143,17 @@ func TestHookCreateReconcilesIncompleteRegistration(t *testing.T) {
 				}
 			} else {
 				wantReadbacks := int32(1)
-				if tc.post == "valid" {
+				if tc.post == "valid" || tc.post == "lost" {
 					wantReadbacks = 0
 				}
 				if posts.Load() != 1 || readbacks.Load() != wantReadbacks {
 					t.Fatalf("POSTs = %d, readbacks = %d", posts.Load(), readbacks.Load())
+				}
+			}
+			if tc.post == "lost" {
+				detail := response.Diagnostics.Errors()[0].Detail()
+				if !strings.Contains(detail, "ownership cannot be verified") || !strings.Contains(detail, "import") {
+					t.Fatal(detail)
 				}
 			}
 			if response.State.Raw.IsNull() == tc.wantTracking {
@@ -187,9 +193,7 @@ func TestHookDeleteGuardsSavedPlanAndLegacyState(t *testing.T) {
 	}{
 		{"saved_precondition_failed", true, hookGeneration8, observerView, http.StatusPreconditionFailed, "Hook changed since planning"},
 		{"saved_version_conflict", true, hookGeneration8, observerView, http.StatusConflict, "Hook changed since planning"},
-		{"legacy_matching_hook", false, hookGeneration8, observerView, http.StatusNoContent, ""},
-		{"legacy_replaced_hook", false, hookGeneration8, strings.Replace(observerView, `"target":"observer"`, `"target":"replacement"`, 1), 0, "Cannot verify hook before delete"},
-		{"legacy_weak_etag", false, `W/"generation"`, observerView, 0, "Cannot verify hook before delete"},
+		{"legacy_without_etag", false, hookGeneration8, observerView, 0, "Missing or invalid stored hook ETag"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -241,12 +245,108 @@ func TestHookDeleteGuardsSavedPlanAndLegacyState(t *testing.T) {
 			var response resource.DeleteResponse
 			r.Delete(ctx, request, &response)
 			assertDiagnostic(t, response.Diagnostics, tc.wantError)
-			wantGets, wantDeletes := int32(1), int32(0)
+			wantGets, wantDeletes := int32(0), int32(0)
+			if tc.saved {
+				wantGets = 1
+			} else if !strings.Contains(response.Diagnostics.Errors()[0].Detail(), "Refresh and create a new plan") {
+				t.Fatal(response.Diagnostics)
+			}
 			if tc.deleteCode != 0 {
 				wantDeletes = 1
 			}
 			if gets.Load() != wantGets || deletes.Load() != wantDeletes {
 				t.Fatalf("GETs = %d, DELETEs = %d, want %d and %d", gets.Load(), deletes.Load(), wantGets, wantDeletes)
+			}
+		})
+	}
+}
+
+func TestHookDeleteAdvancesOnlyThroughVerifiedGenerations(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		deleteETag             bool
+		externalBeforeDelete   bool
+		externalDuringReadback bool
+	}{
+		{name: "response_etag", deleteETag: true},
+		{name: "immediate_readback"},
+		{name: "external_before_delete", externalBeforeDelete: true},
+		{name: "external_during_readback", externalDuringReadback: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			var generation atomic.Int32
+			var deleted atomic.Int32
+			etags := []string{hookGeneration7, hookGeneration8, hookGeneration9, hookGeneration10}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				switch req.Method {
+				case http.MethodGet:
+					if req.URL.Path == adminPrefix+"/config" {
+						if tc.externalDuringReadback {
+							generation.Add(1)
+						}
+						w.Header().Set("ETag", etags[generation.Load()])
+						_, _ = io.WriteString(w, `{"version":8}`)
+						return
+					}
+					name := strings.TrimPrefix(req.URL.Path, adminPrefix+"/hooks/")
+					w.Header().Set("ETag", etags[generation.Load()])
+					_, _ = io.WriteString(w, strings.Replace(observerView, `"name":"observer"`, `"name":"`+name+`"`, 1))
+				case http.MethodDelete:
+					if req.Header.Get("If-Match") != etags[generation.Load()] {
+						w.WriteHeader(http.StatusConflict)
+						return
+					}
+					deleted.Add(1)
+					next := etags[generation.Add(1)]
+					if tc.deleteETag {
+						w.Header().Set("ETag", next)
+					}
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					t.Errorf("unexpected method %s", req.Method)
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				}
+			}))
+			defer server.Close()
+
+			var r hookResource
+			r.client = newAdminClient(server.URL, "token", server.Client())
+			var requests []resource.DeleteRequest
+			for _, name := range []string{"first", "second"} {
+				state := observerState(t, &r)
+				if diags := state.SetAttribute(ctx, path.Root("name"), types.StringValue(name)); diags.HasError() {
+					t.Fatal(diags)
+				}
+				refreshed := resource.ReadResponse{State: state}
+				initializePrivate(&refreshed.Private)
+				r.Read(ctx, resource.ReadRequest{State: state}, &refreshed)
+				assertDiagnostic(t, refreshed.Diagnostics, "")
+				requests = append(requests, resource.DeleteRequest{State: refreshed.State, Private: refreshed.Private})
+			}
+			if tc.externalBeforeDelete {
+				generation.Add(1)
+			}
+			for i, request := range requests {
+				var response resource.DeleteResponse
+				r.Delete(ctx, request, &response)
+				wantError := ""
+				if tc.externalBeforeDelete || (tc.externalDuringReadback && i == 1) {
+					wantError = "Hook changed since planning"
+				}
+				assertDiagnostic(t, response.Diagnostics, wantError)
+			}
+			wantDeleted := int32(2)
+			if tc.externalBeforeDelete {
+				wantDeleted = 0
+			} else if tc.externalDuringReadback {
+				wantDeleted = 1
+			}
+			if deleted.Load() != wantDeleted {
+				t.Fatalf("deleted %d hooks, want %d", deleted.Load(), wantDeleted)
+			}
+			if !tc.externalBeforeDelete && generation.Load() != 2 {
+				t.Fatalf("final ETag = %s, want %s", etags[generation.Load()], hookGeneration9)
 			}
 		})
 	}

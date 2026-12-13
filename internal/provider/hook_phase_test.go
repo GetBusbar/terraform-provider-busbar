@@ -124,7 +124,7 @@ func TestHookPhaseRequestsAndReadback(t *testing.T) {
 							t.Errorf("preliminary request = %s %s, want hook GET", req.Method, req.URL.Path)
 						}
 						w.Header().Set("ETag", `"dep_0123456789abcdef0123456789abcdef.7"`)
-						_, _ = io.WriteString(w, `{"name":"observer","kind":"tap","transport":{"kind":"plugin","target":"observer"},"prompt":"ro","user":"ro","phase":[],"groups":["team-a","team-b"],"signals":["candidate_latency_p95_ms","candidate_route_cost"],"settings_keys":[]}`)
+						_, _ = io.WriteString(w, `{"priority":0,"on_error":"reject","on_empty":null,"timeout_ms":0,"default":false,"global":false,"fires_at":[],"attachments":[],"name":"observer","kind":"tap","transport":{"kind":"plugin","target":"observer"},"prompt":"ro","user":"ro","phase":[],"groups":["team-a","team-b"],"signals":["candidate_latency_p95_ms","candidate_route_cost"],"settings_keys":[]}`)
 						return
 					}
 					const mutationCall = 2
@@ -177,7 +177,7 @@ func TestHookPhaseRequestsAndReadback(t *testing.T) {
 					if calls > mutationCall && tc.readPhaseJSON != "" {
 						phaseJSON, firesJSON = tc.readPhaseJSON, tc.readFiresJSON
 					}
-					_, _ = io.WriteString(w, `{"name":"observer","kind":"tap","transport":{"kind":"plugin","target":"observer"},"phase":`+phaseJSON+`,"fires_at":`+firesJSON+`}`)
+					_, _ = io.WriteString(w, `{"prompt":"no","user":"no","priority":0,"on_error":"reject","on_empty":null,"timeout_ms":0,"default":false,"global":false,"groups":[],"signals":[],"settings_keys":[],"attachments":[],"name":"observer","kind":"tap","transport":{"kind":"plugin","target":"observer"},"phase":`+phaseJSON+`,"fires_at":`+firesJSON+`}`)
 				}))
 				defer server.Close()
 				var r hookResource

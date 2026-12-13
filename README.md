@@ -106,8 +106,22 @@ Gated on `TF_ACC`; require a reachable gateway:
 ```sh
 BUSBAR_ENDPOINT=http://localhost:8081 \
 BUSBAR_ADMIN_TOKEN=… \
+BUSBAR_TEST_CONFIG_FILE=/absolute/path/to/fixture/config.yaml \
+BUSBAR_TEST_HOOK_MODULE=tfacc-gate \
 make testacc
 ```
+
+On the CI runner, the `build` and `boot` modes of
+`scripts/acceptance/gateway.sh` build and sign the `tfacc-gate` plugin against
+the matching gateway checkout, start the fixture gateway, and export the inputs
+for this command. For a separately provisioned gateway, point
+`BUSBAR_TEST_CONFIG_FILE` at the actual boot configuration as a JSON document
+(which can also be used as YAML). Set `BUSBAR_TEST_HOOK_MODULE` to the registered
+name of a signed gate plugin installed and trusted by that gateway. The config
+test expects a `test-model` entry under `models` and a `providers_file` path
+to the matching JSON provider catalog. It reapplies the boot document, so use
+the configuration that preserves the gateway's admin authentication and plugin
+setup.
 
 The suite (`TestAcc*`) runs the real Create→Read→Update→Delete→Import lifecycle for
 each resource against a live gateway. A disposable gateway is recommended, since the

@@ -120,7 +120,11 @@ func nullHookModel(name string) hookModel {
 }
 func TestHookRedactedSettingsPreserved(t *testing.T) {
 	m := hookModel{Settings: types.StringValue(`{ "token": "sensitive" }`)}
-	applyHookView(&m, &hookView{})
+	var view hookView
+	if err := json.Unmarshal([]byte(observerView), &view); err != nil {
+		t.Fatal(err)
+	}
+	applyHookView(&m, &view)
 	if m.Settings.ValueString() != `{ "token": "sensitive" }` {
 		t.Fatal("redacted read destroyed configured settings")
 	}
@@ -201,7 +205,7 @@ func TestConfigApplyRequiresAcknowledgement(t *testing.T) {
 	var r configResource
 	r.client = newAdminClient(server.URL, "token", server.Client())
 	var diagnostics diag.Diagnostics
-	if _, ok := r.apply(context.Background(), `{"config":{}}`, &diagnostics); ok || !diagnostics.HasError() {
+	if _, _, ok := r.apply(context.Background(), `{"config":{}}`, "", &diagnostics); ok || !diagnostics.HasError() {
 		t.Fatal("unacknowledged apply succeeded")
 	}
 }
@@ -338,6 +342,10 @@ func TestConfigUpdateSendsPlannedDocument(t *testing.T) {
 			t.Error(err)
 		}
 		received.Store(string(body))
+		if r.Header.Get("If-Match") != hookGeneration7 {
+			t.Error("missing saved config precondition")
+		}
+		w.Header().Set("ETag", hookGeneration8)
 		_, _ = w.Write([]byte(`{"applied":true,"config_version":42}`))
 	}))
 	defer server.Close()
@@ -352,7 +360,14 @@ func TestConfigUpdateSendsPlannedDocument(t *testing.T) {
 		t.Fatal(diagnostics)
 	}
 	response := resource.UpdateResponse{State: tfsdk.State{Schema: schemaResp.Schema}}
-	r.Update(ctx, resource.UpdateRequest{Plan: plan}, &response)
+	initializePrivate(&response.Private)
+	if diags := response.Private.SetKey(ctx, configETagState, encodeETag(hookGeneration7)); diags.HasError() {
+		t.Fatal(diags)
+	}
+	r.Update(ctx, resource.UpdateRequest{Plan: plan, Private: response.Private}, &response)
+	if raw, diags := response.Private.GetKey(ctx, configETagState); diags.HasError() || string(raw) != string(encodeETag(hookGeneration8)) {
+		t.Fatalf("saved config ETag = %s, diagnostics %v", raw, diags)
+	}
 	if response.Diagnostics.HasError() {
 		t.Fatal(response.Diagnostics)
 	}
@@ -387,6 +402,9 @@ func TestHookDeleteIdempotent(t *testing.T) {
 					t.Errorf("method = %q, want DELETE", r.Method)
 				}
 				gotPath.Store(r.URL.EscapedPath())
+				if tc.status == http.StatusNoContent {
+					w.Header().Set("ETag", hookGeneration8)
+				}
 				if tc.status == http.StatusInternalServerError || tc.status == http.StatusForbidden {
 					w.WriteHeader(tc.status)
 					_, _ = w.Write([]byte(`{"error":{"code":"internal"}}`))
@@ -483,6 +501,7 @@ func TestConfigReadRefreshesVersion(t *testing.T) {
 		if r.Method != http.MethodGet || r.URL.Path != adminPrefix+"/config" {
 			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
 		}
+		w.Header().Set("ETag", hookGeneration7)
 		_, _ = w.Write([]byte(`{"version":42}`))
 	}))
 	defer server.Close()
@@ -501,7 +520,11 @@ func TestConfigReadRefreshesVersion(t *testing.T) {
 		t.Fatal(diagnostics)
 	}
 	response := resource.ReadResponse{State: state}
+	initializePrivate(&response.Private)
 	r.Read(ctx, resource.ReadRequest{State: state}, &response)
+	if raw, diags := response.Private.GetKey(ctx, configETagState); diags.HasError() || string(raw) != string(encodeETag(hookGeneration7)) {
+		t.Fatalf("saved config ETag = %s, diagnostics %v", raw, diags)
+	}
 	if response.Diagnostics.HasError() {
 		t.Fatal(response.Diagnostics)
 	}

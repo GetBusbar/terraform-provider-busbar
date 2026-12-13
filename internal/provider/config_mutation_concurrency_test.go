@@ -47,21 +47,30 @@ func TestConfigMutationWaitCancellationDoesNotBlockReads(t *testing.T) {
 			close(firstRead)
 			<-releaseFirst
 			w.Header().Set("ETag", `"dep_0123456789abcdef0123456789abcdef.7"`)
-			_, _ = io.WriteString(w, `{"name":"first","kind":"tap","transport":{"kind":"plugin","target":"observer"},"phase":[],"groups":[],"signals":[],"settings_keys":[]}`)
+			_, _ = io.WriteString(w, `{"prompt":"no","user":"no","priority":0,"on_error":"reject","on_empty":null,"timeout_ms":0,"default":false,"global":false,"fires_at":[],"attachments":[],"name":"first","kind":"tap","transport":{"kind":"plugin","target":"observer"},"phase":[],"groups":[],"signals":[],"settings_keys":[]}`)
 		case req.URL.Path == adminPrefix+"/config/apply" && req.Method == http.MethodPost:
 			secondDispatched.Store(true)
 			if !hookPutComplete.Load() {
 				t.Error("config POST reached the gateway before hook PUT completed")
 			}
+			if req.Header.Get("If-Match") != hookGeneration8 {
+				t.Error("config apply lost the verified hook transition")
+			}
+			w.Header().Set("ETag", hookGeneration9)
 			_, _ = io.WriteString(w, `{"applied":true,"config_version":8}`)
 		case req.URL.Path == adminPrefix+"/hooks/first" && req.Method == http.MethodPut:
 			defer hookPutComplete.Store(true)
+			w.Header().Set("ETag", hookGeneration8)
 			if req.Header.Get("If-Match") != `"dep_0123456789abcdef0123456789abcdef.7"` {
 				t.Error("update lost its read ETag")
 			}
-			_, _ = io.WriteString(w, `{"name":"first","kind":"tap","transport":{"kind":"plugin","target":"observer"},"phase":[]}`)
+			_, _ = io.WriteString(w, `{"prompt":"no","user":"no","priority":0,"on_error":"reject","on_empty":null,"timeout_ms":0,"default":false,"global":false,"fires_at":[],"groups":[],"signals":[],"settings_keys":[],"attachments":[],"name":"first","kind":"tap","transport":{"kind":"plugin","target":"observer"},"phase":[],"groups":[],"signals":[],"settings_keys":[]}`)
 		case req.URL.Path == adminPrefix+"/hooks/first" && req.Method == http.MethodDelete:
 			deletionDispatched.Store(true)
+			if req.Header.Get("If-Match") != hookGeneration9 {
+				t.Error("hook delete lost the verified config transition")
+			}
+			w.Header().Set("ETag", hookGeneration10)
 			w.WriteHeader(http.StatusNoContent)
 		case req.URL.Path == adminPrefix+"/info" && req.Method == http.MethodGet:
 			_, _ = io.WriteString(w, `{}`)
@@ -152,7 +161,7 @@ func TestConfigMutationWaitCancellationDoesNotBlockReads(t *testing.T) {
 	go func() {
 		defer close(configDone)
 		var diagnostics diag.Diagnostics
-		if version, ok := config.apply(configWait, `{"config":{}}`, &diagnostics); !ok || version != 8 {
+		if version, _, ok := config.apply(configWait, `{"config":{}}`, hookGeneration7, &diagnostics); !ok || version != 8 {
 			t.Errorf("config apply failed: %v", diagnostics)
 		}
 	}()

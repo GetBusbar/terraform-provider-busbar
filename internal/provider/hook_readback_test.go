@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -37,14 +38,13 @@ func TestHookFallbackFieldsReadback(t *testing.T) {
 		{"reject", `"on_empty":"reject","default":false`, types.StringValue("reject"), types.BoolValue(false)},
 		{"first", `"on_empty":"first","default":true`, types.StringValue("first"), types.BoolValue(true)},
 		{"defaults", `"on_empty":null,"default":false`, types.StringNull(), types.BoolValue(false)},
-		{"absent_fields", `"global":false`, types.StringNull(), types.BoolValue(false)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				if req.Method != http.MethodGet || req.URL.Path != adminPrefix+"/hooks/observer" {
 					t.Errorf("unexpected request: %s %s", req.Method, req.URL.Path)
 				}
-				_, _ = io.WriteString(w, `{"name":"observer","kind":"gate","transport":{"kind":"plugin","target":"observer"},"phase":[],`+tc.fields+`}`)
+				_, _ = io.WriteString(w, `{"prompt":"no","user":"no","priority":0,"on_error":"reject","timeout_ms":0,"global":false,"fires_at":[],"groups":[],"signals":[],"settings_keys":[],"attachments":[],"name":"observer","kind":"gate","transport":{"kind":"plugin","target":"observer"},"phase":[],`+tc.fields+`}`)
 			}))
 			defer server.Close()
 			var r hookResource
@@ -79,7 +79,7 @@ func TestHookFallbackFieldsReadback(t *testing.T) {
 func TestHookReadbackDetectsSettingKeysAndKeepsExactTimeout(t *testing.T) {
 	ctx := context.Background()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, `{"name":"observer","kind":"tap","transport":{"kind":"plugin","target":"observer"},"timeout_ms":18446744073709551615,"settings_keys":["remote"]}`)
+		_, _ = io.WriteString(w, `{"prompt":"no","user":"no","priority":0,"on_error":"reject","global":false,"phase":[],"fires_at":[],"groups":[],"signals":[],"attachments":[],"name":"observer","kind":"tap","transport":{"kind":"plugin","target":"observer"},"on_empty":null,"default":false,"timeout_ms":18446744073709551615,"settings_keys":["remote"]}`)
 	}))
 	defer server.Close()
 	var r hookResource
@@ -116,5 +116,51 @@ func TestHookReadbackDetectsSettingKeysAndKeepsExactTimeout(t *testing.T) {
 		if err != nil || string(timeout) != "18446744073709551615" {
 			t.Fatalf("unsigned timeout did not round-trip: %s, %v", timeout, err)
 		}
+	}
+}
+
+func TestHookReadRequiresCompleteProjection(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		body      string
+		wantError string
+	}{
+		{"name_only", `{"name":"observer"}`, "Incomplete hook response"},
+		{"missing_nullable_on_empty", strings.Replace(observerView, `"on_empty":null,`, "", 1), "Incomplete hook response"},
+		{"missing_nullable_transport_target", strings.Replace(observerView, `,"target":"observer"`, "", 1), "Incomplete hook response"},
+		{"zero_values", strings.Replace(observerView, `"priority":9`, `"priority":0`, 1), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer server.Close()
+			var r hookResource
+			r.client = newAdminClient(server.URL, "token", server.Client())
+			state := observerState(t, &r)
+			response := resource.ReadResponse{State: state}
+			r.Read(ctx, resource.ReadRequest{State: state}, &response)
+			assertDiagnostic(t, response.Diagnostics, tc.wantError)
+			if tc.wantError != "" {
+				if !response.State.Raw.Equal(state.Raw) {
+					t.Fatalf("incomplete read changed state: %s", response.State.Raw)
+				}
+				return
+			}
+			var model hookModel
+			if diags := response.State.Get(ctx, &model); diags.HasError() {
+				t.Fatal(diags)
+			}
+			cfg, err := r.buildCfg(&model)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.TimeoutMS == nil || *cfg.TimeoutMS != 0 || !model.Default.Equal(types.BoolValue(false)) ||
+				!model.Global.Equal(types.BoolValue(false)) || !model.Priority.Equal(types.Int64Value(0)) ||
+				!model.Phase.Equal(hookPhaseValue()) {
+				t.Fatalf("zero values were not retained: %+v", model)
+			}
+		})
 	}
 }
