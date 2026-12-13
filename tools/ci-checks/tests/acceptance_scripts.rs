@@ -54,20 +54,40 @@ esac
 
 const FAKE_GATEWAY: &str = r#"#!/usr/bin/env bash
 if [ "${1:-}" = --generate-signing-key ]; then echo test-key; exit; fi
-echo "$$" > "$CHILD_PID_FILE"
+set -eu
+: "${BUSBAR_ADMIN_TOKEN:?}"
+printf '%s\n' "$BUSBAR_ADMIN_TOKEN" > "$CHILD_PID_FILE.token"
+printf '%s\n' "$$" > "$CHILD_PID_FILE.pending"
+mv "$CHILD_PID_FILE.pending" "$CHILD_PID_FILE"
 exec sleep 120
 "#;
 
-// Answers the hook definition and its /health from files; insists on a positive --max-time.
 const FAKE_CURL: &str = r#"#!/bin/sh
-limit=""; health=0; prev=""
-for a in "$@"; do
-  [ "$prev" = "--max-time" ] && limit=$a
-  case "$a" in */health) health=1;; esac
-  prev=$a
+set -eu
+limit= header= url=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -fsS) shift ;;
+    --max-time) limit=$2; shift 2 ;;
+    -H) [ -z "$header" ] || exit 22; header=$2; shift 2 ;;
+    http://*) [ -z "$url" ] || exit 22; url=$1; shift ;;
+    *) exit 22 ;;
+  esac
 done
+case "$url" in
+  http://localhost:8081/api/v1/admin/hooks/tfacc-fixture-proof) document=$DEFINITION_FILE ;;
+  http://localhost:8081/api/v1/admin/hooks/tfacc-fixture-proof/health) document=$HEALTH_FILE ;;
+  *) exit 22 ;;
+esac
 [ -n "$limit" ] && [ "$limit" -gt 0 ] || exit 22
-if [ "$health" = 1 ]; then cat "$HEALTH_FILE"; else cat "$DEFINITION_FILE"; fi
+while [ ! -s "$CHILD_PID_FILE" ] && [ "$limit" -gt 0 ]; do
+  sleep 1
+  limit=$((limit - 1))
+done
+[ -s "$CHILD_PID_FILE" ] || exit 22
+kill -0 "$(cat "$CHILD_PID_FILE")" || exit 22
+[ "$header" = "Authorization: Bearer $(cat "$CHILD_PID_FILE.token")" ] || exit 22
+cat "$document"
 "#;
 
 fn repo() -> PathBuf {
@@ -93,6 +113,25 @@ fn alive(pid: &str) -> bool {
         .status()
         .unwrap()
         .success()
+}
+
+struct GatewayCleanup(PathBuf);
+
+impl Drop for GatewayCleanup {
+    fn drop(&mut self) {
+        let pid = fs::read_to_string(&self.0).or_else(|_| {
+            fs::read_to_string(self.0.with_extension("pending"))
+        });
+        if let Ok(pid) = pid {
+            let pid = pid.trim();
+            if pid.parse::<u32>().is_ok_and(|value| value > 1) {
+                let _ = Command::new("kill")
+                    .args(["-TERM", pid])
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    }
 }
 
 struct Fixture {
@@ -264,7 +303,7 @@ fn unsupported_candidate_fails_without_fallback() {
 #[test]
 fn boot_requires_archive_and_checks_live_module() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let f = Fixture::new("boot");
+    let mut f = Fixture::new("boot");
     assert!(!f.gateway("boot").status.success());
     assert!(f.gateway("build").status.success());
     let plugin = r#""transport": {"kind": "plugin", "target": "tfacc-gate"}"#;
@@ -308,8 +347,11 @@ fn boot_requires_archive_and_checks_live_module() {
             true,
         ),
     ];
-    let pid_file = f.root.join("child-pid");
-    for (module, kind, health, expect_ok) in cases {
+    executable(&f.bin.join("curl"), FAKE_CURL);
+    for (index, (module, kind, health, expect_ok)) in cases.into_iter().enumerate() {
+        let pid_file = f.root.join(format!("child-{index}"));
+        f.env.insert("CHILD_PID_FILE".into(), pid_file.to_string_lossy().into_owned());
+        let _cleanup = GatewayCleanup(pid_file.clone());
         fs::write(
             f.root.join("definition.json"),
             format!(
@@ -319,7 +361,6 @@ fn boot_requires_archive_and_checks_live_module() {
         )
         .unwrap();
         fs::write(f.root.join("health.json"), &health).unwrap();
-        executable(&f.bin.join("curl"), FAKE_CURL);
         let result = f.gateway("boot");
         let pid = fs::read_to_string(&pid_file).unwrap().trim().to_string();
         {
@@ -340,10 +381,6 @@ fn boot_requires_archive_and_checks_live_module() {
                 assert!(!f.state.join("pid").exists());
             }
         }
-        let _ = Command::new("kill")
-            .args(["-TERM", &pid])
-            .stderr(Stdio::null())
-            .status();
     }
     let env = fs::read_to_string(f.root.join("env")).unwrap();
     let lines: Vec<&str> = env.lines().collect();
@@ -375,8 +412,15 @@ fn boot_requires_archive_and_checks_live_module() {
 fn runner_rejects_skips_missing_module_and_failed_tests() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut f = Fixture::new("runner");
-    let cases: [(&str, i32, bool); 5] = [
-        ("--- PASS: TestAccHookResource (0.1s)", 0, true),
+    let suite = concat!(
+        "--- PASS: TestAccConfigResource (0.1s)\n",
+        "--- PASS: TestAccHookResource (0.1s)\n",
+        "--- PASS: TestAccInfoDataSource (0.1s)\n",
+        "--- PASS: TestAccVirtualKeyResource (0.1s)"
+    );
+    let cases = [
+        (suite, 0, true),
+        ("--- PASS: TestAccHookResource (0.1s)", 0, false),
         ("--- SKIP: TestAccHookResource (0.1s)", 0, false),
         (
             "--- PASS: TestAccHookResource (0.1s)\n--- SKIP: TestAccOther (0.1s)",
@@ -384,12 +428,15 @@ fn runner_rejects_skips_missing_module_and_failed_tests() {
             false,
         ),
         ("--- PASS: TestAccOther (0.1s)", 0, false),
-        ("--- PASS: TestAccHookResource (0.1s)", 1, false),
+        (suite, 1, false),
     ];
     for (output, code, expect_ok) in cases {
         executable(
             &f.bin.join("go"),
-            &format!("#!/bin/sh\ncat <<'EOF'\n{}\nEOF\nexit {}\n", output, code),
+            &format!(
+                "#!/bin/sh\n[ \"$*\" = 'test ./internal/provider/ -run TestAcc -v -timeout 30m' ] || exit 2\ncat <<'EOF'\n{}\nEOF\nexit {}\n",
+                output, code
+            ),
         );
         let result = f.run("test.sh", &[]);
         assert_eq!(result.status.success(), expect_ok, "{}", output);
@@ -402,4 +449,32 @@ fn runner_rejects_skips_missing_module_and_failed_tests() {
 fn acceptance_hook_refuses_missing_required_configuration() {
     let hook = fs::read_to_string(repo().join("internal/provider/hook_resource_test.go")).unwrap();
     assert!(hook.contains("if os.Getenv(\"TF_ACC\") != \"\" {\n\t\t\tt.Fatal("));
+}
+
+#[test]
+fn ci_config_rejects_missing_workflow_action_reordering_and_job_timeout() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let f = Fixture::new("ci-config");
+    let repo = repo();
+    let original = fs::read_to_string(repo.join(".gitlab-ci.yml")).unwrap();
+    let config = f.root.join("gitlab-ci.yml");
+    let run = |contents: &str| {
+        fs::write(&config, contents).unwrap();
+        Command::new("sh")
+            .arg(repo.join("scripts/ci/check-ci-config.sh"))
+            .arg(&config)
+            .output()
+            .unwrap()
+    };
+    let result = run(&original);
+    assert!(result.status.success(), "{:?}", result);
+
+    let suppression = "    - if: '$CI_OPEN_MERGE_REQUESTS && $CI_PIPELINE_SOURCE == \"push\"'\n      when: never\n";
+    let dev = "    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'\n      variables: {CACHE_POLICY: pull-push}";
+    let no_action = original.replace(suppression, suppression.lines().next().unwrap());
+    assert!(!run(&no_action).status.success());
+    let wrong_order = original.replace(suppression, "").replace(dev, &format!("{suppression}{dev}"));
+    assert!(!run(&wrong_order).status.success());
+    let no_timeout = original.replace("ci-checks:\n  timeout: 3h\n", "ci-checks:\n");
+    assert!(!run(&no_timeout).status.success());
 }

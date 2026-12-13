@@ -1,10 +1,12 @@
 package provider
 
 import (
+	"fmt"
 	"regexp"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
 )
 
 // TestAccVirtualKeyResource exercises the full lifecycle of a virtual key against
@@ -12,6 +14,8 @@ import (
 // destroy (delete). Gated on TF_ACC and a reachable gateway with governance
 // enabled (BUSBAR_ENDPOINT + BUSBAR_ADMIN_TOKEN).
 func TestAccVirtualKeyResource(t *testing.T) {
+	const address = "busbar_virtual_key.test"
+	var id, token string
 	resource.Test(t, resource.TestCase{
 		CheckDestroy:             testAccCheckDestroyed("busbar_virtual_key", "keys", "id", true),
 		PreCheck:                 func() { testAccPreCheck(t) },
@@ -37,6 +41,11 @@ resource "busbar_virtual_key" "test" {
 					resource.TestCheckResourceAttrSet("busbar_virtual_key.test", "expires_at"),
 					// The signed token is captured once at create.
 					resource.TestCheckResourceAttrSet("busbar_virtual_key.test", "token"),
+					func(state *terraform.State) error {
+						key := state.RootModule().Resources[address].Primary
+						id, token = key.Attributes["id"], key.Attributes["token"]
+						return nil
+					},
 				),
 			},
 			// Disable in place (PATCH), keeping the key and its token.
@@ -53,7 +62,13 @@ resource "busbar_virtual_key" "test" {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr("busbar_virtual_key.test", "enabled", "false"),
 					resource.TestCheckResourceAttr("busbar_virtual_key.test", "state", "disabled"),
-					resource.TestCheckResourceAttrSet("busbar_virtual_key.test", "token"),
+					func(state *terraform.State) error {
+						key := state.RootModule().Resources[address].Primary
+						if key.Attributes["id"] != id || key.Attributes["token"] != token {
+							return fmt.Errorf("disabling the virtual key changed its identity or token")
+						}
+						return nil
+					},
 				),
 			},
 			// Import (the token is create-only, so it is not recovered).

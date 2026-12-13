@@ -1,10 +1,14 @@
 package provider
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -19,7 +23,10 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
-const virtualKeysPath = "/keys"
+const (
+	virtualKeysPath = "/keys"
+	keyETagState    = "key_etag"
+)
 
 func virtualKeyPath(id string) string {
 	return virtualKeysPath + "/" + url.PathEscape(id)
@@ -90,16 +97,34 @@ type updateKeyReq struct {
 // create-only members of the POST response (busbar CreatedKeyView).
 type keyView struct {
 	ID           string             `json:"id"`
+	ETag         string             `json:"etag"`
 	Name         string             `json:"name"`
 	State        string             `json:"state"`
 	AllowedPools []string           `json:"allowed_pools"`
 	Group        *string            `json:"group"`
 	Labels       map[string]string  `json:"labels"`
-	Enabled      bool               `json:"enabled"`
+	Enabled      *bool              `json:"enabled"`
 	CreatedAt    uint64             `json:"created_at"`
 	ExpiresAt    *uint64            `json:"expires_at"`
 	Token        *string            `json:"token"`  // create only
 	Issued       []issuedCredential `json:"issued"` // create only, when issue was named
+	groupPresent bool
+}
+
+func (v *keyView) UnmarshalJSON(raw []byte) error {
+	type metadata keyView
+	wire := struct {
+		*metadata
+		Group json.RawMessage `json:"group"`
+	}{metadata: (*metadata)(v)}
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		return err
+	}
+	v.groupPresent = wire.Group != nil
+	if v.groupPresent {
+		return json.Unmarshal(wire.Group, &v.Group)
+	}
+	return nil
 }
 
 // issuedCredential is one CreatedKeyView.issued entry.
@@ -184,7 +209,7 @@ func (r *virtualKeyResource) Schema(_ context.Context, _ resource.SchemaRequest,
 			"enabled": schema.BoolAttribute{
 				Optional:    true,
 				Computed:    true,
-				Description: "Whether the key resolves. Defaults to true; false disables it reversibly. Changed in place.",
+				Description: "Whether the key resolves. New keys default to true. Omitting enabled on an existing key preserves its current value. Set enabled = true to re-enable a disabled key. Changed in place.",
 				PlanModifiers: []planmodifier.Bool{
 					boolplanmodifier.UseStateForUnknown(),
 				},
@@ -234,7 +259,7 @@ func (r *virtualKeyResource) ValidateConfig(ctx context.Context, req resource.Va
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if !cfg.ExpiresIn.IsNull() && !cfg.ExpiresAt.IsNull() {
+	if !cfg.ExpiresIn.IsUnknown() && !cfg.ExpiresAt.IsUnknown() && !cfg.ExpiresIn.IsNull() && !cfg.ExpiresAt.IsNull() {
 		resp.Diagnostics.AddAttributeError(path.Root("expires_in"), "Conflicting key expiry", "Set expires_in or expires_at, not both.")
 	}
 }
@@ -264,15 +289,41 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 			return
 		}
 	}
-	if !plan.ExpiresIn.IsNull() && !plan.ExpiresIn.IsUnknown() {
-		body.ExpiresIn = plan.ExpiresIn.ValueStringPointer()
+	expiry := plan
+	if !req.Config.Raw.IsNull() {
+		resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("expires_in"), &expiry.ExpiresIn)...)
+		resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("expires_at"), &expiry.ExpiresAt)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		if expiry.ExpiresIn.IsUnknown() {
+			expiry.ExpiresIn = plan.ExpiresIn
+		}
+		if expiry.ExpiresAt.IsUnknown() {
+			expiry.ExpiresAt = plan.ExpiresAt
+			if expiry.ExpiresAt.IsUnknown() {
+				resp.Diagnostics.AddError("Unknown key expiry", "A configured expires_at must be known before minting.")
+				return
+			}
+		}
 	}
-	if !plan.ExpiresAt.IsNull() && !plan.ExpiresAt.IsUnknown() {
-		if plan.ExpiresAt.ValueInt64() < 0 {
+	if expiry.ExpiresIn.IsUnknown() {
+		resp.Diagnostics.AddError("Unknown key expiry", "A configured expires_in must be known before minting.")
+		return
+	}
+	if !expiry.ExpiresIn.IsNull() && !expiry.ExpiresAt.IsNull() && !expiry.ExpiresAt.IsUnknown() {
+		resp.Diagnostics.AddAttributeError(path.Root("expires_in"), "Conflicting key expiry", "Set expires_in or expires_at, not both.")
+		return
+	}
+	if !expiry.ExpiresIn.IsNull() {
+		body.ExpiresIn = expiry.ExpiresIn.ValueStringPointer()
+	}
+	if !expiry.ExpiresAt.IsNull() && !expiry.ExpiresAt.IsUnknown() {
+		if expiry.ExpiresAt.ValueInt64() < 0 {
 			resp.Diagnostics.AddAttributeError(path.Root("expires_at"), "Invalid expires_at", "expires_at is Unix seconds and cannot be negative.")
 			return
 		}
-		body.ExpiresAt = plan.ExpiresAt.ValueInt64Pointer()
+		body.ExpiresAt = expiry.ExpiresAt.ValueInt64Pointer()
 	}
 	issue := ""
 	if !plan.Issue.IsNull() && !plan.Issue.IsUnknown() {
@@ -280,26 +331,9 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 		body.Issue = []string{issue}
 	}
 
-	httpResp, err := r.client.do(ctx, http.MethodPost, virtualKeysPath, body)
+	view, err := r.mint(ctx, body)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to create virtual key", err.Error())
-		return
-	}
-	if httpResp.StatusCode != http.StatusCreated {
-		resp.Diagnostics.AddError(
-			"busbar rejected the virtual key create",
-			fmt.Sprintf("POST /api/v1/admin/keys returned %d: %s", httpResp.StatusCode, httpResp.errorMessage()),
-		)
-		return
-	}
-
-	var view keyView
-	if err := httpResp.decode(&view); err != nil {
-		resp.Diagnostics.AddError("Failed to decode virtual key create response", err.Error())
-		return
-	}
-	if view.ID == "" {
-		resp.Diagnostics.AddError("Invalid virtual key create response", "The gateway omitted the key ID.")
 		return
 	}
 
@@ -307,7 +341,7 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 	disable := !plan.Enabled.IsNull() && !plan.Enabled.IsUnknown() && !plan.Enabled.ValueBool()
 
 	// Fold the metadata into state, then stamp the once-shown credentials.
-	applyKeyView(&plan, &view, resp.Diagnostics.AddError)
+	applyKeyView(&plan, view, resp.Diagnostics.AddError)
 	plan.Token = optString(view.Token)
 	plan.IssuedPublicID = types.StringNull()
 	plan.IssuedSecret = types.StringNull()
@@ -319,9 +353,15 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 	if err != nil {
 		resp.Diagnostics.AddError("Incomplete virtual key create response", err.Error())
 	}
+	if view.Enabled == nil {
+		resp.Diagnostics.AddError("Incomplete virtual key create response", "The gateway omitted the key enabled flag.")
+	}
 	// Keep the returned ID even on an incomplete response so Terraform can clean up the minted key.
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
-	if disable && view.Enabled {
+	if resp.Private != nil && strongETag(view.ETag) {
+		resp.Diagnostics.Append(resp.Private.SetKey(ctx, keyETagState, encodeKeyETag(view.ETag))...)
+	}
+	if disable && (view.Enabled == nil || *view.Enabled) {
 		if resp.Diagnostics.HasError() {
 			if r.revokeMintedKey(ctx, plan.ID.ValueString(), resp.Diagnostics.AddError) {
 				resp.State.RemoveResource(ctx)
@@ -329,13 +369,11 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 			return
 		}
 		disabled := false
-		updated, ok := r.patch(ctx, plan.ID.ValueString(), updateKeyReq{Enabled: &disabled}, resp.Diagnostics.AddError)
-		if ok && updated.Enabled {
-			resp.Diagnostics.AddError(
-				"busbar left the virtual key enabled",
-				fmt.Sprintf("PATCH /api/v1/admin/keys/%s returned enabled=true after requesting enabled=false.", plan.ID.ValueString()),
-			)
-			ok = false
+		etag := r.keyUpdateVersion(ctx, plan, view.ETag, resp.Diagnostics.AddError)
+		var updated *keyView
+		ok := false
+		if etag != "" {
+			updated, ok = r.patch(ctx, plan.ID.ValueString(), etag, updateKeyReq{Enabled: &disabled}, resp.Diagnostics.AddError)
 		}
 		if !ok {
 			if r.revokeMintedKey(ctx, plan.ID.ValueString(), resp.Diagnostics.AddError) {
@@ -345,10 +383,9 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 		}
 		applyKeyView(&plan, updated, resp.Diagnostics.AddError)
 		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
-		return
-	}
-	if resp.Diagnostics.HasError() {
-		return
+		if resp.Private != nil {
+			resp.Diagnostics.Append(resp.Private.SetKey(ctx, keyETagState, encodeKeyETag(updated.ETag))...)
+		}
 	}
 }
 
@@ -359,37 +396,24 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 		return
 	}
 
-	httpResp, err := r.client.do(ctx, http.MethodGet, virtualKeyPath(state.ID.ValueString()), nil)
+	view, err := r.readKey(ctx, state.ID.ValueString())
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to read virtual key", err.Error())
 		return
 	}
-	// Key deleted out-of-band: drop it from state so Terraform plans a recreate.
-	if httpResp.StatusCode == http.StatusNotFound {
-		resp.State.RemoveResource(ctx)
-		return
-	}
-	if httpResp.StatusCode != http.StatusOK {
-		resp.Diagnostics.AddError(
-			"busbar returned an error reading the virtual key",
-			fmt.Sprintf("GET /api/v1/admin/keys/%s returned %d: %s", state.ID.ValueString(), httpResp.StatusCode, httpResp.errorMessage()),
-		)
-		return
-	}
-
-	var view keyView
-	if err := httpResp.decode(&view); err != nil {
-		resp.Diagnostics.AddError("Failed to decode virtual key read response", err.Error())
-		return
-	}
-	if view.State == "tombstoned" {
+	if view == nil || view.State == "tombstoned" {
 		resp.State.RemoveResource(ctx)
 		return
 	}
 
-	// Refresh metadata only; the once-shown credentials are preserved as-is.
-	applyKeyView(&state, &view, resp.Diagnostics.AddError)
+	applyKeyView(&state, view, resp.Diagnostics.AddError)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+	if resp.Private != nil {
+		resp.Diagnostics.Append(resp.Private.SetKey(ctx, keyETagState, encodeKeyETag(view.ETag))...)
+	}
 }
 
 func (r *virtualKeyResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -411,28 +435,36 @@ func (r *virtualKeyResource) Update(ctx context.Context, req resource.UpdateRequ
 	}
 
 	var view *keyView
+	id := state.ID.ValueString()
 	if body.Group != nil || body.Enabled != nil {
-		updated, ok := r.patch(ctx, state.ID.ValueString(), body, resp.Diagnostics.AddError)
+		storedETag, diags := req.Private.GetKey(ctx, keyETagState)
+		resp.Diagnostics.Append(diags...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		var version string
+		if len(storedETag) != 0 && json.Unmarshal(storedETag, &version) != nil {
+			resp.Diagnostics.AddError("Invalid stored key version", "Refresh and create a new plan before updating this key.")
+			return
+		}
+		etag := r.keyUpdateVersion(ctx, state, version, resp.Diagnostics.AddError)
+		if etag == "" {
+			return
+		}
+		var ok bool
+		view, ok = r.patch(ctx, id, etag, body, resp.Diagnostics.AddError)
 		if !ok {
 			return
 		}
-		view = updated
 	} else {
-		httpResp, err := r.client.do(ctx, http.MethodGet, virtualKeyPath(state.ID.ValueString()), nil)
+		var err error
+		view, err = r.readKey(ctx, id)
 		if err != nil {
 			resp.Diagnostics.AddError("Failed to re-read virtual key after update", err.Error())
 			return
 		}
-		if httpResp.StatusCode != http.StatusOK {
-			resp.Diagnostics.AddError(
-				"busbar returned an error re-reading the virtual key after update",
-				fmt.Sprintf("GET /api/v1/admin/keys/%s returned %d: %s", state.ID.ValueString(), httpResp.StatusCode, httpResp.errorMessage()),
-			)
-			return
-		}
-		view = &keyView{}
-		if err := httpResp.decode(view); err != nil {
-			resp.Diagnostics.AddError("Failed to decode virtual key re-read response", err.Error())
+		if view == nil || view.State == "tombstoned" {
+			resp.Diagnostics.AddError("Virtual key no longer exists", "Refresh and create a new plan before applying.")
 			return
 		}
 	}
@@ -442,48 +474,247 @@ func (r *virtualKeyResource) Update(ctx context.Context, req resource.UpdateRequ
 	plan.IssuedPublicID = state.IssuedPublicID
 	plan.IssuedSecret = state.IssuedSecret
 	applyKeyView(&plan, view, resp.Diagnostics.AddError)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	if resp.Private != nil {
+		resp.Diagnostics.Append(resp.Private.SetKey(ctx, keyETagState, encodeKeyETag(view.ETag))...)
+	}
 }
 
-// patch sends PATCH /keys/{id} and returns the updated key metadata.
-func (r *virtualKeyResource) patch(ctx context.Context, id string, body updateKeyReq, addError func(string, string)) (*keyView, bool) {
-	httpResp, err := r.client.do(ctx, http.MethodPatch, virtualKeyPath(id), body)
+// mint retries only with the same action and exact bytes, then reads its receipt.
+func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyView, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, adminRequestError(err)
+	}
+	action := "terraform-mint-" + rand.Text()
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return nil, fmt.Errorf("could not encode the mint request")
+	}
+	post := func(ctx context.Context) (*keyView, bool, error) {
+		response, err := r.client.doJSONWithHeaders(ctx, http.MethodPost, virtualKeysPath, bytes.NewReader(payload), "", action)
+		if err != nil {
+			return nil, true, err
+		}
+		if response.StatusCode == http.StatusCreated {
+			var view keyView
+			if response.decode(&view) == nil && view.ID != "" && view.Token != nil && *view.Token != "" {
+				view.ETag = keyETag(response, &view)
+				return &view, false, nil
+			}
+			if view.ID != "" {
+				view.ETag = keyETag(response, &view)
+				return &view, true, nil
+			}
+			return nil, true, fmt.Errorf("the gateway omitted the key identity")
+		}
+		return nil, response.StatusCode >= 500 || response.StatusCode == http.StatusConflict,
+			fmt.Errorf("POST /api/v1/admin/keys returned %d: %s", response.StatusCode, response.errorMessage())
+	}
+	view, uncertain, err := post(ctx)
+	if !uncertain {
+		return view, err
+	}
+
+	recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	// If a success already identified the key, retain it even if recovery fails.
+	var replay *keyView
+	if ctx.Err() == nil {
+		replay, _, _ = post(recovery)
+	}
+	if replay != nil {
+		if view != nil && replay.ID != view.ID {
+			return view, nil
+		}
+		view = replay
+		if view.Token != nil && *view.Token != "" {
+			return view, nil
+		}
+	}
+	response, lookupErr := r.client.do(recovery, http.MethodGet, "/operations/"+url.PathEscape(action), nil)
+	if lookupErr == nil && response.StatusCode == http.StatusOK {
+		var receipt struct {
+			Action   string          `json:"idempotency_key"`
+			State    string          `json:"state"`
+			Status   int             `json:"status"`
+			Response json.RawMessage `json:"response"`
+		}
+		if response.decode(&receipt) == nil && receipt.Action == action {
+			if view == nil && receipt.State == "rejected" {
+				return nil, fmt.Errorf("the gateway rejected mint operation %s (status %d)", action, receipt.Status)
+			}
+			var minted keyView
+			if receipt.State == "applied" && receipt.Status == http.StatusCreated && json.Unmarshal(receipt.Response, &minted) == nil &&
+				minted.ID != "" && (view == nil || view.ID == minted.ID) {
+				readback, err := r.readKey(recovery, minted.ID)
+				if err == nil && readback != nil && readback.State != "tombstoned" {
+					readback.Token, readback.Issued = minted.Token, minted.Issued
+					return readback, nil
+				}
+				if view == nil {
+					view = &minted
+				}
+			}
+		}
+	}
+	if view != nil {
+		return view, nil
+	}
+	return nil, fmt.Errorf("mint outcome could not be confirmed for operation %s; check /operations/%s before starting a new mint", action, action)
+}
+
+func encodeKeyETag(etag string) []byte {
+	if etag == "" {
+		return nil
+	}
+	encoded, _ := json.Marshal(etag)
+	return encoded
+}
+
+func keyETag(response *adminResponse, view *keyView) string {
+	etag := response.ETag
+	if etag == "" {
+		etag = view.ETag
+	}
+	if !strongETag(etag) {
+		return ""
+	}
+	return etag
+}
+
+// readKey returns nil for an absent key and validates the identity before use.
+func (r *virtualKeyResource) readKey(ctx context.Context, id string) (*keyView, error) {
+	response, err := r.client.do(ctx, http.MethodGet, virtualKeyPath(id), nil)
+	if err != nil {
+		return nil, err
+	}
+	if response.StatusCode == http.StatusNotFound {
+		return nil, nil
+	}
+	if response.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("GET /api/v1/admin/keys/%s returned %d: %s", id, response.StatusCode, response.errorMessage())
+	}
+	var view keyView
+	if err := response.decode(&view); err != nil {
+		return nil, err
+	}
+	if view.ID == "" || view.ID != id {
+		return nil, fmt.Errorf("the gateway omitted or returned a different key ID")
+	}
+	if view.Enabled == nil && view.State != "tombstoned" {
+		return nil, fmt.Errorf("the gateway omitted the key enabled flag")
+	}
+	view.ETag = keyETag(response, &view)
+	return &view, nil
+}
+
+func (r *virtualKeyResource) keyUpdateVersion(ctx context.Context, baseline virtualKeyModel, etag string, addError func(string, string)) string {
+	if strongETag(etag) {
+		return etag
+	}
+	view, err := r.readKey(ctx, baseline.ID.ValueString())
+	if err != nil {
+		addError("Failed to read key version before update", err.Error())
+		return ""
+	}
+	if view == nil || !strongETag(view.ETag) || !view.groupPresent || view.State == "tombstoned" {
+		addError("No usable key version before update", "Refresh and create a new plan before updating this key.")
+		return ""
+	}
+	live := baseline
+	valid := true
+	applyKeyView(&live, view, func(summary, detail string) {
+		valid = false
+		addError(summary, detail)
+	})
+	if !valid {
+		return ""
+	}
+	if !live.Name.Equal(baseline.Name) || !live.Group.Equal(baseline.Group) ||
+		!live.Enabled.Equal(baseline.Enabled) || !live.State.Equal(baseline.State) ||
+		!live.AllowedPools.Equal(baseline.AllowedPools) || !live.Labels.Equal(baseline.Labels) ||
+		!live.CreatedAt.Equal(baseline.CreatedAt) || !live.ExpiresAt.Equal(baseline.ExpiresAt) {
+		addError("Virtual key changed since planning", "Refresh and create a new plan before updating this key.")
+		return ""
+	}
+	return view.ETag
+}
+
+func (r *virtualKeyResource) patch(ctx context.Context, id, etag string, body updateKeyReq, addError func(string, string)) (*keyView, bool) {
+	response, err := r.client.doIfMatch(ctx, http.MethodPatch, virtualKeyPath(id), body, etag)
 	if err != nil {
 		addError("Failed to update virtual key", err.Error())
 		return nil, false
 	}
-	if httpResp.StatusCode != http.StatusOK {
-		addError(
-			"busbar rejected the virtual key update",
-			fmt.Sprintf("PATCH /api/v1/admin/keys/%s returned %d: %s", id, httpResp.StatusCode, httpResp.errorMessage()),
-		)
+	var view *keyView
+	if response.mutationApplied("key.patch", id) {
+		view, err = r.readKey(ctx, id)
+		if err != nil || !keyPatchMatches(view, body) {
+			addError("Virtual key update applied but could not be confirmed", "Refresh the key before applying another update.")
+			return nil, false
+		}
+		return view, true
+	}
+	if response.StatusCode != http.StatusOK {
+		if response.errorMessage() == "version_conflict" {
+			addError("Virtual key changed since planning", "Refresh and create a new plan before updating this key.")
+		} else {
+			addError("busbar rejected the virtual key update", fmt.Sprintf("PATCH /api/v1/admin/keys/%s returned %d: %s", id, response.StatusCode, response.errorMessage()))
+		}
 		return nil, false
 	}
-	var view keyView
-	if err := httpResp.decode(&view); err != nil {
+	view = &keyView{}
+	if err := response.decode(view); err != nil {
 		addError("Failed to decode virtual key update response", err.Error())
 		return nil, false
 	}
-	return &view, true
+	if view.ID == "" || view.ID != id {
+		addError("Mismatched virtual key update response", "The gateway must return the requested key ID.")
+		return nil, false
+	}
+	if !keyPatchMatches(view, body) {
+		addError("Virtual key update did not match the request", "Refresh the key before applying another update.")
+		return nil, false
+	}
+	view.ETag = keyETag(response, view)
+	return view, true
 }
 
-// revokeMintedKey deletes a freshly minted key whose post-mint disable failed
-// so a key configured with enabled = false is not left live on the gateway.
-// It returns true when the key is confirmed absent (204 or 404).
+func keyPatchMatches(view *keyView, body updateKeyReq) bool {
+	return view != nil && view.State != "tombstoned" && view.Enabled != nil &&
+		(body.Enabled == nil || *view.Enabled == *body.Enabled) &&
+		(body.Group == nil || (view.groupPresent && optString(view.Group).Equal(optString(*body.Group))))
+}
+
 func (r *virtualKeyResource) revokeMintedKey(ctx context.Context, id string, addError func(string, string)) bool {
-	httpResp, err := r.client.do(ctx, http.MethodDelete, virtualKeyPath(id), nil)
-	if err != nil {
-		addError("Failed to revoke virtual key after disable failure", err.Error())
-		return false
-	}
-	if httpResp.StatusCode != http.StatusNoContent && httpResp.StatusCode != http.StatusNotFound {
-		addError(
-			"busbar rejected virtual key revocation after disable failure",
-			fmt.Sprintf("DELETE /api/v1/admin/keys/%s returned %d: %s", id, httpResp.StatusCode, httpResp.errorMessage()),
-		)
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	if err := r.deleteKey(cleanup, id); err != nil {
+		addError("Failed to revoke virtual key after disable failure", fmt.Sprintf("Key %s: %s", id, err))
 		return false
 	}
 	return true
+}
+
+func (r *virtualKeyResource) deleteKey(ctx context.Context, id string) error {
+	response, err := r.client.do(ctx, http.MethodDelete, virtualKeyPath(id), nil)
+	if err != nil {
+		return err
+	}
+	if response.mutationApplied("key.delete", id) {
+		view, err := r.readKey(ctx, id)
+		if err == nil && (view == nil || view.State == "tombstoned") {
+			return nil
+		}
+		return fmt.Errorf("virtual key delete applied but absence could not be confirmed")
+	}
+	if response.StatusCode != http.StatusNoContent && response.StatusCode != http.StatusNotFound {
+		return fmt.Errorf("DELETE /api/v1/admin/keys/%s returned %d: %s", id, response.StatusCode, response.errorMessage())
+	}
+	return nil
 }
 
 func (r *virtualKeyResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -492,18 +723,8 @@ func (r *virtualKeyResource) Delete(ctx context.Context, req resource.DeleteRequ
 	if resp.Diagnostics.HasError() {
 		return
 	}
-
-	httpResp, err := r.client.do(ctx, http.MethodDelete, virtualKeyPath(state.ID.ValueString()), nil)
-	if err != nil {
+	if err := r.deleteKey(ctx, state.ID.ValueString()); err != nil {
 		resp.Diagnostics.AddError("Failed to delete virtual key", err.Error())
-		return
-	}
-	// 204 = deleted; 404 = already gone (treat as success, converge to absent).
-	if httpResp.StatusCode != http.StatusNoContent && httpResp.StatusCode != http.StatusNotFound {
-		resp.Diagnostics.AddError(
-			"busbar rejected the virtual key delete",
-			fmt.Sprintf("DELETE /api/v1/admin/keys/%s returned %d: %s", state.ID.ValueString(), httpResp.StatusCode, httpResp.errorMessage()),
-		)
 	}
 }
 
@@ -535,7 +756,7 @@ func applyKeyView(m *virtualKeyModel, v *keyView, addError func(string, string))
 		}
 		m.Labels = types.MapValueMust(types.StringType, labels)
 	}
-	m.Enabled = types.BoolValue(v.Enabled)
+	m.Enabled = types.BoolPointerValue(v.Enabled)
 	m.State = types.StringValue(v.State)
 	createdAt, ok := signedInt64(v.CreatedAt)
 	if !ok {

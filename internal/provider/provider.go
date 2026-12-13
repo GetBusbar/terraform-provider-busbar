@@ -163,6 +163,20 @@ func (p *busbarProvider) Configure(ctx context.Context, req provider.ConfigureRe
 		return
 	}
 
+	if parsed.Scheme == "http" && isLoopbackHost(parsed.Hostname()) {
+		transport, ok := httpClient.Transport.(*http.Transport)
+		if !ok {
+			transport, ok = http.DefaultTransport.(*http.Transport)
+		}
+		if ok {
+			transport = transport.Clone()
+		} else {
+			transport = &http.Transport{}
+		}
+		transport.Proxy = nil
+		transport.DialContext = dialLoopback
+		httpClient.Transport = transport
+	}
 	data := &providerData{Admin: newAdminClient(endpoint, token, httpClient)}
 	resp.DataSourceData = data
 	resp.ResourceData = data
@@ -243,11 +257,39 @@ func configuredOrEnv(configured types.String, environment string) string {
 }
 
 func isLoopbackHost(host string) bool {
-	if strings.EqualFold(host, "localhost") {
+	if strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
 		return true
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+func dialLoopback(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	if !isLoopbackHost(host) {
+		return nil, fmt.Errorf("plaintext admin endpoint must dial loopback")
+	}
+	dialer := net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	if ip := net.ParseIP(host); ip != nil {
+		return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+	}
+	// Dial numeric addresses so a second lookup cannot change the destination.
+	addresses, err := net.DefaultResolver.LookupIPAddr(ctx, "localhost")
+	if err != nil {
+		return nil, err
+	}
+	for _, address := range addresses {
+		if address.IP.IsLoopback() {
+			conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(address.IP.String(), port))
+			if err == nil {
+				return conn, nil
+			}
+		}
+	}
+	return nil, fmt.Errorf("no reachable loopback address for plaintext admin endpoint")
 }
 
 func adminHTTPClient(transport http.RoundTripper) *http.Client {

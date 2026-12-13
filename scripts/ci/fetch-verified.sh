@@ -9,7 +9,9 @@ mkdir -p "$dest"
 tgz="${keep:-$dest/.download.tgz}"
 mkdir -p "$(dirname "$tgz")"
 if [ -n "$keep" ]; then find "$(dirname "$tgz")" -type f ! -name "$(basename "$tgz")" -delete; fi
-echo "$sha  $tgz" | shasum -a 256 -c - >/dev/null 2>&1 || curl -fsSL --retry 3 -o "$tgz" "$url"
-echo "$sha  $tgz" | shasum -a 256 -c -
+if ! echo "$sha  $tgz" | shasum -a 256 -c - >/dev/null 2>&1; then
+  curl -fsSL --retry 3 -o "$tgz" "$url"
+  echo "$sha  $tgz" | shasum -a 256 -c -
+fi
 tar -xzf "$tgz" -C "$dest"
 if [ -z "$keep" ]; then rm -f "$tgz"; fi

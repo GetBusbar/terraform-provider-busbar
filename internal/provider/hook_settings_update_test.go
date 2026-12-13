@@ -43,6 +43,7 @@ func TestHookUpdateUnknownSettings(t *testing.T) {
 				}
 				switch req.Method {
 				case http.MethodGet:
+					w.Header().Set("ETag", `"dep_0123456789abcdef0123456789abcdef.7"`)
 					_, _ = io.WriteString(w, `{"name":"observer","kind":"gate","transport":{"kind":"plugin","target":"observer"},"phase":[],"groups":[],"signals":[],"settings_keys":`+tc.remoteKeys+`}`)
 				case http.MethodPut:
 					puts.Add(1)

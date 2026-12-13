@@ -9,7 +9,9 @@ if grep -Eq -- '--- SKIP: TestAcc' "$log"; then
   echo 'acceptance tests must not skip in CI' >&2
   exit 1
 fi
-if ! grep -Eq -- '--- PASS: TestAccHookResource ' "$log"; then
-  echo 'hook acceptance did not report a pass' >&2
-  exit 1
-fi
+for test in TestAccConfigResource TestAccHookResource TestAccInfoDataSource TestAccVirtualKeyResource; do
+  if ! grep -Eq -- "^--- PASS: $test " "$log"; then
+    echo "$test did not report a pass" >&2
+    exit 1
+  fi
+done

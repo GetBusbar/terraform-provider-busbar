@@ -5,6 +5,7 @@ workflow:
     # owner directive #50: release tags only (archive/* and every other tag never)
     - if: '$CI_COMMIT_TAG && $CI_COMMIT_TAG !~ /^v[0-9]/'
       when: never
+    - if: '$CI_COMMIT_TAG && $CI_PIPELINE_SOURCE == "push"'
     # owner directive #50: branch pushes only on dev, qa, main and the merge train
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH !~ /^(dev|qa|main|train\/.+)$/'
       when: never
@@ -34,6 +35,7 @@ variables:
 
 # The runners are VMs: the Go toolchain must be on PATH (go.mod pins the version).
 go-check:
+  timeout: 3h
   variables:
     DISPATCH_JOB_SIZE: M # native compile job: honest host RAM admission charge
     GOFLAGS: "-p=4 -modcacherw" # Go build parallelism for the native Mac host; a module cache the slot sweep can remove
@@ -84,6 +86,7 @@ go-check:
 # The job installs pinned Darwin arm64 Rust and CPython in its own directory. gateway.sh needs Python 3.11+ for tomllib.
 # Runs only when what it tests (or the pipeline config) changes.
 ci-checks:
+  timeout: 3h
   stage: check
   rules:
     - changes: [scripts/acceptance/**/*, scripts/ci/**/*, tools/ci-checks/**/*, .gitlab-ci.yml]
@@ -118,6 +121,7 @@ ci-checks:
 # BUSBAR_POOL_SUFFIX is a protected group variable
 # ("-protected" on protected refs, empty elsewhere), so the Darwin tag is written "mac${BUSBAR_POOL_SUFFIX}".
 ci-pool-tags:
+  timeout: 3h
   stage: check
   tags: ["${BUSBAR_POOL_GUARD_TAG}"]
   interruptible: true
