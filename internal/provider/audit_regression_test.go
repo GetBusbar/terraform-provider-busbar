@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	tfprovider "github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -531,5 +532,54 @@ func TestKeyReadRemovesTombstone(t *testing.T) {
 	}
 	if !response.State.Raw.IsNull() {
 		t.Fatal("deleted key remained managed after tombstone read")
+	}
+}
+
+func TestProviderConfigureRejectsCleartextRemoteAndWhitespaceToken(t *testing.T) {
+	ctx := context.Background()
+	p := &busbarProvider{version: "test"}
+	var schemaResp tfprovider.SchemaResponse
+	p.Schema(ctx, tfprovider.SchemaRequest{}, &schemaResp)
+
+	configure := func(model busbarProviderModel) tfprovider.ConfigureResponse {
+		state := tfsdk.State{Schema: schemaResp.Schema}
+		if diags := state.Set(ctx, &model); diags.HasError() {
+			t.Fatal(diags)
+		}
+		cfg := tfsdk.Config{Schema: schemaResp.Schema, Raw: state.Raw}
+		var resp tfprovider.ConfigureResponse
+		p.Configure(ctx, tfprovider.ConfigureRequest{Config: cfg}, &resp)
+		return resp
+	}
+
+	if resp := configure(busbarProviderModel{
+		Endpoint: types.StringValue("http://admin.example.com:8081"),
+		Token:    types.StringValue("valid-token"),
+	}); !resp.Diagnostics.HasError() {
+		t.Fatal("expected cleartext non-loopback http:// endpoint to be rejected")
+	}
+
+	if resp := configure(busbarProviderModel{
+		Endpoint: types.StringValue("http://127.0.0.1:8081"),
+		Token:    types.StringValue("valid-token"),
+	}); resp.Diagnostics.HasError() {
+		t.Fatalf("expected loopback http:// endpoint to be allowed, got: %v", resp.Diagnostics)
+	}
+
+	if resp := configure(busbarProviderModel{
+		Endpoint: types.StringValue("http://admin.example.com:8081"),
+		Token:    types.StringValue("valid-token"),
+		Insecure: types.BoolValue(true),
+	}); resp.Diagnostics.HasError() {
+		t.Fatalf("expected insecure=true to allow http:// endpoint, got: %v", resp.Diagnostics)
+	}
+
+	for _, badToken := range []string{"   ", "tok en", "token\t", " leading"} {
+		if resp := configure(busbarProviderModel{
+			Endpoint: types.StringValue("https://admin.example.com:8081"),
+			Token:    types.StringValue(badToken),
+		}); !resp.Diagnostics.HasError() {
+			t.Fatalf("expected whitespace token %q to be rejected", badToken)
+		}
 	}
 }
