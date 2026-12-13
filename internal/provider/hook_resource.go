@@ -8,6 +8,9 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
+	"strconv"
+	"strings"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -18,7 +21,11 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
-const hooksPath = "/hooks"
+const (
+	hooksPath             = "/hooks"
+	hookETagState         = "hook_etag"
+	hookSettingsETagState = "hook_settings_etag"
+)
 
 func hookPath(name string) string {
 	return hooksPath + "/" + url.PathEscape(name)
@@ -124,7 +131,7 @@ func (r *hookResource) Metadata(_ context.Context, req resource.MetadataRequest,
 
 func (r *hookResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description: "A routing hook backed by an installed signed plugin (POST/GET/PUT/DELETE /api/v1/admin/hooks). The grant fields kind, prompt, and user are immutable; changing them replaces the hook. Settings are sensitive and write-only on current gateways; import cannot recover them.",
+		Description: "A routing hook backed by an installed signed plugin (POST/GET/PUT/DELETE /api/v1/admin/hooks). Creating a hook requires the get_hooks and post_hooks admin verbs. The grant fields kind, prompt, and user are immutable; changing them replaces the hook. Settings are sensitive and write-only on current gateways; import cannot recover them.",
 		Attributes: map[string]schema.Attribute{
 			"module": schema.StringAttribute{Required: true, Description: "Signed hook plugin name or alias installed on the gateway."},
 			"name": schema.StringAttribute{
@@ -307,12 +314,9 @@ func (r *hookResource) Create(ctx context.Context, req resource.CreateRequest, r
 		resp.Diagnostics.AddError("Cannot create hook", err.Error())
 		return
 	}
-	httpResp, err := r.client.doIfMatch(ctx, http.MethodPost, hooksPath, body, etag)
-	if err != nil {
-		resp.Diagnostics.AddError("Failed to register hook", err.Error())
-		return
-	}
-	if httpResp.StatusCode != http.StatusCreated {
+	httpResp, postErr := r.client.doIfMatch(ctx, http.MethodPost, hooksPath, body, etag)
+	acknowledged := httpResp != nil && httpResp.StatusCode == http.StatusCreated
+	if httpResp != nil && !acknowledged && httpResp.StatusCode < 500 {
 		resp.Diagnostics.AddError(
 			"busbar rejected the hook registration",
 			fmt.Sprintf("POST /api/v1/admin/hooks returned %d: %s", httpResp.StatusCode, httpResp.errorMessage()),
@@ -321,16 +325,97 @@ func (r *hookResource) Create(ctx context.Context, req resource.CreateRequest, r
 	}
 
 	var view hookView
-	if err := httpResp.decode(&view); err != nil {
-		resp.Diagnostics.AddError("Failed to decode hook registration response", err.Error())
-		return
+	var version string
+	if acknowledged && strongETag(httpResp.ETag) {
+		version = httpResp.ETag
 	}
-	if view.Name == "" || view.Name != plan.Name.ValueString() {
-		resp.Diagnostics.AddError("Mismatched hook response", "The gateway must return the requested hook name.")
-		return
+	if !acknowledged || postErr != nil || httpResp.decode(&view) != nil || view.Name != body.Name {
+		recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		if recovered, recoveredVersion := r.recoverHookCreate(recovery, body, etag, version); recovered != nil {
+			view, version = *recovered, recoveredVersion
+			resp.Diagnostics.AddWarning("Recovered hook registration", "The gateway readback confirmed the hook after an incomplete registration response.")
+		} else if acknowledged {
+			// The 201 confirms ownership of the name. Preserve it even
+			// when readback is unavailable, so Terraform can reconcile it.
+			stateCtx := context.WithoutCancel(ctx)
+			resp.Diagnostics.Append(resp.State.Set(stateCtx, &plan)...)
+			finalizePartialState(&resp.State, &resp.Diagnostics)
+			if resp.Private != nil && version != "" {
+				resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, hookETagState, encodeETag(version))...)
+			}
+			resp.Diagnostics.AddError("Hook registered but readback failed", "The gateway acknowledged registration. Refresh and create a new plan before making further changes.")
+			return
+		} else {
+			resp.Diagnostics.AddError("Hook registration could not be confirmed", "Check the hook registry before retrying. Import the hook if the gateway registered it.")
+			return
+		}
 	}
 	applyHookView(&plan, &view)
-	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	stateCtx := context.WithoutCancel(ctx)
+	resp.Diagnostics.Append(resp.State.Set(stateCtx, &plan)...)
+	if resp.Private != nil && version != "" {
+		resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, hookETagState, encodeETag(version))...)
+		if hookSettingsKeysMatch(plan.Settings.ValueString(), view.SettingsKeys) && view.SettingsKeys != nil {
+			resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, hookSettingsETagState, encodeETag(version))...)
+		}
+	}
+}
+
+func (r *hookResource) recoverHookCreate(ctx context.Context, request registerHookReq, before, acknowledged string) (*hookView, string) {
+	response, err := r.client.do(ctx, http.MethodGet, hookPath(request.Name), nil)
+	if err != nil || response.StatusCode != http.StatusOK {
+		return nil, ""
+	}
+	if acknowledged != "" {
+		if response.ETag != acknowledged {
+			return nil, ""
+		}
+	} else if !nextHookGeneration(before, response.ETag) {
+		return nil, ""
+	}
+	var view hookView
+	if response.decode(&view) != nil || view.SettingsKeys == nil || !hookIdentityMatches(view, request.Name, request.Config.Module, request.Config.Kind,
+		hookGrant(request.Config.Prompt), hookGrant(request.Config.User)) {
+		return nil, ""
+	}
+	settings := string(request.Config.Settings)
+	if settings == "" {
+		settings = "{}"
+	}
+	if !hookSettingsKeysMatch(settings, view.SettingsKeys) {
+		return nil, ""
+	}
+	return &view, response.ETag
+}
+
+// With no POST response, restrict recovery to the immediate successor of
+// the guarded preflight generation.
+func nextHookGeneration(before, after string) bool {
+	parse := func(etag string) (string, uint64, bool) {
+		if !strongETag(etag) {
+			return "", 0, false
+		}
+		deployment, generation, found := strings.Cut(etag[1:len(etag)-1], ".")
+		n, err := strconv.ParseUint(generation, 10, 64)
+		return deployment, n, found && strings.HasPrefix(deployment, "dep_") && err == nil
+	}
+	oldDeployment, oldGeneration, oldOK := parse(before)
+	newDeployment, newGeneration, newOK := parse(after)
+	return oldOK && newOK && oldDeployment == newDeployment && newGeneration > oldGeneration && newGeneration-oldGeneration == 1
+}
+
+func hookGrant(value *string) string {
+	if value == nil {
+		return "no"
+	}
+	return *value
+}
+
+func hookIdentityMatches(view hookView, name, module, kind, prompt, user string) bool {
+	return name != "" && module != "" && kind != "" && prompt != "" && user != "" &&
+		view.Name == name && view.Kind == kind && view.Transport.Kind == "plugin" &&
+		view.Transport.Target != nil && *view.Transport.Target == module && view.Prompt == prompt && view.User == user
 }
 
 // hookCreateVersion checks every page at one configuration generation.
@@ -345,6 +430,9 @@ func (r *hookResource) hookCreateVersion(ctx context.Context, name string) (stri
 		response, err := r.client.do(ctx, http.MethodGet, endpoint, nil)
 		if err != nil {
 			return "", err
+		}
+		if response.StatusCode == http.StatusForbidden {
+			return "", fmt.Errorf("GET /api/v1/admin/hooks was forbidden; hook creation requires the get_hooks admin verb for the registry preflight")
 		}
 		if response.StatusCode != http.StatusOK || !strongETag(response.ETag) || (version != "" && version != response.ETag) {
 			return "", fmt.Errorf("could not read the hook registry at a single configuration generation")
@@ -423,6 +511,9 @@ func (r *hookResource) Read(ctx context.Context, req resource.ReadRequest, resp 
 	}
 	applyHookView(&state, &view)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+	if resp.Private != nil && strongETag(httpResp.ETag) {
+		resp.Diagnostics.Append(resp.Private.SetKey(ctx, hookETagState, encodeETag(httpResp.ETag))...)
+	}
 }
 
 func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -522,6 +613,18 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 				resp.Diagnostics.AddError("Hook settings cannot be preserved", "The stored settings do not match the gateway's current settings keys. Configure the complete settings object explicitly before updating this hook.")
 				return
 			}
+			if len(existing.SettingsKeys) != 0 {
+				raw, diags := req.Private.GetKey(ctx, hookSettingsETagState)
+				resp.Diagnostics.Append(diags...)
+				if resp.Diagnostics.HasError() {
+					return
+				}
+				var version string
+				if json.Unmarshal(raw, &version) != nil || version != current.ETag {
+					resp.Diagnostics.AddError("Hook settings generation changed", "The gateway redacts settings values. Configure the complete settings object explicitly before updating this hook.")
+					return
+				}
+			}
 			cfg.Settings = json.RawMessage(prior.ValueString())
 			plan.Settings = prior
 		} else if len(existing.SettingsKeys) != 0 {
@@ -563,6 +666,17 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	}
 	applyHookView(&plan, &view)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	if resp.Private != nil {
+		version := ""
+		if strongETag(httpResp.ETag) {
+			version = httpResp.ETag
+			resp.Diagnostics.Append(resp.Private.SetKey(ctx, hookETagState, encodeETag(version))...)
+		}
+		if view.SettingsKeys == nil || !hookSettingsKeysMatch(plan.Settings.ValueString(), view.SettingsKeys) {
+			version = ""
+		}
+		resp.Diagnostics.Append(resp.Private.SetKey(ctx, hookSettingsETagState, encodeETag(version))...)
+	}
 }
 
 // The read projection exposes names only. Exact key agreement is required before
@@ -594,7 +708,40 @@ func (r *hookResource) Delete(ctx context.Context, req resource.DeleteRequest, r
 	}
 	defer r.client.unlockConfigMutation()
 
-	httpResp, err := r.client.do(ctx, http.MethodDelete, hookPath(state.Name.ValueString()), nil)
+	raw, diags := req.Private.GetKey(ctx, hookETagState)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	var version string
+	if len(raw) != 0 {
+		if json.Unmarshal(raw, &version) != nil || !strongETag(version) {
+			resp.Diagnostics.AddError("Invalid stored hook ETag", "Refresh and create a new plan before deleting this hook.")
+			return
+		}
+	} else {
+		current, err := r.client.do(ctx, http.MethodGet, hookPath(state.Name.ValueString()), nil)
+		if err != nil {
+			resp.Diagnostics.AddError("Failed to read hook before delete", err.Error())
+			return
+		}
+		if current.StatusCode == http.StatusNotFound {
+			return
+		}
+		var view hookView
+		if current.StatusCode != http.StatusOK || !strongETag(current.ETag) || current.decode(&view) != nil ||
+			!hookIdentityMatches(view, state.Name.ValueString(), state.Module.ValueString(), state.Kind.ValueString(),
+				state.Prompt.ValueString(), state.User.ValueString()) {
+			resp.Diagnostics.AddError("Cannot verify hook before delete", "Refresh and create a new plan before deleting this hook.")
+			return
+		}
+		version = current.ETag
+	}
+	httpResp, err := r.client.doIfMatch(ctx, http.MethodDelete, hookPath(state.Name.ValueString()), nil, version)
+	if httpResp != nil && (httpResp.StatusCode == http.StatusPreconditionFailed || httpResp.StatusCode == http.StatusConflict) {
+		resp.Diagnostics.AddError("Hook changed since planning", "Refresh and create a new plan before deleting this hook.")
+		return
+	}
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to delete hook", err.Error())
 		return

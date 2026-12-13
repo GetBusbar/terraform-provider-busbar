@@ -91,6 +91,14 @@ func strongETag(tag string) bool {
 	return true
 }
 
+func encodeETag(etag string) []byte {
+	if etag == "" {
+		return nil
+	}
+	encoded, _ := json.Marshal(etag)
+	return encoded
+}
+
 // do issues an admin request with an optional JSON body and an admin-relative path.
 func (c *adminClient) do(ctx context.Context, method, path string, body any) (*adminResponse, error) {
 	return c.doIfMatch(ctx, method, path, body, "")
@@ -140,16 +148,17 @@ func (c *adminClient) doJSONWithHeaders(ctx context.Context, method, path string
 	}
 	defer resp.Body.Close()
 
+	result := &adminResponse{
+		StatusCode: resp.StatusCode,
+		ETag:       strings.Join(resp.Header.Values("ETag"), ","),
+	}
 	raw, err := readAdminBody(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("reading response body: %w", err)
+		// A mutation caller may still need the acknowledged status and ETag.
+		return result, fmt.Errorf("reading response body: %w", err)
 	}
-
-	return &adminResponse{
-		StatusCode: resp.StatusCode,
-		Body:       raw,
-		ETag:       strings.Join(resp.Header.Values("ETag"), ","),
-	}, nil
+	result.Body = raw
+	return result, nil
 }
 
 // decode unmarshals the response body into v.

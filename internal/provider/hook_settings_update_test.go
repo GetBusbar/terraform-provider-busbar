@@ -20,19 +20,25 @@ import (
 // from an expression whose value really is still unknown.
 func TestHookUpdateUnknownSettings(t *testing.T) {
 	const priorJSON = `{ "threshold": 0.5, "credential": "private" }`
+	const originalVersion = `"dep_0123456789abcdef0123456789abcdef.7"`
+	const nextVersion = `"dep_0123456789abcdef0123456789abcdef.8"`
 	for _, tc := range []struct {
 		name         string
 		configured   types.String
 		planned      types.String
 		remoteKeys   string
+		liveVersion  string
+		writtenAt    string
 		wantSettings string
-		wantError    bool
+		wantError    string
 		wantPuts     int32
 	}{
-		{"omitted_preserves_prior", types.StringNull(), types.StringUnknown(), `["credential","threshold"]`, priorJSON, false, 1},
-		{"omitted_remote_keys_changed", types.StringNull(), types.StringUnknown(), `["credential","new_key"]`, "", true, 0},
-		{"unknown_expression", types.StringUnknown(), types.StringUnknown(), `["credential","threshold"]`, "", true, 0},
-		{"explicit_empty_clears", types.StringValue(`{}`), types.StringValue(`{}`), `["credential","threshold"]`, `{}`, false, 1},
+		{"omitted_preserves_prior", types.StringNull(), types.StringUnknown(), `["credential","threshold"]`, originalVersion, originalVersion, priorJSON, "", 1},
+		{"omitted_remote_keys_changed", types.StringNull(), types.StringUnknown(), `["credential","new_key"]`, originalVersion, originalVersion, "", "Hook settings cannot be preserved", 0},
+		{"same_keys_new_generation", types.StringNull(), types.StringUnknown(), `["credential","threshold"]`, nextVersion, originalVersion, "", "Hook settings generation changed", 0},
+		{"same_keys_unknown_generation", types.StringNull(), types.StringUnknown(), `["credential","threshold"]`, originalVersion, "", "", "Hook settings generation changed", 0},
+		{"unknown_expression", types.StringUnknown(), types.StringUnknown(), `["credential","threshold"]`, originalVersion, originalVersion, "", "Unknown hook settings", 0},
+		{"explicit_empty_clears", types.StringValue(`{}`), types.StringValue(`{}`), `["credential","threshold"]`, nextVersion, originalVersion, `{}`, "", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -43,7 +49,7 @@ func TestHookUpdateUnknownSettings(t *testing.T) {
 				}
 				switch req.Method {
 				case http.MethodGet:
-					w.Header().Set("ETag", `"dep_0123456789abcdef0123456789abcdef.7"`)
+					w.Header().Set("ETag", tc.liveVersion)
 					_, _ = io.WriteString(w, `{"name":"observer","kind":"gate","transport":{"kind":"plugin","target":"observer"},"phase":[],"groups":[],"signals":[],"settings_keys":`+tc.remoteKeys+`}`)
 				case http.MethodPut:
 					puts.Add(1)
@@ -70,7 +76,12 @@ func TestHookUpdateUnknownSettings(t *testing.T) {
 					if !reflect.DeepEqual(got, want) || body.Config.Priority != 9 {
 						t.Errorf("PUT config settings=%s priority=%d", body.Config.Settings, body.Config.Priority)
 					}
-					_, _ = io.WriteString(w, `{"name":"observer","kind":"gate","transport":{"kind":"plugin","target":"observer"},"phase":[],"priority":9,"settings_keys":[]}`)
+					keys := tc.remoteKeys
+					if tc.wantSettings == "{}" {
+						keys = "[]"
+					}
+					w.Header().Set("ETag", `"dep_0123456789abcdef0123456789abcdef.9"`)
+					_, _ = io.WriteString(w, `{"name":"observer","kind":"gate","transport":{"kind":"plugin","target":"observer"},"phase":[],"priority":9,"settings_keys":`+keys+`}`)
 				default:
 					t.Errorf("unexpected method %s", req.Method)
 					w.WriteHeader(http.StatusMethodNotAllowed)
@@ -110,14 +121,32 @@ func TestHookUpdateUnknownSettings(t *testing.T) {
 			}
 			config := tfsdk.Config{Schema: schemaResponse.Schema, Raw: configValue.Raw}
 			response := resource.UpdateResponse{State: state}
-			r.Update(ctx, resource.UpdateRequest{Config: config, State: state, Plan: plan}, &response)
-			if response.Diagnostics.HasError() != tc.wantError {
-				t.Fatalf("diagnostics=%v, want error %v", response.Diagnostics, tc.wantError)
+			initializePrivate(&response.Private)
+			if diags := response.Private.SetKey(ctx, hookSettingsETagState, encodeETag(tc.writtenAt)); diags.HasError() {
+				t.Fatal(diags)
+			}
+			if tc.name == "same_keys_new_generation" {
+				refreshed := resource.ReadResponse{State: state, Private: response.Private}
+				r.Read(ctx, resource.ReadRequest{State: state, Private: response.Private}, &refreshed)
+				if refreshed.Diagnostics.HasError() {
+					t.Fatal(refreshed.Diagnostics)
+				}
+				state = refreshed.State
+			}
+			r.Update(ctx, resource.UpdateRequest{Config: config, State: state, Plan: plan, Private: response.Private}, &response)
+			assertDiagnostic(t, response.Diagnostics, tc.wantError)
+			if tc.wantError == "" {
+				for _, key := range []string{hookSettingsETagState, hookETagState} {
+					got, diags := response.Private.GetKey(ctx, key)
+					if diags.HasError() || string(got) != string(encodeETag(`"dep_0123456789abcdef0123456789abcdef.9"`)) {
+						t.Fatalf("%s = %s, diagnostics %v", key, got, diags)
+					}
+				}
 			}
 			if puts.Load() != tc.wantPuts {
 				t.Fatalf("PUT requests=%d, want %d", puts.Load(), tc.wantPuts)
 			}
-			if tc.wantError {
+			if tc.wantError != "" {
 				return
 			}
 			var updated hookModel

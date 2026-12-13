@@ -19,7 +19,9 @@ its admin API. This build targets the busbar 1.6.0 admin API.
     (`POST/GET/PATCH/DELETE /api/v1/admin/keys`). The token (and any issued
     credential) is returned once, at creation, and stored as a sensitive value.
   - **`busbar_hook`** — register/read/replace/remove a routing hook
-    (`POST/GET/PUT/DELETE /api/v1/admin/hooks`).
+    (`POST/GET/PUT/DELETE /api/v1/admin/hooks`). Creation requires the
+    `get_hooks` and `post_hooks` admin verbs. Refresh and registration
+    recovery use `get_hooks_name`.
   - **`busbar_config`** — a GitOps singleton that applies the whole running config
     document (`POST /api/v1/admin/config/apply`) and tracks `config_version`.
 
@@ -137,8 +139,9 @@ secret are returned once in `issued_public_id` and `issued_secret`.
 Hooks require `module`, the name of an installed signed hook plugin. The removed
 `socket` and `webhook` attributes are rejected. Hook settings and config documents
 are sensitive; settings values cannot be recovered by import from redacted reads.
-When updating an imported hook with existing settings, supply the complete
-`settings` object. Set it to `"{}"` to clear the settings explicitly.
+When updating a hook with existing settings, supply the complete `settings`
+object if Terraform has no record of writing them at the current configuration
+generation. Set it to `"{}"` to clear the settings explicitly.
 The gateway exposes only setting names, so Terraform cannot detect a remote
 change to a value under an existing name. Protect Terraform state, which
 contains these sensitive values in plaintext.
