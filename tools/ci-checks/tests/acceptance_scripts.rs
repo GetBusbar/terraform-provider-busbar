@@ -491,6 +491,23 @@ fn ci_config_rejects_workflow_rule_changes_and_missing_job_timeout() {
         .replace(suppression, "")
         .replace(dev, &format!("{suppression}{dev}"));
     assert!(!run(&wrong_order).status.success());
+    let inline_retry =
+        "  retry: { max: 2, when: [runner_system_failure, scheduler_failure, api_failure] }";
+    assert!(original.contains(inline_retry));
+    let block_retry = "  retry:\n    max: 2\n    when:\n      - runner_system_failure\n      - scheduler_failure\n      - api_failure";
+    assert!(run(&original.replace(inline_retry, block_retry))
+        .status
+        .success());
+    for retry in [
+        format!("{block_retry}\n      - stuck_or_timeout_failure"),
+        inline_retry.replace("api_failure]", "stuck_or_timeout_failure]"),
+    ] {
+        let result = run(&original.replace(inline_retry, &retry));
+        assert!(!result.status.success(), "{:?}", result);
+        assert!(String::from_utf8_lossy(&result.stdout)
+            .contains("retry.when includes stuck_or_timeout_failure"));
+    }
+
     let no_timeout = original.replace("ci-checks:\n  timeout: 3h\n", "ci-checks:\n");
     assert!(!run(&no_timeout).status.success());
 }

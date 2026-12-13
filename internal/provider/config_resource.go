@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -25,7 +26,10 @@ var (
 )
 
 // configSingletonID is the fixed import id for the one-of-a-kind config resource.
-const configSingletonID = "config"
+const (
+	configSingletonID = "config"
+	configETagState   = "config_etag"
+)
 
 // configResource is a GitOps singleton: it owns the running config document and
 // applies it wholesale. POST /api/v1/admin/config/apply installs the document and
@@ -102,70 +106,100 @@ func (r *configResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 	}
 }
 
-// apply POSTs the document to /config/apply and returns the new config_version.
-func (r *configResource) apply(ctx context.Context, document string, diags *diag.Diagnostics) (int64, bool) {
+// apply POSTs the document and returns the resulting version and generation.
+func (r *configResource) apply(ctx context.Context, document, etag string, diags *diag.Diagnostics) (int64, string, bool) {
 	payload, err := json.Marshal(json.RawMessage(document))
 	if err != nil {
 		diags.AddError("Invalid config document", "document must be valid JSON")
-		return 0, false
+		return 0, "", false
 	}
 
 	if err := r.client.lockConfigMutation(ctx); err != nil {
 		diags.AddError("Config mutation interrupted", err.Error())
-		return 0, false
+		return 0, "", false
 	}
 	defer r.client.unlockConfigMutation()
 
-	httpResp, err := r.client.doJSON(ctx, http.MethodPost, "/config/apply", bytes.NewReader(payload))
-	if err != nil {
+	etag = r.client.resolveConfigETag(etag)
+	httpResp, err := r.client.doJSONIfMatch(ctx, http.MethodPost, "/config/apply", bytes.NewReader(payload), etag)
+	if httpResp != nil && (httpResp.StatusCode == http.StatusConflict || httpResp.StatusCode == http.StatusPreconditionFailed) {
+		diags.AddError("Config changed since planning", "Refresh and create a new plan before applying the configuration.")
+		return 0, "", false
+	}
+	if httpResp == nil {
 		diags.AddError("Failed to apply config", err.Error())
-		return 0, false
+		return 0, "", false
 	}
 	if httpResp.StatusCode != http.StatusOK {
-		diags.AddError(
-			"busbar rejected the config apply",
-			fmt.Sprintf("POST /api/v1/admin/config/apply returned %d: %s", httpResp.StatusCode, httpResp.errorMessage()),
-		)
-		return 0, false
+		diags.AddError("busbar rejected the config apply",
+			fmt.Sprintf("POST /api/v1/admin/config/apply returned %d: %s", httpResp.StatusCode, httpResp.errorMessage()))
+		return 0, "", false
 	}
 
+	acknowledged := validETag(httpResp.ETag)
+
 	var view applyConfigView
-	if err := httpResp.decode(&view); err != nil {
-		diags.AddError("Failed to decode config apply response", err.Error())
-		return 0, false
+	if err == nil {
+		err = httpResp.decode(&view)
 	}
-	if view.Applied == nil || !*view.Applied {
+	if err == nil && view.Applied != nil && !*view.Applied {
 		diags.AddError("Config was not applied", "The gateway did not acknowledge applying the configuration.")
-		return 0, false
+		return 0, "", false
 	}
-	if view.ConfigVersion == nil {
-		diags.AddError("Incomplete config apply response", "The gateway omitted config_version.")
-		return 0, false
+	r.client.recordConfigTransition(etag, acknowledged)
+	if err != nil || view.Applied == nil || view.ConfigVersion == nil {
+		if acknowledged != "" {
+			recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			defer cancel()
+			version, observed, readErr := r.readConfig(recovery)
+			if readErr == nil && observed == acknowledged {
+				diags.AddWarning("Recovered config apply", "Gateway readback confirmed the applied configuration after an incomplete response. Check the affected gateway planes for any pending restart.")
+				return version, acknowledged, true
+			}
+		}
+		diags.AddError("Config apply acknowledged but readback could not confirm it", "The gateway returned HTTP 200 and may already have applied the configuration. Inspect GET /api/v1/admin/config and run terraform refresh before creating a new plan.")
+		return 0, "", false
 	}
 	if len(view.ReloadToApply) > 0 {
 		diags.AddWarning("Gateway restart required", "The configuration was applied, but affected plane sections require a gateway restart before they can serve traffic. Persist the configuration in config.yaml before restarting, because full config applies are live-only.")
 	}
-	return *view.ConfigVersion, true
+	return *view.ConfigVersion, acknowledged, true
 }
 
 func (r *configResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
-	r.applyPlan(ctx, req.Plan, &resp.State, &resp.Diagnostics)
+	var etag string
+	if resp.Private != nil {
+		raw, diags := resp.Private.GetKey(ctx, configETagState)
+		resp.Diagnostics.Append(diags...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		if len(raw) != 0 && (json.Unmarshal(raw, &etag) != nil || !strongETag(etag)) {
+			resp.Diagnostics.AddError("Invalid stored config ETag", "Refresh and create a new plan before applying the configuration.")
+			return
+		}
+	}
+	next := r.applyPlan(ctx, req.Plan, &resp.State, etag, &resp.Diagnostics)
+	if !resp.Diagnostics.HasError() && resp.Private != nil {
+		resp.Diagnostics.Append(resp.Private.SetKey(context.WithoutCancel(ctx), configETagState, encodeETag(next))...)
+	}
 }
 
-func (r *configResource) applyPlan(ctx context.Context, plan tfsdk.Plan, state *tfsdk.State, diags *diag.Diagnostics) {
+func (r *configResource) applyPlan(ctx context.Context, plan tfsdk.Plan, state *tfsdk.State, etag string, diags *diag.Diagnostics) string {
 	var model configModel
 	diags.Append(plan.Get(ctx, &model)...)
 	if diags.HasError() {
-		return
+		return ""
 	}
 
-	version, ok := r.apply(ctx, model.Document.ValueString(), diags)
+	version, next, ok := r.apply(ctx, model.Document.ValueString(), etag, diags)
 	if !ok {
-		return
+		return ""
 	}
 	model.ID = types.StringValue(configSingletonID)
 	model.ConfigVersion = types.Int64Value(version)
-	diags.Append(state.Set(ctx, &model)...)
+	diags.Append(state.Set(context.WithoutCancel(ctx), &model)...)
+	return next
 }
 
 func (r *configResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -178,37 +212,54 @@ func (r *configResource) Read(ctx context.Context, req resource.ReadRequest, res
 	// The apply document is the operator's desired input, which the gateway does
 	// not round-trip (GET /config is a redacted projection), so keep `document`
 	// as-is and refresh only config_version — the observable effect of an apply.
-	httpResp, err := r.client.do(ctx, http.MethodGet, "/config", nil)
+	version, etag, err := r.readConfig(ctx)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to read config", err.Error())
-		return
-	}
-	if httpResp.StatusCode != http.StatusOK {
-		resp.Diagnostics.AddError(
-			"busbar returned an error reading config",
-			fmt.Sprintf("GET /api/v1/admin/config returned %d: %s", httpResp.StatusCode, httpResp.errorMessage()),
-		)
-		return
-	}
-
-	var view effectiveConfigView
-	if err := httpResp.decode(&view); err != nil {
-		resp.Diagnostics.AddError("Failed to decode config read response", err.Error())
-		return
-	}
-	if view.Version == nil {
-		resp.Diagnostics.AddError("Incomplete config read response", "The gateway omitted version.")
 		return
 	}
 	if state.ID.IsNull() {
 		state.ID = types.StringValue(configSingletonID)
 	}
-	state.ConfigVersion = types.Int64Value(*view.Version)
+	state.ConfigVersion = types.Int64Value(version)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+	if resp.Private != nil {
+		resp.Diagnostics.Append(resp.Private.SetKey(ctx, configETagState, encodeETag(etag))...)
+	}
+}
+
+func (r *configResource) readConfig(ctx context.Context) (int64, string, error) {
+	response, err := r.client.do(ctx, http.MethodGet, "/config", nil)
+	if err != nil {
+		return 0, "", err
+	}
+	if response.StatusCode != http.StatusOK {
+		return 0, "", fmt.Errorf("GET /api/v1/admin/config returned %d: %s", response.StatusCode, response.errorMessage())
+	}
+	var view effectiveConfigView
+	if err := response.decode(&view); err != nil {
+		return 0, "", err
+	}
+	if view.Version == nil {
+		return 0, "", fmt.Errorf("the gateway omitted version")
+	}
+	return *view.Version, validETag(response.ETag), nil
 }
 
 func (r *configResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	r.applyPlan(ctx, req.Plan, &resp.State, &resp.Diagnostics)
+	raw, diags := req.Private.GetKey(ctx, configETagState)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	var etag string
+	if json.Unmarshal(raw, &etag) != nil || !strongETag(etag) {
+		resp.Diagnostics.AddError("Missing or invalid stored config ETag", "Refresh and create a new plan before applying the configuration.")
+		return
+	}
+	next := r.applyPlan(ctx, req.Plan, &resp.State, etag, &resp.Diagnostics)
+	if !resp.Diagnostics.HasError() && resp.Private != nil {
+		resp.Diagnostics.Append(resp.Private.SetKey(context.WithoutCancel(ctx), configETagState, encodeETag(next))...)
+	}
 }
 
 // Delete is a documented no-op: busbar has no "unapply". The running config stays

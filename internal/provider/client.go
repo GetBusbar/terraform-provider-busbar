@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
@@ -27,18 +28,20 @@ type providerData struct {
 // sends the admin credential as Authorization: Bearer on every request (the only
 // scheme busbar 1.6.0 accepts), and returns the status and response body.
 type adminClient struct {
-	httpClient     *http.Client
-	baseURL        string // includes the admin API prefix
-	authorization  string
-	configMutation chan struct{}
+	httpClient        *http.Client
+	baseURL           string // includes the admin API prefix
+	authorization     string
+	configMutation    chan struct{}
+	configTransitions map[string]string
 }
 
 func newAdminClient(endpoint, token string, httpClient *http.Client) *adminClient {
 	return &adminClient{
-		httpClient:     httpClient,
-		baseURL:        strings.TrimRight(endpoint, "/") + adminPrefix,
-		authorization:  "Bearer " + token,
-		configMutation: make(chan struct{}, 1),
+		httpClient:        httpClient,
+		baseURL:           strings.TrimRight(endpoint, "/") + adminPrefix,
+		authorization:     "Bearer " + token,
+		configMutation:    make(chan struct{}, 1),
+		configTransitions: make(map[string]string),
 	}
 }
 
@@ -62,6 +65,42 @@ func (c *adminClient) lockConfigMutation(ctx context.Context) error {
 
 func (c *adminClient) unlockConfigMutation() {
 	<-c.configMutation
+}
+
+// resolveConfigETag follows only this client's acknowledged mutations.
+// The caller must hold the config mutation lock when accessing the chain.
+func (c *adminClient) resolveConfigETag(etag string) string {
+	for c.configTransitions[etag] != "" {
+		etag = c.configTransitions[etag]
+	}
+	return etag
+}
+
+func (c *adminClient) recordConfigTransition(before, after string) {
+	if nextConfigGeneration(before, after) {
+		c.configTransitions[before] = after
+	}
+}
+
+func nextConfigGeneration(before, after string) bool {
+	parse := func(etag string) (string, uint64, bool) {
+		if !strongETag(etag) {
+			return "", 0, false
+		}
+		deployment, generation, found := strings.Cut(etag[1:len(etag)-1], ".")
+		n, err := strconv.ParseUint(generation, 10, 64)
+		return deployment, n, found && strings.HasPrefix(deployment, "dep_") && err == nil
+	}
+	oldDeployment, oldGeneration, oldOK := parse(before)
+	newDeployment, newGeneration, newOK := parse(after)
+	return oldOK && newOK && oldDeployment == newDeployment && newGeneration > oldGeneration && newGeneration-oldGeneration == 1
+}
+
+func validETag(etag string) string {
+	if strongETag(etag) {
+		return etag
+	}
+	return ""
 }
 
 // adminResponse holds the status, body, and ETag of an admin call.
@@ -116,10 +155,6 @@ func (c *adminClient) doIfMatch(ctx context.Context, method, path string, body a
 	}
 
 	return c.doJSONIfMatch(ctx, method, path, reader, etag)
-}
-
-func (c *adminClient) doJSON(ctx context.Context, method, path string, body io.Reader) (*adminResponse, error) {
-	return c.doJSONIfMatch(ctx, method, path, body, "")
 }
 
 func (c *adminClient) doJSONIfMatch(ctx context.Context, method, path string, body io.Reader, etag string) (*adminResponse, error) {

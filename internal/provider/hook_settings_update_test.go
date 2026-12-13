@@ -50,7 +50,7 @@ func TestHookUpdateUnknownSettings(t *testing.T) {
 				switch req.Method {
 				case http.MethodGet:
 					w.Header().Set("ETag", tc.liveVersion)
-					_, _ = io.WriteString(w, `{"name":"observer","kind":"gate","transport":{"kind":"plugin","target":"observer"},"phase":[],"groups":[],"signals":[],"settings_keys":`+tc.remoteKeys+`}`)
+					_, _ = io.WriteString(w, `{"prompt":"no","user":"no","priority":0,"on_error":"reject","on_empty":null,"timeout_ms":0,"default":false,"global":false,"fires_at":[],"attachments":[],"name":"observer","kind":"gate","transport":{"kind":"plugin","target":"observer"},"phase":[],"groups":[],"signals":[],"settings_keys":`+tc.remoteKeys+`}`)
 				case http.MethodPut:
 					puts.Add(1)
 					var body struct {
@@ -81,7 +81,7 @@ func TestHookUpdateUnknownSettings(t *testing.T) {
 						keys = "[]"
 					}
 					w.Header().Set("ETag", `"dep_0123456789abcdef0123456789abcdef.9"`)
-					_, _ = io.WriteString(w, `{"name":"observer","kind":"gate","transport":{"kind":"plugin","target":"observer"},"phase":[],"priority":9,"settings_keys":`+keys+`}`)
+					_, _ = io.WriteString(w, `{"prompt":"no","user":"no","on_error":"reject","on_empty":null,"timeout_ms":0,"default":false,"global":false,"fires_at":[],"groups":[],"signals":[],"attachments":[],"name":"observer","kind":"gate","transport":{"kind":"plugin","target":"observer"},"phase":[],"priority":9,"settings_keys":`+keys+`}`)
 				default:
 					t.Errorf("unexpected method %s", req.Method)
 					w.WriteHeader(http.StatusMethodNotAllowed)

@@ -35,9 +35,9 @@ func TestHookUpdateReadBeforeReplace(t *testing.T) {
 		{name: "missing_signals", getStatus: 200, getBody: `{"name":"observer","groups":[],"settings_keys":[]}`, settings: types.StringValue(`{}`), wantError: true},
 		{name: "missing_settings_keys", getStatus: 200, getBody: `{"name":"observer","groups":[],"signals":[]}`, settings: types.StringValue(`{}`), wantError: true},
 		{name: "stale_version_no_retry", getStatus: 200, etag: `"dep_0123456789abcdef0123456789abcdef.7"`, settings: types.StringValue(`{}`), putStatus: 409, wantPut: true, wantError: true},
-		{name: "import_null_settings", getStatus: 200, getBody: `{"name":"observer","groups":[],"signals":[],"settings_keys":["credential"]}`, settings: types.StringNull(), wantError: true},
-		{name: "import_unknown_settings", getStatus: 200, getBody: `{"name":"observer","groups":[],"signals":[],"settings_keys":["credential"]}`, settings: types.StringUnknown(), wantError: true},
-		{name: "explicit_empty_settings_clears", getStatus: 200, etag: `"dep_0123456789abcdef0123456789abcdef.7"`, getBody: `{"name":"observer","groups":[],"signals":[],"settings_keys":["credential"]}`, settings: types.StringValue(`{}`), putStatus: 200, wantPut: true},
+		{name: "import_null_settings", getStatus: 200, etag: hookGeneration7, getBody: `{"prompt":"no","user":"no","priority":0,"on_error":"reject","on_empty":null,"timeout_ms":0,"default":false,"global":false,"phase":[],"fires_at":[],"attachments":[],"name":"observer","kind":"tap","transport":{"kind":"plugin","target":"observer"},"groups":[],"signals":[],"settings_keys":["credential"]}`, settings: types.StringNull(), wantError: true},
+		{name: "import_unknown_settings", getStatus: 200, etag: hookGeneration7, getBody: `{"prompt":"no","user":"no","priority":0,"on_error":"reject","on_empty":null,"timeout_ms":0,"default":false,"global":false,"phase":[],"fires_at":[],"attachments":[],"name":"observer","kind":"tap","transport":{"kind":"plugin","target":"observer"},"groups":[],"signals":[],"settings_keys":["credential"]}`, settings: types.StringUnknown(), wantError: true},
+		{name: "explicit_empty_settings_clears", getStatus: 200, etag: `"dep_0123456789abcdef0123456789abcdef.7"`, getBody: `{"prompt":"no","user":"no","priority":0,"on_error":"reject","on_empty":null,"timeout_ms":0,"default":false,"global":false,"phase":[],"fires_at":[],"attachments":[],"name":"observer","kind":"tap","transport":{"kind":"plugin","target":"observer"},"groups":[],"signals":[],"settings_keys":["credential"]}`, settings: types.StringValue(`{}`), putStatus: 200, wantPut: true},
 		{name: "absent_etag", getStatus: 200, settings: types.StringValue(`{}`), wantError: true},
 		{name: "wildcard_etag", getStatus: 200, etag: "*", settings: types.StringValue("{}"), wantError: true},
 		{name: "weak_etag", getStatus: 200, etag: `W/"generation"`, settings: types.StringValue("{}"), wantError: true},
@@ -61,7 +61,7 @@ func TestHookUpdateReadBeforeReplace(t *testing.T) {
 					w.WriteHeader(tc.getStatus)
 					body := tc.getBody
 					if body == "" {
-						body = `{"name":"observer","kind":"tap","transport":{"kind":"plugin","target":"observer"},"phase":[],"groups":[],"signals":[],"settings_keys":[]}`
+						body = `{"prompt":"no","user":"no","priority":0,"on_error":"reject","on_empty":null,"timeout_ms":0,"default":false,"global":false,"fires_at":[],"attachments":[],"name":"observer","kind":"tap","transport":{"kind":"plugin","target":"observer"},"phase":[],"groups":[],"signals":[],"settings_keys":[]}`
 					}
 					_, _ = io.WriteString(w, body)
 				case http.MethodPut:
@@ -89,7 +89,7 @@ func TestHookUpdateReadBeforeReplace(t *testing.T) {
 						_, _ = io.WriteString(w, `{"error":{"code":"version_conflict"}}`)
 						return
 					}
-					_, _ = io.WriteString(w, `{"name":"observer","kind":"tap","transport":{"kind":"plugin","target":"observer"},"phase":[]}`)
+					_, _ = io.WriteString(w, `{"prompt":"no","user":"no","priority":0,"on_error":"reject","on_empty":null,"timeout_ms":0,"default":false,"global":false,"fires_at":[],"groups":[],"signals":[],"settings_keys":[],"attachments":[],"name":"observer","kind":"tap","transport":{"kind":"plugin","target":"observer"},"phase":[]}`)
 				default:
 					t.Errorf("unexpected method %s", req.Method)
 					w.WriteHeader(405)

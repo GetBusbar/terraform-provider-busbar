@@ -8,7 +8,6 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
@@ -103,26 +102,43 @@ type putHookReq struct {
 // settings bag is projected as key names only (settings_keys), so settings
 // values are never read back.
 type hookView struct {
-	Name         string        `json:"name"`
-	Kind         string        `json:"kind"`
-	Transport    hookTransport `json:"transport"`
-	Prompt       string        `json:"prompt"`
-	User         string        `json:"user"`
-	Priority     int64         `json:"priority"`
-	Phase        []string      `json:"phase"`
-	OnError      string        `json:"on_error"`
-	OnEmpty      *string       `json:"on_empty"`
-	Default      bool          `json:"default"`
-	TimeoutMS    uint64        `json:"timeout_ms"`
-	Global       bool          `json:"global"`
-	Groups       []string      `json:"groups"`
-	Signals      []string      `json:"signals"`
-	SettingsKeys []string      `json:"settings_keys"`
+	Name         string            `json:"name"`
+	Kind         *string           `json:"kind"`
+	Transport    *hookTransport    `json:"transport"`
+	Prompt       *string           `json:"prompt"`
+	User         *string           `json:"user"`
+	Priority     *int64            `json:"priority"`
+	Phase        []string          `json:"phase"`
+	OnError      *string           `json:"on_error"`
+	OnEmpty      json.RawMessage   `json:"on_empty"`
+	Default      *bool             `json:"default"`
+	TimeoutMS    *uint64           `json:"timeout_ms"`
+	Global       *bool             `json:"global"`
+	Groups       []string          `json:"groups"`
+	Signals      []string          `json:"signals"`
+	SettingsKeys []string          `json:"settings_keys"`
+	FiresAt      []string          `json:"fires_at"`
+	Attachments  []json.RawMessage `json:"attachments"`
+}
+
+func (v *hookView) validate() error {
+	if v.Name == "" || v.Kind == nil || v.Transport == nil || v.Transport.Kind == "" || v.Transport.Target == nil ||
+		v.Prompt == nil || v.User == nil || v.Priority == nil || v.Phase == nil || v.OnError == nil ||
+		v.OnEmpty == nil || v.Default == nil || v.TimeoutMS == nil || v.Global == nil || v.Groups == nil ||
+		v.Signals == nil || v.SettingsKeys == nil || v.FiresAt == nil || v.Attachments == nil {
+		return fmt.Errorf("the gateway omitted a required hook field or returned null for a required non-null field")
+	}
+	var onEmpty *string
+	var target *string
+	if json.Unmarshal(v.OnEmpty, &onEmpty) != nil || json.Unmarshal(v.Transport.Target, &target) != nil {
+		return fmt.Errorf("hook on_empty and transport.target must be strings or null")
+	}
+	return nil
 }
 
 type hookTransport struct {
-	Kind   string  `json:"kind"`   // plugin | none
-	Target *string `json:"target"` // installed module name; null when no transport
+	Kind   string          `json:"kind"`   // plugin | none
+	Target json.RawMessage `json:"target"` // installed module name; null when no transport
 }
 
 func (r *hookResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -315,8 +331,11 @@ func (r *hookResource) Create(ctx context.Context, req resource.CreateRequest, r
 		return
 	}
 	httpResp, postErr := r.client.doIfMatch(ctx, http.MethodPost, hooksPath, body, etag)
-	acknowledged := httpResp != nil && httpResp.StatusCode == http.StatusCreated
-	if httpResp != nil && !acknowledged && httpResp.StatusCode < 500 {
+	if httpResp == nil {
+		resp.Diagnostics.AddError("Hook registration could not be confirmed", "The POST response was lost, so ownership cannot be verified without an HTTP 201 acknowledgement. Inspect the gateway and import the hook if this apply created it.")
+		return
+	}
+	if httpResp.StatusCode != http.StatusCreated {
 		resp.Diagnostics.AddError(
 			"busbar rejected the hook registration",
 			fmt.Sprintf("POST /api/v1/admin/hooks returned %d: %s", httpResp.StatusCode, httpResp.errorMessage()),
@@ -326,16 +345,17 @@ func (r *hookResource) Create(ctx context.Context, req resource.CreateRequest, r
 
 	var view hookView
 	var version string
-	if acknowledged && strongETag(httpResp.ETag) {
+	if strongETag(httpResp.ETag) {
 		version = httpResp.ETag
 	}
-	if !acknowledged || postErr != nil || httpResp.decode(&view) != nil || view.Name != body.Name {
+	r.client.recordConfigTransition(etag, version)
+	if postErr != nil || httpResp.decode(&view) != nil || view.validate() != nil || view.Name != body.Name {
 		recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
 		if recovered, recoveredVersion := r.recoverHookCreate(recovery, body, etag, version); recovered != nil {
 			view, version = *recovered, recoveredVersion
 			resp.Diagnostics.AddWarning("Recovered hook registration", "The gateway readback confirmed the hook after an incomplete registration response.")
-		} else if acknowledged {
+		} else {
 			// The 201 confirms ownership of the name. Preserve it even
 			// when readback is unavailable, so Terraform can reconcile it.
 			stateCtx := context.WithoutCancel(ctx)
@@ -344,10 +364,7 @@ func (r *hookResource) Create(ctx context.Context, req resource.CreateRequest, r
 			if resp.Private != nil && version != "" {
 				resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, hookETagState, encodeETag(version))...)
 			}
-			resp.Diagnostics.AddError("Hook registered but readback failed", "The gateway acknowledged registration. Refresh and create a new plan before making further changes.")
-			return
-		} else {
-			resp.Diagnostics.AddError("Hook registration could not be confirmed", "Check the hook registry before retrying. Import the hook if the gateway registered it.")
+			resp.Diagnostics.AddError("Hook registered but readback failed", "The gateway acknowledged registration with HTTP 201, but a complete hook response could not be confirmed. Refresh and create a new plan before making further changes.")
 			return
 		}
 	}
@@ -371,11 +388,11 @@ func (r *hookResource) recoverHookCreate(ctx context.Context, request registerHo
 		if response.ETag != acknowledged {
 			return nil, ""
 		}
-	} else if !nextHookGeneration(before, response.ETag) {
+	} else if !nextConfigGeneration(before, response.ETag) {
 		return nil, ""
 	}
 	var view hookView
-	if response.decode(&view) != nil || view.SettingsKeys == nil || !hookIdentityMatches(view, request.Name, request.Config.Module, request.Config.Kind,
+	if response.decode(&view) != nil || view.validate() != nil || !hookIdentityMatches(view, request.Name, request.Config.Module, request.Config.Kind,
 		hookGrant(request.Config.Prompt), hookGrant(request.Config.User)) {
 		return nil, ""
 	}
@@ -389,22 +406,6 @@ func (r *hookResource) recoverHookCreate(ctx context.Context, request registerHo
 	return &view, response.ETag
 }
 
-// With no POST response, restrict recovery to the immediate successor of
-// the guarded preflight generation.
-func nextHookGeneration(before, after string) bool {
-	parse := func(etag string) (string, uint64, bool) {
-		if !strongETag(etag) {
-			return "", 0, false
-		}
-		deployment, generation, found := strings.Cut(etag[1:len(etag)-1], ".")
-		n, err := strconv.ParseUint(generation, 10, 64)
-		return deployment, n, found && strings.HasPrefix(deployment, "dep_") && err == nil
-	}
-	oldDeployment, oldGeneration, oldOK := parse(before)
-	newDeployment, newGeneration, newOK := parse(after)
-	return oldOK && newOK && oldDeployment == newDeployment && newGeneration > oldGeneration && newGeneration-oldGeneration == 1
-}
-
 func hookGrant(value *string) string {
 	if value == nil {
 		return "no"
@@ -413,9 +414,11 @@ func hookGrant(value *string) string {
 }
 
 func hookIdentityMatches(view hookView, name, module, kind, prompt, user string) bool {
+	var target *string
+	_ = json.Unmarshal(view.Transport.Target, &target)
 	return name != "" && module != "" && kind != "" && prompt != "" && user != "" &&
-		view.Name == name && view.Kind == kind && view.Transport.Kind == "plugin" &&
-		view.Transport.Target != nil && *view.Transport.Target == module && view.Prompt == prompt && view.User == user
+		view.Name == name && *view.Kind == kind && view.Transport.Kind == "plugin" &&
+		target != nil && *target == module && *view.Prompt == prompt && *view.User == user
 }
 
 // hookCreateVersion checks every page at one configuration generation.
@@ -502,7 +505,11 @@ func (r *hookResource) Read(ctx context.Context, req resource.ReadRequest, resp 
 		resp.Diagnostics.AddError("Failed to decode hook read response", err.Error())
 		return
 	}
-	if view.Name == "" || view.Name != state.Name.ValueString() {
+	if err := view.validate(); err != nil {
+		resp.Diagnostics.AddError("Incomplete hook response", err.Error())
+		return
+	}
+	if view.Name != state.Name.ValueString() {
 		resp.Diagnostics.AddError("Mismatched hook response", "The gateway must return the requested hook name.")
 		return
 	}
@@ -511,8 +518,8 @@ func (r *hookResource) Read(ctx context.Context, req resource.ReadRequest, resp 
 	}
 	applyHookView(&state, &view)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
-	if resp.Private != nil && strongETag(httpResp.ETag) {
-		resp.Diagnostics.Append(resp.Private.SetKey(ctx, hookETagState, encodeETag(httpResp.ETag))...)
+	if resp.Private != nil {
+		resp.Diagnostics.Append(resp.Private.SetKey(ctx, hookETagState, encodeETag(validETag(httpResp.ETag)))...)
 	}
 }
 
@@ -565,8 +572,8 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 		resp.Diagnostics.AddError("Failed to decode hook before update", err.Error())
 		return
 	}
-	if existing.Name != plan.Name.ValueString() || existing.Groups == nil || existing.Signals == nil || existing.SettingsKeys == nil {
-		resp.Diagnostics.AddError("Incomplete hook read before update", "The gateway must return the matching hook name, groups, signals, and settings_keys before its definition can be safely replaced.")
+	if existing.Name != plan.Name.ValueString() || existing.validate() != nil {
+		resp.Diagnostics.AddError("Incomplete hook read before update", "The gateway must return a complete response for the requested hook before its definition can be safely replaced.")
 		return
 	}
 	if !strongETag(current.ETag) {
@@ -579,8 +586,8 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 		live    string
 		body    **string
 	}{
-		{"prompt", plan.Prompt, existing.Prompt, &cfg.Prompt},
-		{"user", plan.User, existing.User, &cfg.User},
+		{"prompt", plan.Prompt, *existing.Prompt, &cfg.Prompt},
+		{"user", plan.User, *existing.User, &cfg.User},
 	} {
 		configured := grant.planned
 		if !req.Config.Raw.IsNull() {
@@ -643,6 +650,9 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	body := putHookReq{Config: cfg}
 
 	httpResp, err := r.client.doIfMatch(ctx, http.MethodPut, hookPath(plan.Name.ValueString()), body, current.ETag)
+	if httpResp != nil && httpResp.StatusCode == http.StatusOK {
+		r.client.recordConfigTransition(current.ETag, httpResp.ETag)
+	}
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to update hook", err.Error())
 		return
@@ -660,7 +670,11 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 		resp.Diagnostics.AddError("Failed to decode hook update response", err.Error())
 		return
 	}
-	if view.Name == "" || view.Name != plan.Name.ValueString() {
+	if err := view.validate(); err != nil {
+		resp.Diagnostics.AddError("Incomplete hook response", err.Error())
+		return
+	}
+	if view.Name != plan.Name.ValueString() {
 		resp.Diagnostics.AddError("Mismatched hook response", "The gateway must return the requested hook name.")
 		return
 	}
@@ -714,29 +728,11 @@ func (r *hookResource) Delete(ctx context.Context, req resource.DeleteRequest, r
 		return
 	}
 	var version string
-	if len(raw) != 0 {
-		if json.Unmarshal(raw, &version) != nil || !strongETag(version) {
-			resp.Diagnostics.AddError("Invalid stored hook ETag", "Refresh and create a new plan before deleting this hook.")
-			return
-		}
-	} else {
-		current, err := r.client.do(ctx, http.MethodGet, hookPath(state.Name.ValueString()), nil)
-		if err != nil {
-			resp.Diagnostics.AddError("Failed to read hook before delete", err.Error())
-			return
-		}
-		if current.StatusCode == http.StatusNotFound {
-			return
-		}
-		var view hookView
-		if current.StatusCode != http.StatusOK || !strongETag(current.ETag) || current.decode(&view) != nil ||
-			!hookIdentityMatches(view, state.Name.ValueString(), state.Module.ValueString(), state.Kind.ValueString(),
-				state.Prompt.ValueString(), state.User.ValueString()) {
-			resp.Diagnostics.AddError("Cannot verify hook before delete", "Refresh and create a new plan before deleting this hook.")
-			return
-		}
-		version = current.ETag
+	if json.Unmarshal(raw, &version) != nil || !strongETag(version) {
+		resp.Diagnostics.AddError("Missing or invalid stored hook ETag", "Refresh and create a new plan before deleting this hook.")
+		return
 	}
+	version = r.client.resolveConfigETag(version)
 	httpResp, err := r.client.doIfMatch(ctx, http.MethodDelete, hookPath(state.Name.ValueString()), nil, version)
 	if httpResp != nil && (httpResp.StatusCode == http.StatusPreconditionFailed || httpResp.StatusCode == http.StatusConflict) {
 		resp.Diagnostics.AddError("Hook changed since planning", "Refresh and create a new plan before deleting this hook.")
@@ -746,7 +742,16 @@ func (r *hookResource) Delete(ctx context.Context, req resource.DeleteRequest, r
 		resp.Diagnostics.AddError("Failed to delete hook", err.Error())
 		return
 	}
-	if httpResp.StatusCode != http.StatusNoContent && httpResp.StatusCode != http.StatusNotFound {
+	if httpResp.StatusCode == http.StatusNoContent {
+		next := httpResp.ETag
+		if next == "" {
+			current, err := r.client.do(ctx, http.MethodGet, "/config", nil)
+			if err == nil && current.StatusCode == http.StatusOK {
+				next = current.ETag
+			}
+		}
+		r.client.recordConfigTransition(version, next)
+	} else if httpResp.StatusCode != http.StatusNotFound {
 		resp.Diagnostics.AddError(
 			"busbar rejected the hook delete",
 			fmt.Sprintf("DELETE /api/v1/admin/hooks/%s returned %d: %s", state.Name.ValueString(), httpResp.StatusCode, httpResp.errorMessage()),
@@ -763,38 +768,41 @@ func (r *hookResource) ImportState(ctx context.Context, req resource.ImportState
 // applyHookView folds a HookView projection back onto the model. The read shape
 // collapses socket/webhook into transport{kind,target}, so split it back out.
 func applyHookView(m *hookModel, v *hookView) {
+	var target, onEmpty *string
+	_ = json.Unmarshal(v.Transport.Target, &target)
+	_ = json.Unmarshal(v.OnEmpty, &onEmpty)
 	m.Name = types.StringValue(v.Name)
-	m.Kind = types.StringValue(v.Kind)
+	m.Kind = types.StringValue(*v.Kind)
 	switch v.Transport.Kind {
 	case "plugin":
 		// Only overwrite Module when the server provides a non-nil target;
 		// a nil target would null out the Required attribute.
-		if v.Transport.Target != nil {
-			m.Module = types.StringValue(*v.Transport.Target)
+		if target != nil {
+			m.Module = types.StringValue(*target)
 		}
 		m.Socket = types.StringNull()
 		m.Webhook = types.StringNull()
 	case "socket":
-		m.Socket = optString(v.Transport.Target)
+		m.Socket = optString(target)
 		m.Webhook = types.StringNull()
 	case "webhook":
-		m.Webhook = optString(v.Transport.Target)
+		m.Webhook = optString(target)
 		m.Socket = types.StringNull()
 	default:
 		m.Socket = types.StringNull()
 		m.Webhook = types.StringNull()
 	}
-	m.TimeoutMS = types.NumberValue(new(big.Float).SetUint64(v.TimeoutMS))
-	m.OnError = types.StringValue(v.OnError)
-	m.OnEmpty = optString(v.OnEmpty)
-	m.Default = types.BoolValue(v.Default)
-	m.Prompt = types.StringValue(v.Prompt)
-	m.User = types.StringValue(v.User)
-	m.Priority = types.Int64Value(v.Priority)
+	m.TimeoutMS = types.NumberValue(new(big.Float).SetUint64(*v.TimeoutMS))
+	m.OnError = types.StringValue(*v.OnError)
+	m.OnEmpty = optString(onEmpty)
+	m.Default = types.BoolValue(*v.Default)
+	m.Prompt = types.StringValue(*v.Prompt)
+	m.User = types.StringValue(*v.User)
+	m.Priority = types.Int64Value(*v.Priority)
 	// Phase is the canonical configured list; only fires_at expands defaults or
 	// normalizes the effective stage set. Refresh it to expose remote drift.
 	m.Phase = stringList(v.Phase)
-	m.Global = types.BoolValue(v.Global)
+	m.Global = types.BoolValue(*v.Global)
 	// The gateway projects settings as key names only: keep the configured
 	// write-only bag, and record the server default {} when none was configured.
 	if m.Settings.IsUnknown() {

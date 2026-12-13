@@ -47,7 +47,22 @@ for job in go-check ci-checks ci-pool-tags; do
     END { exit !timeout }
   ' "$f" || fail "$job must explicitly set timeout: 3h"
 done
-grep -Eq '^ *retry:.*stuck_or_timeout_failure' "$f" && fail "retry.when includes stuck_or_timeout_failure"
+awk '
+  {
+    sub(/[[:space:]]+#.*/, "")
+    if ($0 ~ /^[[:space:]]*($|#)/) next
+    match($0, /^ */)
+    indent = RLENGTH
+    if ($0 ~ /^ *retry *:/) {
+      retry = 1
+      retry_indent = indent
+    } else if (indent < retry_indent || (indent == retry_indent && $0 !~ /^ *-/)) {
+      retry = 0
+    }
+    if (retry && $0 ~ /(^|[^[:alnum:]_])stuck_or_timeout_failure([^[:alnum:]_]|$)/) bad = 1
+  }
+  END { exit !bad }
+' "$f" && fail "retry.when includes stuck_or_timeout_failure"
 awk '
   /^default:/ { active = 1; next }
   /^[^[:space:]#]/ { active = 0 }
