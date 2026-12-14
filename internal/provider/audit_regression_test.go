@@ -201,6 +201,7 @@ func TestConfigApplyRequiresAcknowledgement(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
 			w.Header().Set("ETag", `"dep_1.6"`)
+			_, _ = w.Write([]byte(`{"config_generation":6}`))
 			return
 		}
 		_, _ = w.Write([]byte(`{"applied":false,"config_version":7}`))
