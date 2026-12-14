@@ -1668,6 +1668,7 @@ func TestKeyMintRetriesCredentialRecoveryOnRefresh(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
 		terminal        int
+		forbidden       bool
 		disable         bool
 		deferredDisable bool
 	}{
@@ -1675,7 +1676,7 @@ func TestKeyMintRetriesCredentialRecoveryOnRefresh(t *testing.T) {
 		{name: "refresh clears disable intent while credential recovery stays pending", deferredDisable: true},
 		{name: "expired receipt clears pending", terminal: http.StatusNotFound},
 		{name: "gone receipt clears pending", terminal: http.StatusGone},
-		{name: "forbidden receipt clears pending", terminal: http.StatusForbidden},
+		{name: "forbidden receipt preserves pending with permission guidance", forbidden: true},
 		{name: "successful disable preserves pending", disable: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1714,11 +1715,19 @@ func TestKeyMintRetriesCredentialRecoveryOnRefresh(t *testing.T) {
 					lookups++
 					switch {
 					case lookups == 1:
-						status = http.StatusServiceUnavailable
+						if tc.forbidden {
+							status = http.StatusForbidden
+						} else {
+							status = http.StatusServiceUnavailable
+						}
 					case tc.terminal != 0:
 						status = tc.terminal
 					case lookups == 2:
-						status = http.StatusServiceUnavailable
+						if tc.forbidden {
+							status = http.StatusForbidden
+						} else {
+							status = http.StatusServiceUnavailable
+						}
 					default:
 						body = `{"idempotency_key":"` + action + `","state":"applied","status":201,"response":{"id":"vk_1","token":"signed"}}`
 					}
@@ -1742,7 +1751,14 @@ func TestKeyMintRetriesCredentialRecoveryOnRefresh(t *testing.T) {
 			created := resource.CreateResponse{State: tfsdk.State{Schema: keySchema}}
 			initializePrivate(&created.Private)
 			r.Create(ctx, resource.CreateRequest{Plan: plan}, &created)
-			assertDiagnostic(t, created.Diagnostics, "Incomplete virtual key create response")
+			if tc.forbidden {
+				assertDiagnostic(t, created.Diagnostics, "Virtual key receipt permission required")
+				if !strings.Contains(created.Diagnostics.Errors()[0].Detail(), "get_operations_key") {
+					t.Fatalf("expected get_operations_key guidance on create, got %v", created.Diagnostics)
+				}
+			} else {
+				assertDiagnostic(t, created.Diagnostics, "Incomplete virtual key create response")
+			}
 			if diags := created.State.Get(ctx, &model); diags.HasError() || model.ID.ValueString() != "vk_1" || !model.Token.IsNull() ||
 				model.Enabled.ValueBool() == tc.disable || posts != 2 || lookups != 1 {
 				t.Fatalf("unexpected create result (POSTs=%d, lookups=%d): %v", posts, lookups, diags)
@@ -1785,6 +1801,9 @@ func TestKeyMintRetriesCredentialRecoveryOnRefresh(t *testing.T) {
 					if warnings[i].Summary() != want {
 						t.Fatalf("expected warning %q, got %v", want, warnings[i])
 					}
+					if want == "Virtual key receipt permission required" && !strings.Contains(warnings[i].Detail(), "get_operations_key") {
+						t.Fatalf("expected get_operations_key detail in warning, got %v", warnings[i])
+					}
 				}
 				if diags := response.State.Get(ctx, &model); diags.HasError() || model.ID.ValueString() != "vk_1" {
 					t.Fatalf("refresh lost the verified key: %v", diags)
@@ -1799,6 +1818,9 @@ func TestKeyMintRetriesCredentialRecoveryOnRefresh(t *testing.T) {
 				}
 			} else {
 				wantWarnings := []string{"Virtual key receipt temporarily unavailable"}
+				if tc.forbidden {
+					wantWarnings = []string{"Virtual key receipt permission required"}
+				}
 				if tc.deferredDisable {
 					wantWarnings = []string{"Recovered virtual key is still enabled", "Virtual key receipt temporarily unavailable"}
 				}
