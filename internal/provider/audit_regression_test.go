@@ -210,7 +210,7 @@ func TestConfigApplyRequiresAcknowledgement(t *testing.T) {
 	var r configResource
 	r.client = newAdminClient(server.URL, "token", server.Client())
 	var diagnostics diag.Diagnostics
-	if _, _, ok := r.apply(context.Background(), `{"config":{}}`, "", &diagnostics); ok {
+	if _, _, ok := r.apply(context.Background(), `{"config":{}}`, "", true, &diagnostics); ok {
 		t.Fatal("unacknowledged apply succeeded")
 	}
 	assertDiagnostic(t, diagnostics, "Config was not applied")

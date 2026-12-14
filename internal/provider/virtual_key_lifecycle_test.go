@@ -2111,3 +2111,69 @@ func TestKeyCreateOnlyReplacementModifiers(t *testing.T) {
 		})
 	}
 }
+
+func TestKeyMintForbiddenReceiptReportedWhenKeyReadbackFails(t *testing.T) {
+	ctx := context.Background()
+	var action string
+	var posts int
+	transport := mutationTestTransport(func(req *http.Request) (*http.Response, error) {
+		status, body := http.StatusOK, "{}"
+		switch req.Method + " " + req.URL.Path {
+		case "POST " + adminPrefix + "/keys":
+			posts++
+			if posts == 1 {
+				action = req.Header.Get("Idempotency-Key")
+				status, body = http.StatusCreated, `{"id":"vk_1"}`
+			} else {
+				status = http.StatusServiceUnavailable
+			}
+		case "GET " + adminPrefix + "/operations/" + action:
+			status = http.StatusForbidden
+		case "GET " + adminPrefix + "/keys/vk_1":
+			status = http.StatusServiceUnavailable
+		default:
+			t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+			status = http.StatusBadRequest
+		}
+		return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	r := virtualKeyResource{managedResource: managedResource{client: newAdminClient("http://gateway.example", "token", &http.Client{Transport: transport})}}
+	schema := keySchema(t).Schema
+	plan := tfsdk.Plan{Schema: schema}
+	model := unknownKeyPlan()
+	if diags := plan.Set(ctx, &model); diags.HasError() {
+		t.Fatal(diags)
+	}
+	created := resource.CreateResponse{State: tfsdk.State{Schema: schema}}
+	initializePrivate(&created.Private)
+	r.Create(ctx, resource.CreateRequest{Plan: plan}, &created)
+	assertDiagnostic(t, created.Diagnostics, "Incomplete virtual key create response")
+	assertDiagnostic(t, created.Diagnostics, "Virtual key receipt permission required")
+	var foundCreateGuidance bool
+	for _, d := range created.Diagnostics.Errors() {
+		if d.Summary() == "Virtual key receipt permission required" && strings.Contains(d.Detail(), "get_operations_key") {
+			foundCreateGuidance = true
+		}
+	}
+	if !foundCreateGuidance {
+		t.Fatalf("create diagnostics omitted get_operations_key guidance: %v", created.Diagnostics)
+	}
+	raw, diags := created.Private.GetKey(ctx, keyPendingMintState)
+	if diags.HasError() || len(raw) == 0 {
+		t.Fatalf("create dropped pending recovery state: %v", diags)
+	}
+
+	refreshed := resource.ReadResponse{State: created.State, Private: created.Private}
+	r.Read(ctx, resource.ReadRequest{State: created.State, Private: created.Private}, &refreshed)
+	assertDiagnostic(t, refreshed.Diagnostics, "Failed to read virtual key")
+	assertDiagnostic(t, refreshed.Diagnostics, "Virtual key receipt permission required")
+	var foundReadGuidance bool
+	for _, d := range refreshed.Diagnostics.Errors() {
+		if d.Summary() == "Virtual key receipt permission required" && strings.Contains(d.Detail(), "get_operations_key") {
+			foundReadGuidance = true
+		}
+	}
+	if !foundReadGuidance {
+		t.Fatalf("read diagnostics omitted get_operations_key guidance: %v", refreshed.Diagnostics)
+	}
+}

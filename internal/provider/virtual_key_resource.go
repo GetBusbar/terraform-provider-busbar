@@ -441,7 +441,7 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 
 	// Fold the metadata into state, then stamp the once-shown credentials.
 	receiptForbidden := errors.Is(mintErr, errMintReceiptForbidden)
-	if mintErr == nil || receiptForbidden {
+	if mintErr == nil || (receiptForbidden && view.hasKeyMetadata()) {
 		applyKeyView(&plan, view, resp.Diagnostics.AddError)
 	} else {
 		plan.ID = types.StringValue(view.ID)
@@ -570,6 +570,11 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 		}
 		id = minted.ID
 	}
+	issue := state.Issue.ValueString()
+	missingCredential := func() bool {
+		return state.Token.ValueString() == "" ||
+			(issue != "" && (state.IssuedPublicID.ValueString() == "" || state.IssuedSecret.ValueString() == ""))
+	}
 	view, err := r.readKey(ctx, id)
 	recovering := minted != nil || len(raw) != 0
 	if err == nil && keyDeleted(view) {
@@ -579,6 +584,11 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 	}
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to read virtual key", err.Error())
+		if recovering && minted == nil && pending.ActionID != "" && missingCredential() {
+			if _, _, receiptErr := r.resolveMint(ctx, pending.ActionID); errors.Is(receiptErr, errMintReceiptForbidden) {
+				resp.Diagnostics.AddError("Virtual key receipt permission required", receiptErr.Error())
+			}
+		}
 		return
 	}
 	if view.State == "revoked" {
@@ -604,11 +614,6 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 			clearPending()
 		}
 		return
-	}
-	issue := state.Issue.ValueString()
-	missingCredential := func() bool {
-		return state.Token.ValueString() == "" ||
-			(issue != "" && (state.IssuedPublicID.ValueString() == "" || state.IssuedSecret.ValueString() == ""))
 	}
 	restoreCredentials := func(token *string, issued []issuedCredential) {
 		if state.Token.ValueString() == "" && token != nil && *token != "" {
@@ -914,7 +919,10 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 			pending.KeyID = finished.ID
 			saved = pending
 		}
-		if err == nil && errors.Is(lookupErr, errMintReceiptForbidden) && !hasCredential(finished) {
+		if errors.Is(lookupErr, errMintReceiptForbidden) && !hasCredential(finished) {
+			if err != nil {
+				return finished, saved, errors.Join(err, lookupErr)
+			}
 			return finished, saved, lookupErr
 		}
 		return finished, saved, err

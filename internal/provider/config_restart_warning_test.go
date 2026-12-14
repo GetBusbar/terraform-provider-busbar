@@ -39,7 +39,7 @@ func TestConfigApplyRestartWarning(t *testing.T) {
 			r := &configResource{}
 			r.client = newAdminClient(server.URL, "token", server.Client())
 			var diagnostics diag.Diagnostics
-			version, _, ok := r.apply(context.Background(), `{"config":{}}`, "", &diagnostics)
+			version, _, ok := r.apply(context.Background(), `{"config":{}}`, "", true, &diagnostics)
 			if !ok || diagnostics.HasError() || version.ValueInt64() != 42 {
 				t.Fatalf("apply should succeed and retain version 42: ok=%v version=%v diagnostics=%v", ok, version, diagnostics)
 			}
