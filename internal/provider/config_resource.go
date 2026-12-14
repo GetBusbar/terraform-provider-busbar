@@ -33,7 +33,7 @@ const (
 
 // configResource is a GitOps singleton: it owns the running config document and
 // applies it wholesale. POST /api/v1/admin/config/apply installs the document and
-// bumps config_version; GET /config surfaces the current version. The apply body
+// bumps the config generation; GET /config surfaces that generation. The apply body
 // is the full config document ({config, providers}) that busbar boots from — too
 // broad to model as typed attributes, so the operator supplies it as a JSON
 // string and this resource tracks the resulting config_version.
@@ -41,8 +41,7 @@ const (
 // Apply semantics: Create == apply, Update == re-apply. Because busbar has no
 // "unapply", Delete is a documented no-op: it drops the resource from Terraform
 // state without mutating the gateway (the running config stays live until the
-// next apply/reload/restart). config_version is process-local and resets to 0 on
-// a gateway restart.
+// next apply/reload/restart).
 type configResource struct {
 	managedResource
 }
@@ -62,14 +61,14 @@ type configModel struct {
 // applyConfigView is the POST /config/apply response (busbar ConfigApplyView).
 type applyConfigView struct {
 	Applied       *bool    `json:"applied"`
-	ConfigVersion *int64   `json:"config_version"`
+	ConfigVersion *uint64  `json:"config_version"`
 	Note          string   `json:"note"`
 	ReloadToApply []string `json:"reload_to_apply"`
 }
 
-// effectiveConfigView is the GET /config response; config_generation is the live
-// monotonic revision (version is the static config schema version in 1.6+, retained
-// as a fallback for 1.5.x gateways that omit config_generation).
+// Busbar 1.6.0 GET /config emits the static schema version (1) alongside
+// config_generation, the live generation returned as config_version by
+// POST /config/apply. Older gateways that omit config_generation use version.
 type effectiveConfigView struct {
 	ConfigGeneration *uint64 `json:"config_generation"`
 	Version          *uint64 `json:"version"`
@@ -103,7 +102,7 @@ func (r *configResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 			},
 			"config_version": schema.Int64Attribute{
 				Computed:    true,
-				Description: "The monotonic config version after the last apply. Process-local; resets to 0 on gateway restart.",
+				Description: "The gateway's monotonic config generation. Apply returns it as config_version. Refresh reads config_generation and falls back to version only when older gateways omit config_generation.",
 			},
 		},
 	}
@@ -171,7 +170,12 @@ func (r *configResource) apply(ctx context.Context, document, etag string, diags
 	if len(view.ReloadToApply) > 0 {
 		diags.AddWarning("Gateway restart required", "The configuration was applied, but affected plane sections require a gateway restart before they can serve traffic. Persist the configuration in config.yaml before restarting, because full config applies are live-only.")
 	}
-	return *view.ConfigVersion, acknowledged, true
+	version, ok := signedInt64(*view.ConfigVersion)
+	if !ok {
+		diags.AddError("Invalid config apply generation", "The config_version returned by the gateway exceeds the Terraform integer range.")
+		return 0, "", false
+	}
+	return version, acknowledged, true
 }
 
 func (r *configResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {

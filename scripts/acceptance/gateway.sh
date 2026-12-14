@@ -16,24 +16,43 @@ mkdir -p "$state_dir/plugins"
 
 case "$mode" in
   build)
-    python3 - "$source_dir" "$script_dir/gate.rs" <<'PY'
-import json
-import pathlib
-import sys
-import tomllib
-
-source, fixture = map(pathlib.Path, sys.argv[1:])
-manifest = source / "crates/busbar-contract/Cargo.toml"
-if not manifest.is_file() or not (source / "dist/default/Cargo.toml").is_file():
-    sys.exit("acceptance fixture requires the current busbar-contract SDK and default distribution")
-text = manifest.read_text()
-existing = [entry for entry in tomllib.loads(text).get("example", []) if entry["name"] == "tfacc_gate"]
-if existing:
-    if existing != [{"name": "tfacc_gate", "path": str(fixture), "crate-type": ["cdylib"]}]:
-        sys.exit("conflicting tfacc_gate example in upstream checkout")
-else:
-    manifest.write_text(text + '\n[[example]]\nname = "tfacc_gate"\npath = ' + json.dumps(str(fixture)) + '\ncrate-type = ["cdylib"]\n')
-PY
+    os=$(uname -s)
+    case "$os" in
+      Darwin) library_ext=dylib ;;
+      Linux) library_ext=so ;;
+      *) printf 'unsupported OS for acceptance fixture build: %s\n' "$os" >&2; exit 1 ;;
+    esac
+    manifest="$source_dir/crates/busbar-contract/Cargo.toml"
+    if [[ ! -f "$manifest" || ! -f "$source_dir/dist/default/Cargo.toml" ]]; then
+      echo 'acceptance fixture requires the current busbar-contract SDK and default distribution' >&2
+      exit 1
+    fi
+    fixture_path=$(jq -n --arg path "$script_dir/gate.rs" '$path')
+    # Reuse only the exact stanza this script installs. Other references to
+    # tfacc_gate may define a conflicting target in the disposable checkout.
+    if grep -Fq tfacc_gate "$manifest"; then
+      if ! FIXTURE_PATH="path = $fixture_path" awk '
+        /tfacc_gate/ {
+          if (++matches != 1 || previous != "[[example]]" || $0 != "name = \"tfacc_gate\"")
+            exit 1
+          if ((getline) != 1 || $0 != ENVIRON["FIXTURE_PATH"] ||
+              (getline) != 1 || $0 != "crate-type = [\"cdylib\"]")
+            exit 1
+          while ((getline) > 0) {
+            if ($0 ~ /^[[:space:]]*\[/) break
+            if ($0 !~ /^[[:space:]]*(#|$)/) exit 1
+          }
+        }
+        { previous = $0 }
+        END { if (matches != 1) exit 1 }
+      ' "$manifest"; then
+        echo 'conflicting tfacc_gate example in upstream checkout' >&2
+        exit 1
+      fi
+    else
+      printf '\n[[example]]\nname = "tfacc_gate"\npath = %s\ncrate-type = ["cdylib"]\n' \
+        "$fixture_path" >> "$manifest"
+    fi
     (
       cd "$source_dir"
       cargo build --locked --release --target-dir "$target_dir" \
@@ -49,7 +68,7 @@ PY
         --manifest-path dist/default/Cargo.toml --target-dir "$target_dir" --bin busbar
       cargo build --locked --release --target-dir "$target_dir" \
         -p busbar-contract --example tfacc_gate
-      library="$target_dir/release/examples/libtfacc_gate.so"
+      library="$target_dir/release/examples/libtfacc_gate.$library_ext"
       test -s "$library"
       BUSBAR_SIGN_KEY="$private" "$pack" pack --lib "$library" \
         --name "$module" --alias "$module" --kind hook \
@@ -64,36 +83,27 @@ PY
     "$gateway" --generate-signing-key > "$state_dir/signing.key"
     # JSON is also YAML; the config acceptance test reuses this exact boot
     # document so applying it cannot erase plugin loading or admin identity.
-    python3 - "$state_dir" "$module" <<'PYCONFIG'
-import json
-import pathlib
-import sys
-state = pathlib.Path(sys.argv[1])
-catalog = {"anthropic": {"protocol": "anthropic", "base_url": "https://api.anthropic.com"}}
-(state / "providers.json").write_text(json.dumps(catalog, indent=2) + "\n")
-config = {
-    "providers_file": str(state / "providers.json"),
-    "listen": "127.0.0.1:8080",
-    "admin_listen": "127.0.0.1:8081",
-    "admin_require_mtls": False,
-    "store": {"module": "memory"},
-    "plugins": {"enabled": True, "dir": str(state / "plugins")},
-    "identity-providers": {
-        "admin-tokens": {"module": "admin-tokens", "token": {"env": "BUSBAR_ADMIN_TOKEN"}},
-    },
-    "auth": {
-        "chain": ["keys"],
-        "signing_key": {"file": str(state / "signing.key")},
-        "admin_auth": ["admin-tokens"],
-    },
-    "providers": {"anthropic": {"api_key": {"env": "ANTHROPIC_API_KEY"}}},
-    "models": {"test-model": {"provider": "anthropic", "max_concurrent": 1}},
-    "hooks": {
-        "tfacc-fixture-proof": {"kind": "gate", "module": sys.argv[2], "settings": {"threshold": 0.5}},
-    },
-}
-(state / "config.yaml").write_text(json.dumps(config, indent=2) + "\n")
-PYCONFIG
+    jq -n '{anthropic: {protocol: "anthropic", base_url: "https://api.anthropic.com"}}' \
+      > "$state_dir/providers.json"
+    jq -n --arg state "$state_dir" --arg module "$module" '{
+      providers_file: ($state + "/providers.json"),
+      listen: "127.0.0.1:8080",
+      admin_listen: "127.0.0.1:8081",
+      admin_require_mtls: false,
+      store: {module: "memory"},
+      plugins: {enabled: true, dir: ($state + "/plugins")},
+      "identity-providers": {
+        "admin-tokens": {module: "admin-tokens", token: {env: "BUSBAR_ADMIN_TOKEN"}}
+      },
+      auth: {
+        chain: ["keys"],
+        signing_key: {file: ($state + "/signing.key")},
+        admin_auth: ["admin-tokens"]
+      },
+      providers: {anthropic: {api_key: {env: "ANTHROPIC_API_KEY"}}},
+      models: {"test-model": {provider: "anthropic", max_concurrent: 1}},
+      hooks: {"tfacc-fixture-proof": {kind: "gate", module: $module, settings: {threshold: 0.5}}}
+    }' > "$state_dir/config.yaml"
     # Per-run admin credential, generated here and never committed.
     if command -v openssl >/dev/null 2>&1; then
       admin_token=$(openssl rand -hex 32)
@@ -124,7 +134,7 @@ PYCONFIG
     echo "$pid" > "$state_dir/pid"
     ready=false
     for _ in $(seq 1 30); do
-      if curl -fsS --max-time 2 http://localhost:8081/api/v1/admin/hooks/tfacc-fixture-proof \
+      if curl -fsS --noproxy '*' --max-time 2 http://127.0.0.1:8081/api/v1/admin/hooks/tfacc-fixture-proof \
         -H "$admin_header" > "$state_dir/hook.json"; then
         ready=true; break
       fi
@@ -135,22 +145,20 @@ PYCONFIG
       cat "$state_dir/busbar.log" >&2
       exit 1
     fi
-    curl -fsS --max-time 10 http://localhost:8081/api/v1/admin/hooks/tfacc-fixture-proof/health \
+    curl -fsS --noproxy '*' --max-time 10 http://127.0.0.1:8081/api/v1/admin/hooks/tfacc-fixture-proof/health \
       -H "$admin_header" > "$state_dir/hook-health.json"
-    python3 - "$state_dir/hook.json" "$state_dir/hook-health.json" "$module" <<'PY'
-import json
-import sys
-with open(sys.argv[1]) as stream:
-    hook = json.load(stream)
-with open(sys.argv[2]) as stream:
-    health = json.load(stream)
-if hook.get("kind") != "gate" or hook.get("transport", {}).get("target") != sys.argv[3]:
-    sys.exit("gateway did not expose the expected gate definition")
-if (health.get("reachable") is not True
-        or health.get("transport", {}).get("kind") != "plugin"
-        or health.get("transport", {}).get("target") != sys.argv[3]):
-    sys.exit("gateway did not resolve the signed gate fixture to a loaded plugin")
-PY
+    if ! jq -e -s --arg module "$module" \
+      'length == 1 and (.[0] | .kind == "gate" and .transport.target == $module)' \
+      "$state_dir/hook.json" > /dev/null; then
+      echo 'gateway did not expose the expected gate definition' >&2
+      exit 1
+    fi
+    if ! jq -e -s --arg module "$module" \
+      'length == 1 and (.[0] | .reachable == true and .transport.kind == "plugin" and .transport.target == $module)' \
+      "$state_dir/hook-health.json" > /dev/null; then
+      echo 'gateway did not resolve the signed gate fixture to a loaded plugin' >&2
+      exit 1
+    fi
     if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
       echo "::add-mask::$admin_token"
     fi

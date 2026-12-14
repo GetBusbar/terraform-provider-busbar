@@ -163,6 +163,37 @@ func TestConfigCreateReconcilesAcknowledgedApply(t *testing.T) {
 	}
 }
 
+func TestConfigApplyRejectsGenerationOutsideTerraformRange(t *testing.T) {
+	for _, value := range []string{"-1", "9223372036854775808"} {
+		t.Run(value, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.Method != http.MethodPost || req.URL.Path != adminPrefix+"/config/apply" {
+					t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				_, _ = io.WriteString(w, `{"applied":true,"config_version":`+value+`}`)
+			}))
+			defer server.Close()
+
+			ctx := context.Background()
+			var r configResource
+			r.client = newAdminClient(server.URL, "token", server.Client())
+			plan := configPlan(t, &r)
+			response := resource.CreateResponse{State: tfsdk.State{Schema: plan.Schema}}
+			r.Create(ctx, resource.CreateRequest{Plan: plan}, &response)
+			want := "Invalid config apply generation"
+			if value == "-1" {
+				want = "Config apply acknowledged but readback could not confirm it"
+			}
+			assertDiagnostic(t, response.Diagnostics, want)
+			if !response.State.Raw.IsNull() {
+				t.Fatal("invalid apply generation entered Terraform state")
+			}
+		})
+	}
+}
+
 func TestConfigReadPrefersConfigGenerationOverSchemaVersion(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -212,6 +243,76 @@ func TestConfigReadPrefersConfigGenerationOverSchemaVersion(t *testing.T) {
 			}
 			if got.ConfigVersion.ValueInt64() != tc.want {
 				t.Fatalf("config_version = %d, want %d", got.ConfigVersion.ValueInt64(), tc.want)
+			}
+		})
+	}
+}
+
+func TestConfigApplyThenRefreshPreservesGeneration(t *testing.T) {
+	for _, operation := range []string{"create", "update"} {
+		t.Run(operation, func(t *testing.T) {
+			var posts, reads atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				switch req.Method + " " + req.URL.Path {
+				case "POST " + adminPrefix + "/config/apply":
+					posts.Add(1)
+					w.Header().Set("ETag", hookGeneration8)
+					_, _ = io.WriteString(w, `{"applied":true,"config_version":42}`)
+				case "GET " + adminPrefix + "/config":
+					reads.Add(1)
+					if posts.Load() != 1 {
+						t.Error("refresh ran before the apply")
+					}
+					w.Header().Set("ETag", hookGeneration8)
+					_, _ = io.WriteString(w, `{"version":1,"config_generation":42}`)
+				default:
+					t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer server.Close()
+
+			ctx := context.Background()
+			var r configResource
+			r.client = newAdminClient(server.URL, "token", server.Client())
+			plan := configPlan(t, &r)
+			created := resource.CreateResponse{State: tfsdk.State{Schema: plan.Schema}}
+			initializePrivate(&created.Private)
+			applied := created.State
+			if operation == "create" {
+				r.Create(ctx, resource.CreateRequest{Plan: plan}, &created)
+				assertDiagnostic(t, created.Diagnostics, "")
+				applied = created.State
+			} else {
+				if diags := applied.Set(ctx, &configModel{
+					ID: types.StringValue(configSingletonID), Document: types.StringValue(`{"config":{}}`),
+					ConfigVersion: types.Int64Value(41),
+				}); diags.HasError() {
+					t.Fatal(diags)
+				}
+				if diags := created.Private.SetKey(ctx, configETagState, encodeETag(hookGeneration7)); diags.HasError() {
+					t.Fatal(diags)
+				}
+				updated := resource.UpdateResponse{State: applied, Private: created.Private}
+				r.Update(ctx, resource.UpdateRequest{Plan: plan, State: applied, Private: created.Private}, &updated)
+				assertDiagnostic(t, updated.Diagnostics, "")
+				applied = updated.State
+			}
+
+			assertGeneration := func(stage string, state tfsdk.State) {
+				t.Helper()
+				var model configModel
+				if diags := state.Get(ctx, &model); diags.HasError() || !model.ConfigVersion.Equal(types.Int64Value(42)) {
+					t.Fatalf("%s config_version = %v, want 42: %v", stage, model.ConfigVersion, diags)
+				}
+			}
+			assertGeneration("applied", applied)
+			refreshed := resource.ReadResponse{State: applied, Private: created.Private}
+			r.Read(ctx, resource.ReadRequest{State: applied, Private: created.Private}, &refreshed)
+			assertDiagnostic(t, refreshed.Diagnostics, "")
+			assertGeneration("refreshed", refreshed.State)
+			if posts.Load() != 1 || reads.Load() != 1 {
+				t.Fatalf("got %d applies and %d refreshes", posts.Load(), reads.Load())
 			}
 		})
 	}

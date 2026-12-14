@@ -19,7 +19,12 @@ printf '%s|%s\n' "$*" "${BUSBAR_RELEASE_PUBKEY:-}" >> "$CALLS"
 case " $* " in
   *' tfacc_gate '*)
     if [ -z "${OMIT_LIBRARY:-}" ]; then
-      printf fixture > "$CARGO_TARGET_DIR/release/examples/libtfacc_gate.so"
+      case "$(uname -s)" in
+        Darwin) extension=dylib ;;
+        Linux) extension=so ;;
+        *) exit 2 ;;
+      esac
+      printf fixture > "$CARGO_TARGET_DIR/release/examples/libtfacc_gate.$extension"
     fi;;
 esac
 "#;
@@ -46,6 +51,9 @@ case "$1" in
   *)
     [ "${BUSBAR_SIGN_KEY:-}" = "@PRIVATE@" ] || exit 1
     [ "$(arg_after --kind "$@")" = "hook" ] || exit 1
+    library=$(arg_after --lib "$@")
+    [ -s "$library" ] || exit 1
+    printf '%s\n' "$library" > "$CARGO_TARGET_DIR/packed-library"
     for a in "$@"; do [ "$a" != "--allow-unsigned" ] || exit 1; done
     printf 'signed fixture' > "$(arg_after --out "$@")"
     ;;
@@ -64,19 +72,21 @@ exec sleep 120
 
 const FAKE_CURL: &str = r#"#!/bin/sh
 set -eu
-limit= header= url=
+limit= header= url= bypass=
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -fsS) shift ;;
     --max-time) limit=$2; shift 2 ;;
+    --noproxy) [ -z "$bypass" ] && [ "$2" = '*' ] || exit 22; bypass=$2; shift 2 ;;
     -H) [ -z "$header" ] || exit 22; header=$2; shift 2 ;;
     http://*) [ -z "$url" ] || exit 22; url=$1; shift ;;
     *) exit 22 ;;
   esac
 done
+[ "$bypass" = '*' ] || exit 22
 case "$url" in
-  http://localhost:8081/api/v1/admin/hooks/tfacc-fixture-proof) document=$DEFINITION_FILE ;;
-  http://localhost:8081/api/v1/admin/hooks/tfacc-fixture-proof/health) document=$HEALTH_FILE ;;
+  http://127.0.0.1:8081/api/v1/admin/hooks/tfacc-fixture-proof) document=$DEFINITION_FILE ;;
+  http://127.0.0.1:8081/api/v1/admin/hooks/tfacc-fixture-proof/health) document=$HEALTH_FILE ;;
   *) exit 22 ;;
 esac
 [ -n "$limit" ] && [ "$limit" -gt 0 ] || exit 22
@@ -170,6 +180,7 @@ impl Fixture {
         };
         set("CARGO_TARGET_DIR", &target);
         set("RUNNER_TEMP", &root);
+        set("TMPDIR", &root);
         set("GITHUB_ENV", &root.join("env"));
         set("CALLS", &root.join("calls"));
         set("CHILD_PID_FILE", &root.join("child-pid"));
@@ -200,6 +211,7 @@ impl Fixture {
         Command::new("bash")
             .arg(acceptance().join(script))
             .args(args)
+            .env_remove("RUNNER_TEMP")
             .envs(&self.env)
             .stdin(Stdio::null())
             .output()
@@ -278,6 +290,38 @@ fn build_signs_fixture_for_same_keyed_default_distribution() {
     assert!(f.gateway("build").status.success());
     let manifest = fs::read_to_string(&f.manifest).unwrap();
     assert_eq!(manifest.matches("name = \"tfacc_gate\"").count(), 1);
+}
+
+#[test]
+fn build_packs_the_platform_shared_library() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for (os, extension) in [("Darwin", "dylib"), ("Linux", "so"), ("FreeBSD", "")] {
+        let f = Fixture::new(os);
+        executable(
+            &f.bin.join("uname"),
+            &format!("#!/bin/sh\n[ \"$*\" = '-s' ] || exit 2\nprintf '%s\\n' '{os}'\n"),
+        );
+        let result = f.gateway("build");
+        if extension.is_empty() {
+            assert!(!result.status.success());
+            assert!(
+                stderr(&result).contains("unsupported OS for acceptance fixture build: FreeBSD")
+            );
+            assert!(!f.root.join("calls").exists());
+            continue;
+        }
+
+        assert!(result.status.success(), "{}", stderr(&result));
+        let target = f.root.join("target");
+        let library = target.join(format!("release/examples/libtfacc_gate.{extension}"));
+        assert!(library.is_file());
+        assert_eq!(
+            fs::read_to_string(target.join("packed-library"))
+                .unwrap()
+                .trim_end(),
+            library.to_str().unwrap()
+        );
+    }
 }
 
 #[test]
@@ -488,17 +532,36 @@ fn runner_rejects_skips_missing_module_and_failed_tests() {
         ("--- PASS: TestAccOther (0.1s)", 0, false),
         (suite, 1, false),
     ];
-    for (output, code, expect_ok) in cases {
+    let cases = cases
+        .into_iter()
+        .map(|(output, code, expect_ok)| (output, code, expect_ok, true))
+        .chain([(suite, 0, true, false)]);
+    for (output, code, expect_ok, runner_temp_set) in cases {
         executable(
             &f.bin.join("go"),
             &format!(
-                "#!/bin/sh\n[ \"$*\" = 'test ./internal/provider/ -run TestAcc -v -timeout 30m' ] || exit 2\ncat <<'EOF'\n{}\nEOF\nexit {}\n",
+                "#!/bin/sh\n[ \"$*\" = 'test ./internal/provider/ -run TestAcc -count=1 -v -timeout 30m' ] || exit 2\ncat <<'EOF'\n{}\nEOF\nexit {}\n",
                 output, code
             ),
         );
+        if !runner_temp_set {
+            f.env.remove("RUNNER_TEMP");
+        }
         let result = f.run("test.sh", &[]);
-        assert_eq!(result.status.success(), expect_ok, "{}", output);
+        assert_eq!(
+            result.status.success(),
+            expect_ok,
+            "{output}, RUNNER_TEMP set: {runner_temp_set}, stderr: {}",
+            stderr(&result)
+        );
     }
+    assert!(fs::read_dir(&f.root).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("busbar-acceptance.")
+    }));
     f.env.remove("BUSBAR_TEST_HOOK_MODULE");
     assert!(!f.run("test.sh", &[]).status.success());
 }

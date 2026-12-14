@@ -29,4 +29,4 @@ test:
 #   BUSBAR_ENDPOINT=... BUSBAR_ADMIN_TOKEN=... BUSBAR_TEST_CONFIG_FILE=... \
 #     BUSBAR_TEST_HOOK_MODULE=... make testacc
 testacc:
-	TF_ACC=1 go test ./internal/provider/... -v -timeout 120m
+	TF_ACC=1 go test ./internal/provider/... -count=1 -v -timeout 120m
