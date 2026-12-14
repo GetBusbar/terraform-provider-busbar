@@ -26,11 +26,10 @@ import (
 )
 
 const (
-	virtualKeysPath            = "/keys"
-	keyETagState               = "key_etag"
-	keyPendingMintState        = "key_pending_mint"
-	keyImportedCreateOnlyState = "key_imported_create_only"
-	pendingMintPrefix          = "terraform-mint-"
+	virtualKeysPath     = "/keys"
+	keyETagState        = "key_etag"
+	keyPendingMintState = "key_pending_mint"
+	pendingMintPrefix   = "terraform-mint-"
 )
 
 var errMintReceiptNotFound = errors.New("mint receipt not found")
@@ -241,9 +240,10 @@ func (r *virtualKeyResource) Schema(_ context.Context, _ resource.SchemaRequest,
 			"expires_in": schema.StringAttribute{
 				Optional: true,
 				Description: "Token lifetime as a duration (7d, 24h, 30m, 3600s). Conflicts with expires_at. Unset with " +
-					"expires_at unset uses the gateway's default lifetime. Immutable; changing it replaces the key.",
+					"expires_at unset uses the gateway's default lifetime. Mint-only and omitted by GET /v1/keys/{id}. " +
+					"Omit after terraform import to adopt the key in place, or set it to replace and mint a new key.",
 				PlanModifiers: []planmodifier.String{
-					replaceKnownKeySetting(),
+					stringplanmodifier.RequiresReplace(),
 				},
 			},
 			"expires_at": schema.Int64Attribute{
@@ -258,9 +258,10 @@ func (r *virtualKeyResource) Schema(_ context.Context, _ resource.SchemaRequest,
 			"issue": schema.StringAttribute{
 				Optional: true,
 				Description: "Also mint an issued credential of this kind beside the token: the kind an admitted auth plugin " +
-					"declares (sigv4 for AWS-style SigV4 credentials). Returned once at creation. Immutable; changing it replaces the key.",
+					"declares (sigv4 for AWS-style SigV4 credentials). Mint-only and omitted by GET /v1/keys/{id}. " +
+					"Omit after terraform import to adopt the key in place, or set it to replace and mint a new key.",
 				PlanModifiers: []planmodifier.String{
-					replaceKnownKeySetting(),
+					stringplanmodifier.RequiresReplace(),
 				},
 			},
 			"enabled": schema.BoolAttribute{
@@ -479,21 +480,6 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 	}
 }
 
-func replaceKnownKeySetting() planmodifier.String {
-	return stringplanmodifier.RequiresReplaceIf(
-		func(ctx context.Context, req planmodifier.StringRequest, resp *stringplanmodifier.RequiresReplaceIfFuncResponse) {
-			raw, diags := req.Private.GetKey(ctx, keyImportedCreateOnlyState)
-			resp.Diagnostics.Append(diags...)
-			if resp.Diagnostics.HasError() {
-				return
-			}
-			resp.RequiresReplace = !req.StateValue.IsNull() || len(raw) == 0
-		},
-		"Changing this value requires replacement unless it was unrecorded during import.",
-		"Changing this value requires replacement unless it was unrecorded during import.",
-	)
-}
-
 func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
 	var state virtualKeyModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
@@ -639,6 +625,11 @@ func (r *virtualKeyResource) Update(ctx context.Context, req resource.UpdateRequ
 		return
 	}
 
+	if !plan.ExpiresIn.Equal(state.ExpiresIn) || !plan.Issue.Equal(state.Issue) {
+		resp.Diagnostics.AddError("Mint-only virtual key settings require replacement", "Create a replacement plan to change expires_in or issue.")
+		return
+	}
+
 	// Only group and enabled change in place; everything else replaces the key.
 	var body updateKeyReq
 	if !plan.Group.IsUnknown() && !plan.Group.Equal(state.Group) {
@@ -699,9 +690,6 @@ func (r *virtualKeyResource) Update(ctx context.Context, req resource.UpdateRequ
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 	if resp.Private != nil {
 		resp.Diagnostics.Append(resp.Private.SetKey(ctx, keyETagState, encodeETag(view.ETag))...)
-		if !resp.Diagnostics.HasError() {
-			resp.Diagnostics.Append(resp.Private.SetKey(ctx, keyImportedCreateOnlyState, nil)...)
-		}
 	}
 }
 
@@ -871,11 +859,10 @@ func (r *virtualKeyResource) resolveMint(ctx context.Context, action string) (*k
 			}
 		}
 	}
-	if err == nil && (response.StatusCode == http.StatusNotFound || response.StatusCode == http.StatusGone) {
+	if response != nil && (response.StatusCode == http.StatusNotFound || response.StatusCode == http.StatusGone) {
 		return nil, true, fmt.Errorf("%w for operation %s; verify the mint outcome on the gateway", errMintReceiptNotFound, action)
 	}
-	terminal := response != nil && (response.StatusCode == http.StatusNotFound ||
-		response.StatusCode == http.StatusGone || response.StatusCode == http.StatusForbidden)
+	terminal := response != nil && response.StatusCode == http.StatusForbidden
 	return nil, terminal, fmt.Errorf("mint outcome could not be confirmed for operation %s; check /operations/%s and reconcile the pending mint before removing it from Terraform state", action, action)
 }
 
@@ -982,8 +969,12 @@ func (r *virtualKeyResource) patch(ctx context.Context, id, etag string, body up
 		}
 		return view, true
 	}
+	if response.versionConflict() {
+		addError("Virtual key changed since planning", "Refresh and create a new plan before updating this key.")
+		return nil, false
+	}
 	if err != nil {
-		if response == nil || response.StatusCode == http.StatusOK {
+		if response == nil || response.StatusCode == http.StatusOK || response.StatusCode == http.StatusConflict {
 			return reconcile()
 		}
 		addError("Failed to update virtual key", err.Error())
@@ -993,11 +984,7 @@ func (r *virtualKeyResource) patch(ctx context.Context, id, etag string, body up
 		return reconcile()
 	}
 	if response.StatusCode != http.StatusOK {
-		if response.errorMessage() == "version_conflict" {
-			addError("Virtual key changed since planning", "Refresh and create a new plan before updating this key.")
-		} else {
-			addError("busbar rejected the virtual key update", fmt.Sprintf("PATCH /api/v1/admin/keys/%s returned %d: %s", id, response.StatusCode, response.errorMessage()))
-		}
+		addError("busbar rejected the virtual key update", fmt.Sprintf("PATCH /api/v1/admin/keys/%s returned %d: %s", id, response.StatusCode, response.errorMessage()))
 		return nil, false
 	}
 	view := &keyView{}
@@ -1080,11 +1067,12 @@ func (r *virtualKeyResource) Delete(ctx context.Context, req resource.DeleteRequ
 		return
 	}
 	id := state.ID.ValueString()
-	if strings.HasPrefix(id, pendingMintPrefix) {
-		minted, _, err := r.resolveMint(ctx, id)
+	action, explicitPlaceholder := strings.CutPrefix(id, "pending:")
+	if explicitPlaceholder || strings.HasPrefix(id, pendingMintPrefix) {
+		minted, _, err := r.resolveMint(ctx, action)
 		if errors.Is(err, errMintReceiptNotFound) {
-			resp.Diagnostics.AddWarning("Pending virtual key mint receipt not found",
-				fmt.Sprintf("The gateway has no receipt for operation %s. If the receipt may have expired, verify that no orphan virtual key exists on the gateway and revoke it if found.", id))
+			resp.Diagnostics.AddError("Pending virtual key mint receipt not found",
+				fmt.Sprintf("The gateway has no receipt for operation %s, so the mint outcome is unknown. Inspect live keys on the Busbar gateway (GET /v1/keys) to determine whether the mint committed. Revoke the minted key or adopt it with terraform import if found. Once you confirm the key is absent, run terraform state rm <resource address> to remove the pending placeholder.", action))
 			return
 		}
 		if err != nil {
@@ -1105,9 +1093,6 @@ func (r *virtualKeyResource) Delete(ctx context.Context, req resource.DeleteRequ
 // issued secret cannot be recovered (they are create-only), so they stay null.
 func (r *virtualKeyResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
-	if !resp.Diagnostics.HasError() {
-		resp.Diagnostics.Append(resp.Private.SetKey(ctx, keyImportedCreateOnlyState, []byte("1"))...)
-	}
 }
 
 // applyKeyView folds a keyView's metadata into the model (leaving the

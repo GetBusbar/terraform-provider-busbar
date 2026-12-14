@@ -43,5 +43,5 @@ variable "busbar_admin_token" {
 - `client_cert_pem` (String) PEM-encoded client certificate for mTLS against a cert-gated admin plane.
 - `client_key_pem` (String, Sensitive) PEM-encoded private key for client_cert_pem.
 - `endpoint` (String) Admin listener URL, e.g. https://busbar-admin.internal:8081. May also be set with the BUSBAR_ENDPOINT environment variable.
-- `insecure` (Boolean) Skip TLS certificate verification. Development only; never use against production.
+- `insecure` (Boolean) Setting insecure = true skips TLS certificate verification and permits plaintext http:// requests to non-loopback hosts, sending the admin bearer token unencrypted. Development only. Never use in production.
 - `token` (String, Sensitive) Operator admin token, sent as Authorization: Bearer (the only admin credential carrier busbar 1.6.0 accepts). May also be set with the BUSBAR_ADMIN_TOKEN environment variable.

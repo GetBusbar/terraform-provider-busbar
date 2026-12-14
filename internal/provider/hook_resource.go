@@ -346,6 +346,11 @@ func (r *hookResource) Create(ctx context.Context, req resource.CreateRequest, r
 		resp.Diagnostics.AddError("Hook registration could not be confirmed", "The POST response was lost, so ownership cannot be verified without an HTTP 201 acknowledgement. Inspect the gateway and import the hook if this apply created it.")
 		return
 	}
+	if httpResp.versionConflict() {
+		r.client.invalidateHookNames()
+		resp.Diagnostics.AddError("Hook changed since planning", "Refresh and create a new plan before registering this hook.")
+		return
+	}
 	if httpResp.StatusCode != http.StatusCreated {
 		r.client.invalidateHookNames()
 		resp.Diagnostics.AddError(
@@ -738,6 +743,10 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 		r.client.advanceHookNames(current.ETag, httpResp.ETag, plan.Name.ValueString())
 	} else {
 		r.client.invalidateHookNames()
+	}
+	if httpResp.versionConflict() {
+		resp.Diagnostics.AddError("Hook changed since planning", "Refresh and create a new plan before updating this hook.")
+		return
 	}
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to update hook", err.Error())

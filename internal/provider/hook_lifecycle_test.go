@@ -82,6 +82,7 @@ func TestHookCreateReconcilesIncompleteRegistration(t *testing.T) {
 		{"lost_post_response", "lost", hookGeneration8, observerView, false, "", "Hook registration could not be confirmed"},
 		{"acknowledged_readback_unavailable", "malformed", "", "", true, hookGeneration8, "Hook registered but readback failed"},
 		{"denied_registry_preflight", "", "", "", false, "", "Cannot create hook"},
+		{"precondition_failed", "precondition", "", "", false, "", "Hook changed since planning"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -99,6 +100,10 @@ func TestHookCreateReconcilesIncompleteRegistration(t *testing.T) {
 					posts.Add(1)
 					if req.Header.Get("If-Match") != hookGeneration7 {
 						t.Error("wrong registration generation")
+					}
+					if tc.post == "precondition" {
+						w.WriteHeader(http.StatusPreconditionFailed)
+						return
 					}
 					if tc.post == "lost" {
 						conn, _, err := w.(http.Hijacker).Hijack()
@@ -161,7 +166,7 @@ func TestHookCreateReconcilesIncompleteRegistration(t *testing.T) {
 				}
 			} else {
 				wantReadbacks := int32(1)
-				if tc.post == "valid" || tc.post == "attached" || tc.post == "lost" {
+				if tc.post == "valid" || tc.post == "attached" || tc.post == "lost" || tc.post == "precondition" {
 					wantReadbacks = 0
 				}
 				if posts.Load() != 1 || readbacks.Load() != wantReadbacks {

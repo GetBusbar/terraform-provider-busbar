@@ -37,7 +37,8 @@ func TestHookUpdateReadBeforeReplace(t *testing.T) {
 		{name: "missing_groups", getStatus: 200, getBody: `{"name":"observer","signals":[],"settings_keys":[]}`, settings: types.StringValue(`{}`), wantError: true},
 		{name: "missing_signals", getStatus: 200, getBody: `{"name":"observer","groups":[],"settings_keys":[]}`, settings: types.StringValue(`{}`), wantError: true},
 		{name: "missing_settings_keys", getStatus: 200, getBody: `{"name":"observer","groups":[],"signals":[]}`, settings: types.StringValue(`{}`), wantError: true},
-		{name: "stale_version_no_retry", getStatus: 200, etag: `"dep_0123456789abcdef0123456789abcdef.7"`, settings: types.StringValue(`{}`), putStatus: 409, wantPut: true, wantError: true},
+		{name: "stale_version_no_retry", getStatus: 200, etag: `"dep_0123456789abcdef0123456789abcdef.7"`, settings: types.StringValue(`{}`), putStatus: 409, wantPut: true, wantError: true, diagnostic: "Hook changed since planning"},
+		{name: "precondition_failed", getStatus: 200, etag: hookGeneration7, settings: types.StringValue(`{}`), putStatus: http.StatusPreconditionFailed, wantPut: true, wantError: true, diagnostic: "Hook changed since planning"},
 		{name: "external_edit_before_get", getStatus: 200, etag: hookGeneration8, savedETag: hookGeneration7, settings: types.StringValue(`{}`), wantError: true, diagnostic: "Hook changed since planning"},
 		{name: "same_client_advance", getStatus: 200, etag: hookGeneration8, savedETag: hookGeneration7, advanced: true, settings: types.StringValue(`{}`), wantPut: true},
 		{name: "import_null_settings", getStatus: 200, etag: hookGeneration7, getBody: `{"prompt":"no","user":"no","priority":0,"on_error":"reject","on_empty":null,"timeout_ms":0,"default":false,"global":false,"phase":[],"fires_at":[],"attachments":[],"name":"observer","kind":"tap","transport":{"kind":"plugin","target":"observer"},"groups":[],"signals":[],"settings_keys":["credential"]}`, settings: types.StringNull(), wantError: true},
@@ -90,6 +91,10 @@ func TestHookUpdateReadBeforeReplace(t *testing.T) {
 						status = 200
 					}
 					w.WriteHeader(status)
+					if status == http.StatusPreconditionFailed {
+						_, _ = io.WriteString(w, `{"error":{"code":"conflict"}}`)
+						return
+					}
 					if status == 409 {
 						_, _ = io.WriteString(w, `{"error":{"code":"version_conflict"}}`)
 						return
