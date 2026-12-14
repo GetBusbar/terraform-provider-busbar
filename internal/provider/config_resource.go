@@ -122,8 +122,12 @@ func (r *configResource) apply(ctx context.Context, document, etag string, diags
 
 	etag = r.client.resolveConfigETag(etag)
 	httpResp, err := r.client.doJSONIfMatch(ctx, http.MethodPost, "/config/apply", bytes.NewReader(payload), etag)
-	if httpResp != nil && (httpResp.StatusCode == http.StatusConflict || httpResp.StatusCode == http.StatusPreconditionFailed) {
+	if httpResp.versionConflict() {
 		diags.AddError("Config changed since planning", "Refresh and create a new plan before applying the configuration.")
+		return 0, "", false
+	}
+	if httpResp != nil && httpResp.StatusCode == http.StatusConflict && httpResp.errorMessage() == "conflict" {
+		diags.AddError("Config apply refused by gateway policy", "Operator credentials are controlled by gateway file policy. Change them in config.yaml and reload the gateway configuration.")
 		return 0, "", false
 	}
 	if httpResp == nil {

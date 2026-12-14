@@ -199,7 +199,11 @@ func TestHookPhaseRequestsAndReadback(t *testing.T) {
 					state = response.State
 				} else {
 					response := resource.UpdateResponse{State: state}
-					r.Update(ctx, resource.UpdateRequest{Plan: plan}, &response)
+					initializePrivate(&response.Private)
+					if diags := response.Private.SetKey(ctx, hookETagState, encodeETag(hookGeneration7)); diags.HasError() {
+						t.Fatal(diags)
+					}
+					r.Update(ctx, resource.UpdateRequest{Plan: plan, Private: response.Private}, &response)
 					if response.Diagnostics.HasError() {
 						t.Fatal(response.Diagnostics)
 					}

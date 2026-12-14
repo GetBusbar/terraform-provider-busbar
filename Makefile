@@ -25,7 +25,8 @@ vet:
 test:
 	go test ./...
 
-# Acceptance tests. Require a reachable gateway:
-#   BUSBAR_ENDPOINT=... BUSBAR_ADMIN_TOKEN=... make testacc
+# Acceptance tests require a reachable gateway. See README.md, Acceptance tests.
+#   BUSBAR_ENDPOINT=... BUSBAR_ADMIN_TOKEN=... BUSBAR_TEST_CONFIG_FILE=... \
+#     BUSBAR_TEST_HOOK_MODULE=... make testacc
 testacc:
 	TF_ACC=1 go test ./internal/provider/... -v -timeout 120m

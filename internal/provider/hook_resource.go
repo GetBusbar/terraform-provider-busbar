@@ -579,6 +579,20 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 		resp.Diagnostics.AddError("Invalid hook ETag", "The gateway must return a strong configuration ETag before the hook can be updated.")
 		return
 	}
+	raw, diags := req.Private.GetKey(ctx, hookETagState)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	var version string
+	if json.Unmarshal(raw, &version) != nil || !strongETag(version) {
+		resp.Diagnostics.AddError("Missing or invalid stored hook ETag", "Refresh and create a new plan before updating this hook.")
+		return
+	}
+	if current.ETag != r.client.resolveConfigETag(version) {
+		resp.Diagnostics.AddError("Hook changed since planning", "Refresh and create a new plan before updating this hook.")
+		return
+	}
 	for _, grant := range []struct {
 		name    string
 		planned types.String
@@ -733,8 +747,12 @@ func (r *hookResource) Delete(ctx context.Context, req resource.DeleteRequest, r
 	}
 	version = r.client.resolveConfigETag(version)
 	httpResp, err := r.client.doIfMatch(ctx, http.MethodDelete, hookPath(state.Name.ValueString()), nil, version)
-	if httpResp != nil && (httpResp.StatusCode == http.StatusPreconditionFailed || httpResp.StatusCode == http.StatusConflict) {
+	if httpResp.versionConflict() {
 		resp.Diagnostics.AddError("Hook changed since planning", "Refresh and create a new plan before deleting this hook.")
+		return
+	}
+	if httpResp != nil && httpResp.StatusCode == http.StatusConflict && httpResp.errorMessage() == "conflict" {
+		resp.Diagnostics.AddError("Hook deletion refused by gateway policy", "The hook is defined in the gateway base configuration. Remove its definition in config.yaml.")
 		return
 	}
 	if err != nil {

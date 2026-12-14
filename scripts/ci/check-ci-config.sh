@@ -48,21 +48,66 @@ for job in go-check ci-checks ci-pool-tags; do
   ' "$f" || fail "$job must explicitly set timeout: 3h"
 done
 awk '
+  function reason(value) {
+    gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
+    if (value !~ /^(runner_system_failure|scheduler_failure|api_failure)$/) bad = 1
+    reasons++
+  }
+  function inline_reasons(value, parts, count, i) {
+    if (value !~ /^\[[^][]+\]$/) { bad = 1; return }
+    count = split(substr(value, 2, length(value) - 2), parts, ",")
+    for (i = 1; i <= count; i++) reason(parts[i])
+  }
+  function finish_retry() {
+    if (retry && (seen_when != 1 || !reasons)) bad = 1
+    retry = seen_when = reasons = list = 0
+  }
   {
     sub(/[[:space:]]+#.*/, "")
+    sub(/[[:space:]]+$/, "")
     if ($0 ~ /^[[:space:]]*($|#)/) next
     match($0, /^ */)
     indent = RLENGTH
+    if (retry && indent <= retry_indent) finish_retry()
     if ($0 ~ /^ *retry *:/) {
+      finish_retry()
       retry = 1
       retry_indent = indent
-    } else if (indent < retry_indent || (indent == retry_indent && $0 !~ /^ *-/)) {
-      retry = 0
+      value = $0
+      sub(/^ *retry *: */, "", value)
+      if (value != "") {
+        # The flow mapping must contain only the retry count and reason list.
+        if (value ~ /^\{ *max *: *[0-9]+ *, *when *: *\[[^][]+\] *\}$/) {
+          sub(/^\{ *max *: *[0-9]+ *, *when *: */, "", value)
+          sub(/ *\}$/, "", value)
+        } else if (value ~ /^\{ *when *: *\[[^][]+\] *, *max *: *[0-9]+ *\}$/) {
+          sub(/^\{ *when *: */, "", value)
+          sub(/ *, *max *: *[0-9]+ *\}$/, "", value)
+        } else {
+          bad = 1
+        }
+        inline_reasons(value)
+        seen_when = 1
+        finish_retry()
+      }
+    } else if (retry && $0 ~ /^ *when *:/) {
+      seen_when++
+      value = $0
+      sub(/^ *when *: */, "", value)
+      list = (value == "")
+      when_indent = indent
+      if (!list) inline_reasons(value)
+    } else if (retry && list && indent >= when_indent && $0 ~ /^ *- +/) {
+      value = $0
+      sub(/^ *- +/, "", value)
+      reason(value)
+    } else if (retry) {
+      list = 0
+      if ($0 !~ /^ *max *: *[0-9]+$/) bad = 1
     }
-    if (retry && $0 ~ /(^|[^[:alnum:]_])stuck_or_timeout_failure([^[:alnum:]_]|$)/) bad = 1
   }
-  END { exit !bad }
-' "$f" && fail "retry.when includes stuck_or_timeout_failure"
+  END { finish_retry(); exit bad }
+' "$f" || fail "retry.when must explicitly list only transient runner or system failures"
 awk '
   /^default:/ { active = 1; next }
   /^[^[:space:]#]/ { active = 0 }

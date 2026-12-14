@@ -217,6 +217,11 @@ func (r *adminResponse) errorMessage() string {
 	return "admin request failed (response body omitted)"
 }
 
+func (r *adminResponse) versionConflict() bool {
+	return r != nil && (r.StatusCode == http.StatusPreconditionFailed ||
+		(r.StatusCode == http.StatusConflict && r.errorMessage() == "version_conflict"))
+}
+
 const maxAdminBody = 16 << 20
 
 func readAdminBody(body io.Reader) ([]byte, error) {

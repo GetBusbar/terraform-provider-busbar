@@ -122,6 +122,9 @@ func TestHookUpdateUnknownSettings(t *testing.T) {
 			config := tfsdk.Config{Schema: schemaResponse.Schema, Raw: configValue.Raw}
 			response := resource.UpdateResponse{State: state}
 			initializePrivate(&response.Private)
+			if diags := response.Private.SetKey(ctx, hookETagState, encodeETag(tc.liveVersion)); diags.HasError() {
+				t.Fatal(diags)
+			}
 			if diags := response.Private.SetKey(ctx, hookSettingsETagState, encodeETag(tc.writtenAt)); diags.HasError() {
 				t.Fatal(diags)
 			}

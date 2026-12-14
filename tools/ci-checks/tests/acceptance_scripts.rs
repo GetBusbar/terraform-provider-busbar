@@ -501,11 +501,17 @@ fn ci_config_rejects_workflow_rule_changes_and_missing_job_timeout() {
     for retry in [
         format!("{block_retry}\n      - stuck_or_timeout_failure"),
         inline_retry.replace("api_failure]", "stuck_or_timeout_failure]"),
+        format!("{block_retry}\n      - always"),
+        inline_retry.replace(
+            "[runner_system_failure, scheduler_failure, api_failure]",
+            "[always]",
+        ),
+        "  retry: { max: 2 }".to_owned(),
     ] {
         let result = run(&original.replace(inline_retry, &retry));
         assert!(!result.status.success(), "{:?}", result);
         assert!(String::from_utf8_lossy(&result.stdout)
-            .contains("retry.when includes stuck_or_timeout_failure"));
+            .contains("retry.when must explicitly list only transient runner or system failures"));
     }
 
     let no_timeout = original.replace("ci-checks:\n  timeout: 3h\n", "ci-checks:\n");
