@@ -259,8 +259,8 @@ func buildHTTPClient(cfg busbarProviderModel) (*http.Client, error) {
 }
 
 func configuredOrEnv(configured types.String, environment string) string {
-	if value := configured.ValueString(); value != "" {
-		return value
+	if !configured.IsNull() {
+		return configured.ValueString()
 	}
 	return os.Getenv(environment)
 }

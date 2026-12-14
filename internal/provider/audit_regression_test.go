@@ -625,3 +625,45 @@ func TestProviderConfigureRejectsCleartextRemoteAndWhitespaceToken(t *testing.T)
 		}
 	}
 }
+
+func TestProviderConfigureRejectsExplicitEmptyTokenAndEndpointWithAmbientEnv(t *testing.T) {
+	t.Setenv(envEndpoint, "https://ambient.example.com:8081")
+	t.Setenv(envToken, "ambient-admin-token")
+
+	ctx := context.Background()
+	p := &busbarProvider{version: "test"}
+	var schemaResp tfprovider.SchemaResponse
+	p.Schema(ctx, tfprovider.SchemaRequest{}, &schemaResp)
+
+	configure := func(model busbarProviderModel) tfprovider.ConfigureResponse {
+		state := tfsdk.State{Schema: schemaResp.Schema}
+		if diags := state.Set(ctx, &model); diags.HasError() {
+			t.Fatal(diags)
+		}
+		cfg := tfsdk.Config{Schema: schemaResp.Schema, Raw: state.Raw}
+		var resp tfprovider.ConfigureResponse
+		p.Configure(ctx, tfprovider.ConfigureRequest{Config: cfg}, &resp)
+		return resp
+	}
+
+	if resp := configure(busbarProviderModel{
+		Endpoint: types.StringValue("https://admin.example.com:8081"),
+		Token:    types.StringValue(""),
+	}); !resp.Diagnostics.HasError() {
+		t.Fatal("expected explicit empty token to fail instead of falling back to BUSBAR_ADMIN_TOKEN")
+	}
+
+	if resp := configure(busbarProviderModel{
+		Endpoint: types.StringValue(""),
+		Token:    types.StringValue("explicit-token"),
+	}); !resp.Diagnostics.HasError() {
+		t.Fatal("expected explicit empty endpoint to fail instead of falling back to BUSBAR_ENDPOINT")
+	}
+
+	if resp := configure(busbarProviderModel{
+		Endpoint: types.StringNull(),
+		Token:    types.StringNull(),
+	}); resp.Diagnostics.HasError() {
+		t.Fatalf("expected unset (null) attributes to fall back to env vars, got: %v", resp.Diagnostics)
+	}
+}
