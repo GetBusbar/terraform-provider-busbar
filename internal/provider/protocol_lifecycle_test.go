@@ -7,6 +7,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -343,5 +347,75 @@ func TestProtocolHookPriorityUpdatesInPlace(t *testing.T) {
 	}
 	if got := puts.Load(); got != 1 {
 		t.Fatalf("PUT requests = %d, want 1", got)
+	}
+}
+
+func TestProtocolVirtualKeyImportExampleHasNoReplacementPlan(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "examples", "resources", "busbar_virtual_key", "resource.tf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := map[string]any{}
+	inResource := false
+	stringAssign := regexp.MustCompile(`^\s*([a-z_]+)\s*=\s*"([^"]*)"\s*$`)
+	listAssign := regexp.MustCompile(`^\s*([a-z_]+)\s*=\s*\[(.*)\]\s*$`)
+	quotedItem := regexp.MustCompile(`"([^"]*)"`)
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "//") || trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, `resource "busbar_virtual_key"`) {
+			inResource = true
+			continue
+		}
+		if !inResource {
+			continue
+		}
+		if trimmed == "}" {
+			break
+		}
+		if m := stringAssign.FindStringSubmatch(line); m != nil {
+			fields[m[1]] = m[2]
+		} else if m := listAssign.FindStringSubmatch(line); m != nil {
+			var elems []tftypes.Value
+			for _, item := range quotedItem.FindAllStringSubmatch(m[2], -1) {
+				elems = append(elems, tftypes.NewValue(tftypes.String, item[1]))
+			}
+			fields[m[1]] = elems
+		}
+	}
+	if fields["name"] != "checkout-service" || fields["group"] != "engineering" {
+		t.Fatalf("failed to parse virtual key example attributes: %#v", fields)
+	}
+
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodGet || req.URL.Path != adminPrefix+"/keys/vk_0123456789abcdef" {
+			t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("ETag", `"key.1"`)
+		_, _ = io.WriteString(w, `{"id":"vk_0123456789abcdef","name":"checkout-service","group":"engineering","allowed_pools":["smart"],"labels":{},"enabled":true,"state":"active","created_at":1700000000,"expires_at":1707776000}`)
+	}))
+	defer gateway.Close()
+
+	server, typ := protocolResource(t, gateway.URL, protocolKeyType)
+	imported, err := server.ImportResourceState(context.Background(), &tfprotov6.ImportResourceStateRequest{
+		TypeName: protocolKeyType, ID: "vk_0123456789abcdef",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireProtocolSuccess(t, imported.Diagnostics)
+	if len(imported.ImportedResources) != 1 {
+		t.Fatalf("expected 1 imported resource, got %d", len(imported.ImportedResources))
+	}
+	refreshed := protocolReadKey(t, server, imported.ImportedResources[0].State, imported.ImportedResources[0].Private)
+	config := protocolObject(t, typ, fields, nil)
+	proposed := protocolObject(t, typ, fields, refreshed.NewState)
+	plan := protocolPlan(t, server, protocolKeyType, refreshed.NewState, proposed, config, refreshed.Private)
+	if len(plan.RequiresReplace) != 0 {
+		t.Fatalf("importing a key matching the documented example planned replacement at %v", plan.RequiresReplace)
 	}
 }

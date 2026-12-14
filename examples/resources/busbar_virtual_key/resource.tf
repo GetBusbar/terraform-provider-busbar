@@ -5,7 +5,8 @@ resource "busbar_virtual_key" "app" {
   name          = "checkout-service"
   group         = "engineering"
   allowed_pools = ["smart"]
-  expires_in    = "90d"
+  # Optional mint-only lifetime (e.g. expires_in = "90d"). Omit when adopting
+  # an existing key with terraform import so the first plan stays in place.
 }
 
 output "app_key_token" {

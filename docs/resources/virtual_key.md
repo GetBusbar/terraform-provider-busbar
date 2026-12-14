@@ -20,7 +20,8 @@ resource "busbar_virtual_key" "app" {
   name          = "checkout-service"
   group         = "engineering"
   allowed_pools = ["smart"]
-  expires_in    = "90d"
+  # Optional mint-only lifetime (e.g. expires_in = "90d"). Omit when adopting
+  # an existing key with terraform import so the first plan stays in place.
 }
 
 output "app_key_token" {
@@ -64,5 +65,7 @@ The [`terraform import` command](https://developer.hashicorp.com/terraform/cli/c
 ```shell
 # Virtual keys are imported by their server-assigned id (the signed token and any
 # issued secret cannot be recovered; they are create-only and stay null after import).
+# Keep mint-only attributes (expires_in, issue) omitted in your resource block when
+# adopting an existing key so the first plan does not revoke and replace it.
 terraform import busbar_virtual_key.app vk_0123456789abcdef
 ```
