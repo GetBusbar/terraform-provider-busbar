@@ -204,7 +204,14 @@ func (r *virtualKeyResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				Description: "Pools this key may target: a list names those pools, [\"*\"] is every pool, and an omitted " +
 					"or empty list reaches none (deny by default). Immutable; changing it replaces the key.",
 				PlanModifiers: []planmodifier.List{
-					listplanmodifier.RequiresReplace(),
+					listplanmodifier.RequiresReplaceIf(
+						func(_ context.Context, req planmodifier.ListRequest, resp *listplanmodifier.RequiresReplaceIfFuncResponse) {
+							resp.RequiresReplace = req.PlanValue.IsUnknown() || req.StateValue.IsUnknown() ||
+								len(req.PlanValue.Elements()) != 0 || len(req.StateValue.Elements()) != 0
+						},
+						"Changing the collection requires replacement. Null and empty are equivalent.",
+						"Changing the collection requires replacement. Null and empty are equivalent.",
+					),
 				},
 			},
 			"group": schema.StringAttribute{
@@ -217,7 +224,14 @@ func (r *virtualKeyResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				ElementType: types.StringType,
 				Description: "Mint-time labels echoed onto the key's metric series. Immutable; changing them replaces the key.",
 				PlanModifiers: []planmodifier.Map{
-					mapplanmodifier.RequiresReplace(),
+					mapplanmodifier.RequiresReplaceIf(
+						func(_ context.Context, req planmodifier.MapRequest, resp *mapplanmodifier.RequiresReplaceIfFuncResponse) {
+							resp.RequiresReplace = req.PlanValue.IsUnknown() || req.StateValue.IsUnknown() ||
+								len(req.PlanValue.Elements()) != 0 || len(req.StateValue.Elements()) != 0
+						},
+						"Changing the collection requires replacement. Null and empty are equivalent.",
+						"Changing the collection requires replacement. Null and empty are equivalent.",
+					),
 				},
 			},
 			"expires_in": schema.StringAttribute{
@@ -443,6 +457,10 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 			savePending()
 			finalizePartialState(&resp.State, &resp.Diagnostics)
 		default:
+			if pending.ActionID != "" {
+				pending.DisableOnRecovery = false
+				savePending()
+			}
 			applyKeyView(&plan, updated, resp.Diagnostics.AddError)
 			resp.Diagnostics.Append(resp.State.Set(stateCtx, &plan)...)
 			if resp.Diagnostics.HasError() {
@@ -505,7 +523,7 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 			return
 		}
 		var err error
-		minted, err = r.resolveMint(ctx, id)
+		minted, _, err = r.resolveMint(ctx, id)
 		if err != nil {
 			resp.Diagnostics.AddError("Pending virtual key mint", err.Error())
 			return
@@ -570,12 +588,13 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 	if pending.KeyID == view.ID {
 		restoreCredentials(pending.Token, pending.Issued)
 	}
+	retryReceipt := false
 	if recovering && minted == nil && pending.ActionID != "" && missingCredential() {
-		// A receipt is optional once the key ID is verified. It may have
-		// expired or be unavailable to the current admin principal.
-		if receipt, err := r.resolveMint(ctx, pending.ActionID); err == nil && receipt != nil && receipt.ID == id {
+		receipt, terminal, err := r.resolveMint(ctx, pending.ActionID)
+		if err == nil && receipt != nil && receipt.ID == id {
 			restoreCredentials(receipt.Token, receipt.Issued)
 		}
+		retryReceipt = !terminal && missingCredential()
 	}
 	applyKeyView(&state, view, resp.Diagnostics.AddError)
 	if resp.Diagnostics.HasError() && len(raw) == 0 && !pending.DisableOnRecovery {
@@ -599,10 +618,21 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 	}
 	if recovering && missingCredential() {
 		finalizePartialState(&resp.State, &resp.Diagnostics)
-		resp.Diagnostics.AddWarning("Recovered virtual key credential unavailable",
-			fmt.Sprintf("The gateway created the virtual key (id=%s), but its once-only credential is no longer available from the durable receipt. State has been updated with the key ID so you can revoke or replace it using terraform destroy or terraform apply -replace=<resource address>.", id))
+	}
+	if retryReceipt {
+		pending.KeyID = id
+		if resp.Private != nil {
+			saved, _ := json.Marshal(pending)
+			resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, keyPendingMintState, saved)...)
+		}
+		resp.Diagnostics.AddWarning("Virtual key receipt temporarily unavailable", "The next refresh will retry credential recovery from the gateway receipt.")
+		return
 	}
 	if !resp.Diagnostics.HasError() {
+		if recovering && missingCredential() {
+			resp.Diagnostics.AddWarning("Recovered virtual key credential unavailable",
+				fmt.Sprintf("The gateway created the virtual key (id=%s), but its once-only credential is no longer available from the durable receipt. State has been updated with the key ID so you can revoke or replace it using terraform destroy or terraform apply -replace=<resource address>.", id))
+		}
 		clearPending()
 	}
 }
@@ -798,7 +828,7 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 			}
 		}
 	}
-	minted, lookupErr := r.resolveMint(recovery, action)
+	minted, terminal, lookupErr := r.resolveMint(recovery, action)
 	if lookupErr == nil {
 		if minted == nil && view == nil {
 			return nil, pendingKeyMint{}, fmt.Errorf("the gateway rejected mint operation %s", action)
@@ -813,14 +843,19 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 		}
 	}
 	if view != nil {
-		return finish(view, replayed)
+		finished, saved, err := finish(view, replayed)
+		if finished != nil && !terminal && !hasCredential(finished) && saved.ActionID == "" {
+			pending.KeyID = finished.ID
+			saved = pending
+		}
+		return finished, saved, err
 	}
 	return nil, pending, lookupErr
 }
 
-// A missing receipt may have expired. Only an explicit rejection establishes
-// that it is safe to discard the pending action without revoking a key.
-func (r *virtualKeyResource) resolveMint(ctx context.Context, action string) (*keyView, error) {
+// resolveMint reports whether receipt lookup has reached a terminal outcome.
+// Callers without a verified key ID must still keep the pending action on error.
+func (r *virtualKeyResource) resolveMint(ctx context.Context, action string) (*keyView, bool, error) {
 	response, err := r.client.do(ctx, http.MethodGet, "/operations/"+url.PathEscape(action), nil)
 	if err == nil && response.StatusCode == http.StatusOK {
 		var receipt struct {
@@ -831,16 +866,18 @@ func (r *virtualKeyResource) resolveMint(ctx context.Context, action string) (*k
 		}
 		if response.decode(&receipt) == nil && receipt.Action == action {
 			if receipt.State == "rejected" {
-				return nil, nil
+				return nil, true, nil
 			}
 			var minted keyView
 			if receipt.State == "applied" && receipt.Status == http.StatusCreated && json.Unmarshal(receipt.Response, &minted) == nil &&
 				minted.ID != "" && !strings.HasPrefix(minted.ID, pendingMintPrefix) {
-				return &minted, nil
+				return &minted, true, nil
 			}
 		}
 	}
-	return nil, fmt.Errorf("mint outcome could not be confirmed for operation %s; check /operations/%s and reconcile the pending mint before removing it from Terraform state", action, action)
+	terminal := response != nil && (response.StatusCode == http.StatusNotFound ||
+		response.StatusCode == http.StatusGone || response.StatusCode == http.StatusForbidden)
+	return nil, terminal, fmt.Errorf("mint outcome could not be confirmed for operation %s; check /operations/%s and reconcile the pending mint before removing it from Terraform state", action, action)
 }
 
 func keyETag(response *adminResponse, view *keyView) string {
@@ -1041,7 +1078,7 @@ func (r *virtualKeyResource) Delete(ctx context.Context, req resource.DeleteRequ
 	}
 	id := state.ID.ValueString()
 	if strings.HasPrefix(id, pendingMintPrefix) {
-		minted, err := r.resolveMint(ctx, id)
+		minted, _, err := r.resolveMint(ctx, id)
 		if err != nil {
 			resp.Diagnostics.AddError("Pending virtual key mint", err.Error())
 			return

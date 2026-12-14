@@ -24,7 +24,7 @@ func TestConfigApplyRestartWarning(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				if req.Method == http.MethodGet && req.URL.Path == adminPrefix+"/config" {
-					w.WriteHeader(http.StatusForbidden)
+					w.Header().Set("ETag", `"dep_1.41"`)
 					return
 				}
 				if req.Method != http.MethodPost || req.URL.Path != "/api/v1/admin/config/apply" {

@@ -185,10 +185,9 @@ func (r *hookResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 				Description: "Behavior when the hook errors/times out: a terminal (weighted, reject, first, nothing) or another hook name. Defaults to nothing.",
 			},
 			"prompt": schema.StringAttribute{
-				Optional: true,
-				Computed: true,
-				Description: "Prompt-content access grant: no, ro, or rw. Defaults to no. Immutable grant; " +
-					"changing it replaces the hook. (rw is invalid on a tap.)",
+				Optional:    true,
+				Computed:    true,
+				Description: "Prompt-content access grant: no, ro, or rw. Defaults to no on creation. Omitting it on an existing hook preserves its current grant. Changing the grant replaces the hook. Explicitly setting no on a hook with access revokes access by replacing the hook. (rw is invalid on a tap.)",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 					stringplanmodifier.RequiresReplace(),
@@ -197,7 +196,7 @@ func (r *hookResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 			"user": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
-				Description: "Caller-identity access grant: no or ro. Defaults to no. Immutable grant; changing it replaces the hook.",
+				Description: "Caller-identity access grant: no or ro. Defaults to no on creation. Omitting it on an existing hook preserves its current grant. Changing the grant replaces the hook. Explicitly setting no on a hook with access revokes access by replacing the hook.",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 					stringplanmodifier.RequiresReplace(),
@@ -228,7 +227,7 @@ func (r *hookResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 			"global": schema.BoolAttribute{
 				Optional:    true,
 				Computed:    true,
-				Description: "Whether the hook applies globally (all pools). Defaults to false. May read back true if attached globally.",
+				Description: "Whether the hook itself is configured to apply globally (all pools). Defaults to false on creation. A global pool attachment can make the hook effective globally while this setting remains false. When the configured value is unknown, such as on import, the provider uses the effective value.",
 			},
 			"default": schema.BoolAttribute{
 				Optional:    true,
@@ -380,6 +379,9 @@ func (r *hookResource) Create(ctx context.Context, req resource.CreateRequest, r
 		}
 	}
 	r.client.recordHookMutation(etag, version, body.Name, true)
+	if plan.Global.IsUnknown() || plan.Global.IsNull() {
+		plan.Global = types.BoolValue(false)
+	}
 	applyHookView(&plan, &view)
 	stateCtx := context.WithoutCancel(ctx)
 	resp.Diagnostics.Append(resp.State.Set(stateCtx, &plan)...)
@@ -549,6 +551,10 @@ func (r *hookResource) Read(ctx context.Context, req resource.ReadRequest, resp 
 func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var plan hookModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	var state hookModel
+	if !req.State.Raw.IsNull() {
+		resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	}
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -702,7 +708,14 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 		_ = json.Unmarshal(existing.OnEmpty, &cfg.OnEmpty)
 	}
 	if cfg.Global == nil {
-		cfg.Global = existing.Global
+		if !state.Global.IsNull() && !state.Global.IsUnknown() {
+			cfg.Global = state.Global.ValueBoolPointer()
+			if plan.Global.IsUnknown() || plan.Global.IsNull() {
+				plan.Global = state.Global
+			}
+		} else {
+			cfg.Global = existing.Global
+		}
 	}
 	if cfg.Default == nil {
 		cfg.Default = existing.Default
@@ -873,7 +886,9 @@ func applyHookView(m *hookModel, v *hookView) {
 	// Phase is the canonical configured list; only fires_at expands defaults or
 	// normalizes the effective stage set. Refresh it to expose remote drift.
 	m.Phase = stringList(v.Phase)
-	m.Global = types.BoolValue(*v.Global)
+	if !*v.Global || m.Global.IsNull() || m.Global.IsUnknown() {
+		m.Global = types.BoolValue(*v.Global)
+	}
 	// The gateway projects settings as key names only: keep the configured
 	// write-only bag, and record the server default {} when none was configured.
 	if m.Settings.IsUnknown() {

@@ -74,6 +74,7 @@ func TestHookCreateReconcilesIncompleteRegistration(t *testing.T) {
 		wantError    string
 	}{
 		{"acknowledged_valid_body", "valid", "", "", true, hookGeneration8, ""},
+		{"omitted_global_with_attachment", "attached", "", "", true, hookGeneration8, ""},
 		{"malformed_201", "malformed", hookGeneration8, observerView, true, hookGeneration8, ""},
 		{"truncated_201", "truncated", hookGeneration8, observerView, true, hookGeneration8, ""},
 		{"lost_post_response", "lost", hookGeneration8, observerView, false, "", "Hook registration could not be confirmed"},
@@ -111,8 +112,12 @@ func TestHookCreateReconcilesIncompleteRegistration(t *testing.T) {
 					}
 					w.Header().Set("ETag", hookGeneration8)
 					w.WriteHeader(http.StatusCreated)
-					if tc.post == "valid" {
-						_, _ = io.WriteString(w, observerView)
+					if tc.post == "valid" || tc.post == "attached" {
+						body := observerView
+						if tc.post == "attached" {
+							body = strings.Replace(body, `"global":false`, `"global":true`, 1)
+						}
+						_, _ = io.WriteString(w, body)
 						return
 					}
 					_, _ = io.WriteString(w, "{")
@@ -134,6 +139,16 @@ func TestHookCreateReconcilesIncompleteRegistration(t *testing.T) {
 			var r hookResource
 			r.client = newAdminClient(server.URL, "token", server.Client())
 			planned := observerState(t, &r)
+			if tc.post == "attached" {
+				var model hookModel
+				if diags := planned.Get(ctx, &model); diags.HasError() {
+					t.Fatal(diags)
+				}
+				model.Global = types.BoolUnknown()
+				if diags := planned.Set(ctx, &model); diags.HasError() {
+					t.Fatal(diags)
+				}
+			}
 			response := resource.CreateResponse{State: tfsdk.State{Schema: planned.Schema}}
 			initializePrivate(&response.Private)
 			r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Schema: planned.Schema, Raw: planned.Raw}}, &response)
@@ -144,7 +159,7 @@ func TestHookCreateReconcilesIncompleteRegistration(t *testing.T) {
 				}
 			} else {
 				wantReadbacks := int32(1)
-				if tc.post == "valid" || tc.post == "lost" {
+				if tc.post == "valid" || tc.post == "attached" || tc.post == "lost" {
 					wantReadbacks = 0
 				}
 				if posts.Load() != 1 || readbacks.Load() != wantReadbacks {
@@ -171,6 +186,9 @@ func TestHookCreateReconcilesIncompleteRegistration(t *testing.T) {
 				}
 				if !response.State.Raw.IsFullyKnown() || saved.Name.ValueString() != "observer" {
 					t.Fatalf("registration identity was not preserved: %s", response.State.Raw)
+				}
+				if tc.post == "attached" && !saved.Global.Equal(types.BoolValue(false)) {
+					t.Fatalf("omitted global saved as %v, want false", saved.Global)
 				}
 				if tc.wantError == "" {
 					stamp, diags := response.Private.GetKey(ctx, hookSettingsETagState)
