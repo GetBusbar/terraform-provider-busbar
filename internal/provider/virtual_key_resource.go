@@ -415,6 +415,26 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 		return
 	}
 
+	if view.State == "revoked" {
+		if view.hasKeyMetadata() {
+			applyKeyView(&plan, view, resp.Diagnostics.AddError)
+		}
+		plan.ID = types.StringValue(view.ID)
+		plan.State = types.StringValue(view.State)
+		plan.Enabled = types.BoolValue(false)
+		plan.Token = types.StringNull()
+		plan.IssuedPublicID = types.StringNull()
+		plan.IssuedSecret = types.StringNull()
+		resp.Diagnostics.AddError("Recovered virtual key is soft-revoked", fmt.Sprintf(
+			"Key %s was already soft-revoked. Terraform is retaining ownership so it can destroy (tombstone) or replace the key.", view.ID))
+		resp.Diagnostics.Append(resp.State.Set(stateCtx, &plan)...)
+		finalizePartialState(&resp.State, &resp.Diagnostics)
+		if resp.Private != nil && strongETag(view.ETag) {
+			resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, keyETagState, encodeETag(view.ETag))...)
+		}
+		return
+	}
+
 	// Fold the metadata into state, then stamp the once-shown credentials.
 	if mintErr == nil {
 		applyKeyView(&plan, view, resp.Diagnostics.AddError)
@@ -820,10 +840,13 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 			attempts = 2
 		}
 		readback, err := r.readKeyWithRetry(recovery, view.ID, attempts)
-		if err == nil && keyAbsent(readback) {
-			return nil, pendingKeyMint{}, fmt.Errorf("key %s was minted but is already revoked or missing on the gateway", view.ID)
-		}
 		if err == nil {
+			if keyDeleted(readback) {
+				return nil, pendingKeyMint{}, fmt.Errorf("key %s was minted but is already tombstoned or missing on the gateway", view.ID)
+			}
+			if readback.State == "revoked" {
+				return readback, pendingKeyMint{}, nil
+			}
 			readback.Token, readback.Issued = view.Token, view.Issued
 			return readback, pendingKeyMint{}, nil
 		}
@@ -873,7 +896,7 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 	}
 	if view != nil {
 		finished, saved, err := finish(view, replayed)
-		if finished != nil && !terminal && !hasCredential(finished) && saved.ActionID == "" {
+		if finished != nil && finished.State != "revoked" && !terminal && !hasCredential(finished) && saved.ActionID == "" {
 			pending.KeyID = finished.ID
 			saved = pending
 		}
@@ -947,7 +970,18 @@ func (r *virtualKeyResource) readKeyWithRetry(ctx context.Context, id string, at
 		return nil, err
 	}
 	if response.StatusCode == http.StatusNotFound {
-		return nil, nil
+		checkResp, err := r.client.do(ctx, http.MethodGet, virtualKeysPath+"?limit=1", nil)
+		if err != nil {
+			return nil, err
+		}
+		switch checkResp.StatusCode {
+		case http.StatusOK:
+			return nil, nil
+		case http.StatusNotFound:
+			return nil, fmt.Errorf("GET /api/v1/admin/keys returned 404 (governance is not enabled on this gateway); preserving virtual key state")
+		default:
+			return nil, fmt.Errorf("GET /api/v1/admin/keys?limit=1 returned %d: %s", checkResp.StatusCode, checkResp.errorMessage())
+		}
 	}
 	if response.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("GET /api/v1/admin/keys/%s returned %d: %s", id, response.StatusCode, response.errorMessage())
