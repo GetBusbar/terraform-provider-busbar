@@ -2,12 +2,12 @@
 # Scrubbed one-way GitHub mirror via prebuilt busbar-release (pinned SHA256).
 set -eu
 
-REV="8d69b83abc22dcabf9cb21b1082e25a61e309dd4"
+REV="6668cb005492f9c8c6e6feb3a223c5ff0c7c2ec8"
 case "$(uname -sm)" in
-  "Darwin arm64")                 target="aarch64-apple-darwin";     sum="55b552b5d3894dfeb48146b0427b8271d7f5c6b1f1389c499170a4d33db50ba1" ;;
-  "Darwin x86_64")                target="x86_64-apple-darwin";      sum="73b76a5532a889747b8a48af27bdf2585077ad79e1755f7f38b71bf69e68d154" ;;
-  "Linux aarch64"|"Linux arm64")  target="aarch64-unknown-linux-gnu"; sum="604f609663309c56636eb02c04b2d57f2dcc8e2e47dff8ddec4590d7a9c9d2a7" ;;
-  "Linux x86_64")                 target="x86_64-unknown-linux-gnu"; sum="634f76915dbd76510577887d22a1d9f94f6c0c6dbc4a219ce1352f07cbca6b70" ;;
+  "Darwin arm64")                 target="aarch64-apple-darwin";     sum="4bacf67ac8b5866e278ba3892bfa1441fc65c780d3a818601f4ee42c6a6d391b" ;;
+  "Darwin x86_64")                target="x86_64-apple-darwin";      sum="42de2dccb988e34d8a3c801545744c94422d6200a20cedc24cbe13f3c6aa0d91" ;;
+  "Linux aarch64"|"Linux arm64")  target="aarch64-unknown-linux-gnu"; sum="c6d65e55e8b8585bdd59fb64acde7c77b08b6f4b540e113b90aaae2342df0353" ;;
+  "Linux x86_64")                 target="x86_64-unknown-linux-gnu"; sum="88a85eec54e8a8f5b094c73457fb63c3d4183ee4bc5d093198a6422b8381bf93" ;;
   *) echo "mirror: unsupported host $(uname -sm)" >&2; exit 1 ;;
 esac
 
