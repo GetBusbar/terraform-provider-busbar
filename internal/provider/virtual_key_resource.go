@@ -188,9 +188,9 @@ func (r *virtualKeyResource) Schema(_ context.Context, _ resource.SchemaRequest,
 		Description: "A busbar virtual key: a signed, expiring bearer token. A key is pure identity: budgets and rate " +
 			"limits live on the gateway group it binds to. Access is deny by default: a key reaches only the pools " +
 			"in allowed_pools. The token is returned once at creation and stored as a sensitive value. " +
-			"Managing this resource requires the get_keys list permission in addition to the item-level key permissions " +
-			"(get_keys_id, post_keys, patch_keys_id, and delete_keys_id). On HTTP 404, refresh uses the list permission " +
-			"to distinguish a deleted key from a governance-disabled gateway.",
+			"Managing this resource requires get_keys_id, post_keys, patch_keys_id, delete_keys_id, and " +
+			"get_operations_key. Terraform uses get_operations_key to recover ambiguous mints via operation receipts. " +
+			"Refresh removes a missing key from state when the gateway returns HTTP 404 with reason unknown_resource.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:    true,
@@ -933,8 +933,10 @@ func (r *virtualKeyResource) resolveMint(ctx context.Context, action string) (*k
 	if response != nil && (response.StatusCode == http.StatusNotFound || response.StatusCode == http.StatusGone) {
 		return nil, true, fmt.Errorf("%w for operation %s; verify the mint outcome on the gateway", errMintReceiptNotFound, action)
 	}
-	terminal := response != nil && response.StatusCode == http.StatusForbidden
-	return nil, terminal, fmt.Errorf("mint outcome could not be confirmed for operation %s; check /operations/%s and reconcile the pending mint before removing it from Terraform state", action, action)
+	if response != nil && response.StatusCode == http.StatusForbidden {
+		return nil, true, fmt.Errorf("GET /api/v1/admin/operations/%s returned 403 forbidden: grant the admin credential the get_operations_key permission so Terraform can recover ambiguous virtual key mints", action)
+	}
+	return nil, false, fmt.Errorf("mint outcome could not be confirmed for operation %s; check /operations/%s and reconcile the pending mint before removing it from Terraform state", action, action)
 }
 
 func keyETag(response *adminResponse, view *keyView) string {
@@ -973,19 +975,14 @@ func (r *virtualKeyResource) readKeyWithRetry(ctx context.Context, id string, at
 		return nil, err
 	}
 	if response.StatusCode == http.StatusNotFound {
-		checkResp, err := r.client.do(ctx, http.MethodGet, virtualKeysPath+"?limit=1", nil)
-		if err != nil {
-			return nil, err
-		}
-		switch checkResp.StatusCode {
-		case http.StatusOK:
+		reason := response.errorReason()
+		switch reason {
+		case "unknown_resource":
 			return nil, nil
-		case http.StatusNotFound:
-			return nil, fmt.Errorf("GET /api/v1/admin/keys returned 404 (governance is not enabled on this gateway); preserving virtual key state")
-		case http.StatusForbidden:
-			return nil, fmt.Errorf("GET /api/v1/admin/keys/%s returned 404, and the governance probe GET /api/v1/admin/keys?limit=1 returned 403 forbidden: grant the admin credential the get_keys list permission so Terraform can distinguish a deleted key from a governance-disabled gateway; preserving virtual key state", id)
+		case "governance_off":
+			return nil, fmt.Errorf("GET /api/v1/admin/keys/%s returned 404 (governance_off: governance is not enabled on this gateway); preserving virtual key state", id)
 		default:
-			return nil, fmt.Errorf("GET /api/v1/admin/keys?limit=1 returned %d: %s", checkResp.StatusCode, checkResp.errorMessage())
+			return nil, fmt.Errorf("GET /api/v1/admin/keys/%s returned 404 without reason unknown_resource (reason=%q): %s; preserving virtual key state", id, reason, response.errorMessage())
 		}
 	}
 	if response.StatusCode != http.StatusOK {
@@ -1167,10 +1164,17 @@ func (r *virtualKeyResource) deleteKey(ctx context.Context, id, etag string) err
 		}
 		return err
 	}
+	if response.StatusCode == http.StatusNotFound {
+		reason := response.errorReason()
+		if reason == "unknown_resource" {
+			return nil
+		}
+		return fmt.Errorf("DELETE /api/v1/admin/keys/%s returned 404 without reason unknown_resource (reason=%q): %s; preserving virtual key state", id, reason, response.errorMessage())
+	}
 	if response.ambiguousConflict() {
 		return reconcile()
 	}
-	if response.StatusCode != http.StatusNoContent && response.StatusCode != http.StatusNotFound {
+	if response.StatusCode != http.StatusNoContent {
 		return fmt.Errorf("DELETE /api/v1/admin/keys/%s returned %d: %s", id, response.StatusCode, response.errorMessage())
 	}
 	return nil

@@ -35,7 +35,8 @@ func TestInfoReadbackProjectsInfoView(t *testing.T) {
 				_, _ = fmt.Fprintf(w, `{"version":"1.6.0","api_revision":1,"build":{"auth_modules":["admin-tokens"],"hook_plugins":["ranking"],"weighted_floor":true},"incarnation":null,"node_id":"node_0123456789abcdef","deployment_id":null,"started_at_ms":%s,"config_generation":%s,"warnings":[{"code":"overlay_ignored","message":"m","since_ms":1}],"crypto":{"validated_mode":%t,"validation":null}}`, tc.startedAt, tc.generation, tc.validated)
 			}))
 			defer server.Close()
-			d := infoDataSource{client: newAdminClient(server.URL, "credential", server.Client())}
+			var d infoDataSource
+			d.client = newAdminClient(server.URL, "credential", server.Client())
 			var schemaResponse datasource.SchemaResponse
 			d.Schema(ctx, datasource.SchemaRequest{}, &schemaResponse)
 			response := datasource.ReadResponse{State: tfsdk.State{Schema: schemaResponse.Schema}}
