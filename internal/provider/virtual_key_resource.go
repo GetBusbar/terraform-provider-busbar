@@ -33,6 +33,7 @@ const (
 )
 
 var errMintReceiptNotFound = errors.New("mint receipt not found")
+var errMintReceiptForbidden = errors.New("virtual key mint receipt forbidden")
 var errKeyDeleteVersionConflict = errors.New("virtual key changed since planning")
 
 type pendingKeyMint struct {
@@ -439,7 +440,8 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 	}
 
 	// Fold the metadata into state, then stamp the once-shown credentials.
-	if mintErr == nil {
+	receiptForbidden := errors.Is(mintErr, errMintReceiptForbidden)
+	if mintErr == nil || receiptForbidden {
 		applyKeyView(&plan, view, resp.Diagnostics.AddError)
 	} else {
 		plan.ID = types.StringValue(view.ID)
@@ -447,6 +449,9 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 		resp.Diagnostics.AddError("Incomplete virtual key create response", mintErr.Error())
 	}
 	canDisable := !resp.Diagnostics.HasError() && view.Enabled != nil
+	if receiptForbidden {
+		resp.Diagnostics.AddError("Virtual key receipt permission required", mintErr.Error())
+	}
 	plan.Token = optString(view.Token)
 	plan.IssuedPublicID = types.StringNull()
 	plan.IssuedSecret = types.StringNull()
@@ -625,8 +630,10 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 		restoreCredentials(pending.Token, pending.Issued)
 	}
 	retryReceipt := false
+	var receiptErr error
 	if recovering && minted == nil && pending.ActionID != "" && missingCredential() {
 		receipt, terminal, err := r.resolveMint(ctx, pending.ActionID)
+		receiptErr = err
 		if err == nil && receipt != nil && receipt.ID == id {
 			restoreCredentials(receipt.Token, receipt.Issued)
 		}
@@ -654,7 +661,11 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 			saved, _ := json.Marshal(pending)
 			resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, keyPendingMintState, saved)...)
 		}
-		resp.Diagnostics.AddWarning("Virtual key receipt temporarily unavailable", "The next refresh will retry credential recovery from the gateway receipt.")
+		if errors.Is(receiptErr, errMintReceiptForbidden) {
+			resp.Diagnostics.AddWarning("Virtual key receipt permission required", receiptErr.Error())
+		} else {
+			resp.Diagnostics.AddWarning("Virtual key receipt temporarily unavailable", "The next refresh will retry credential recovery from the gateway receipt.")
+		}
 		return
 	}
 	if !resp.Diagnostics.HasError() {
@@ -903,6 +914,9 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 			pending.KeyID = finished.ID
 			saved = pending
 		}
+		if err == nil && errors.Is(lookupErr, errMintReceiptForbidden) && !hasCredential(finished) {
+			return finished, saved, lookupErr
+		}
 		return finished, saved, err
 	}
 	return nil, pending, lookupErr
@@ -934,7 +948,7 @@ func (r *virtualKeyResource) resolveMint(ctx context.Context, action string) (*k
 		return nil, true, fmt.Errorf("%w for operation %s; verify the mint outcome on the gateway", errMintReceiptNotFound, action)
 	}
 	if response != nil && response.StatusCode == http.StatusForbidden {
-		return nil, true, fmt.Errorf("GET /api/v1/admin/operations/%s returned 403 forbidden: grant the admin credential the get_operations_key permission so Terraform can recover ambiguous virtual key mints", action)
+		return nil, false, fmt.Errorf("%w: GET /api/v1/admin/operations/%s returned 403 forbidden: grant the admin credential the get_operations_key permission so Terraform can recover ambiguous virtual key mints", errMintReceiptForbidden, action)
 	}
 	return nil, false, fmt.Errorf("mint outcome could not be confirmed for operation %s; check /operations/%s and reconcile the pending mint before removing it from Terraform state", action, action)
 }
@@ -982,7 +996,7 @@ func (r *virtualKeyResource) readKeyWithRetry(ctx context.Context, id string, at
 		case "governance_off":
 			return nil, fmt.Errorf("GET /api/v1/admin/keys/%s returned 404 (governance_off: governance is not enabled on this gateway); preserving virtual key state", id)
 		default:
-			return nil, fmt.Errorf("GET /api/v1/admin/keys/%s returned 404 without reason unknown_resource (reason=%q): %s; preserving virtual key state", id, reason, response.errorMessage())
+			return nil, fmt.Errorf("GET /api/v1/admin/keys/%s returned 404 without reason unknown_resource: %s; preserving virtual key state", id, response.errorMessage())
 		}
 	}
 	if response.StatusCode != http.StatusOK {
@@ -1165,11 +1179,10 @@ func (r *virtualKeyResource) deleteKey(ctx context.Context, id, etag string) err
 		return err
 	}
 	if response.StatusCode == http.StatusNotFound {
-		reason := response.errorReason()
-		if reason == "unknown_resource" {
+		if response.errorReason() == "unknown_resource" {
 			return nil
 		}
-		return fmt.Errorf("DELETE /api/v1/admin/keys/%s returned 404 without reason unknown_resource (reason=%q): %s; preserving virtual key state", id, reason, response.errorMessage())
+		return fmt.Errorf("DELETE /api/v1/admin/keys/%s returned 404 without reason unknown_resource: %s; preserving virtual key state", id, response.errorMessage())
 	}
 	if response.ambiguousConflict() {
 		return reconcile()

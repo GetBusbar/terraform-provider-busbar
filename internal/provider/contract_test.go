@@ -155,7 +155,7 @@ func TestRequestBodiesMatchAdminContract(t *testing.T) {
 func TestOpenAPIContract(t *testing.T) {
 	doc := loadOpenAPI(t)
 	keyNames := jsonNames(keyView{})
-	assertNamesInContract(t, "created key view", keyNames, doc.componentProperties(t, "CreatedKeyView"))
+	assertNamesInContract(t, "created key view", append(slices.Clone(keyNames), "credentials"), doc.componentProperties(t, "CreatedKeyView"))
 	refreshNames := slices.DeleteFunc(keyNames, func(name string) bool {
 		return name == "token" || name == "issued"
 	})

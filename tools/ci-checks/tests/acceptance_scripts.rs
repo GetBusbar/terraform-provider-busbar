@@ -656,6 +656,8 @@ fn fetch_verified_prunes_only_sibling_toolchain_archives() {
     fs::write(&module, "module fixture").unwrap();
     let unrelated = cache.join("terraform_1.0.0_linux_amd64.zip");
     fs::write(&unrelated, "unrelated archive").unwrap();
+    let linter = cache.join("golangci-lint-2.1.6-linux-amd64.tar.gz");
+    fs::write(&linter, "linter archive").unwrap();
     let old = cache.join("go1.25.0.linux-amd64.tar.gz");
     fs::write(&old, "old toolchain").unwrap();
 
@@ -693,6 +695,7 @@ fn fetch_verified_prunes_only_sibling_toolchain_archives() {
     assert!(archive.is_file());
     assert_eq!(fs::read_to_string(module).unwrap(), "module fixture");
     assert_eq!(fs::read_to_string(unrelated).unwrap(), "unrelated archive");
+    assert_eq!(fs::read_to_string(linter).unwrap(), "linter archive");
     assert_eq!(
         fs::read_to_string(dest.join("fixture")).unwrap(),
         "toolchain fixture"
