@@ -67,9 +67,12 @@ type applyConfigView struct {
 	ReloadToApply []string `json:"reload_to_apply"`
 }
 
-// effectiveConfigView is the GET /config response; only its version is tracked.
+// effectiveConfigView is the GET /config response; config_generation is the live
+// monotonic revision (version is the static config schema version in 1.6+, retained
+// as a fallback for 1.5.x gateways that omit config_generation).
 type effectiveConfigView struct {
-	Version *int64 `json:"version"`
+	ConfigGeneration *uint64 `json:"config_generation"`
+	Version          *uint64 `json:"version"`
 }
 
 func (r *configResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -244,10 +247,20 @@ func (r *configResource) readConfig(ctx context.Context) (int64, string, error) 
 	if err := response.decode(&view); err != nil {
 		return 0, "", err
 	}
-	if view.Version == nil {
-		return 0, "", fmt.Errorf("the gateway omitted version")
+	var raw uint64
+	switch {
+	case view.ConfigGeneration != nil:
+		raw = *view.ConfigGeneration
+	case view.Version != nil:
+		raw = *view.Version
+	default:
+		return 0, "", fmt.Errorf("the gateway omitted config_generation")
 	}
-	return *view.Version, validETag(response.ETag), nil
+	version, ok := signedInt64(raw)
+	if !ok {
+		return 0, "", fmt.Errorf("config_generation exceeds the Terraform integer range")
+	}
+	return version, validETag(response.ETag), nil
 }
 
 func (r *configResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
