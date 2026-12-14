@@ -622,7 +622,8 @@ func TestKeyMintRejectsReceiptForGoneKey(t *testing.T) {
 			if diags := plan.Set(ctx, &model); diags.HasError() {
 				t.Fatal(diags)
 			}
-			r := virtualKeyResource{client: newAdminClient(server.URL, "token", server.Client())}
+			var r virtualKeyResource
+			r.client = newAdminClient(server.URL, "token", server.Client())
 			response := resource.CreateResponse{State: tfsdk.State{Schema: plan.Schema}}
 			r.Create(ctx, resource.CreateRequest{Plan: plan}, &response)
 			assertDiagnostic(t, response.Diagnostics, "Failed to create virtual key")
