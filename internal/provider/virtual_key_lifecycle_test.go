@@ -1620,7 +1620,11 @@ func TestKeyPendingDisableRecoveryLifecycle(t *testing.T) {
 					reads.Load(), receipts.Load(), patches.Load(), deletes.Load())
 			}
 			if tc.readFails {
-				assertDiagnostic(t, read.Diagnostics, "Failed to read virtual key")
+				assertDiagnostic(t, read.Diagnostics, "")
+				warnings := read.Diagnostics.Warnings()
+				if len(warnings) != 1 || warnings[0].Summary() != "Virtual key receipt saved; live refresh pending" {
+					t.Fatalf("expected receipt-saved warning without error so Terraform commits private state, got %v", read.Diagnostics)
+				}
 				saved, diags := read.Private.GetKey(ctx, keyPendingMintState)
 				var savedPending pendingKeyMint
 				if diags.HasError() || json.Unmarshal(saved, &savedPending) != nil ||
@@ -2191,7 +2195,7 @@ func TestKeyReadFailedGetSavesRecoveredReceiptAndProbesIncompleteIssued(t *testi
 			switch req.Method + " " + req.URL.Path {
 			case "GET " + adminPrefix + "/keys/vk_1":
 				reads++
-				if reads == 1 {
+				if reads <= 2 {
 					return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: header, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
 				}
 				header.Set("ETag", `"key.1"`)
@@ -2221,14 +2225,22 @@ func TestKeyReadFailedGetSavesRecoveredReceiptAndProbesIncompleteIssued(t *testi
 			t.Fatal(diags)
 		}
 		r.Read(ctx, resource.ReadRequest{State: state, Private: first.Private}, &first)
-		assertDiagnostic(t, first.Diagnostics, "Failed to read virtual key")
+		assertDiagnostic(t, first.Diagnostics, "")
+		if len(first.Diagnostics.Warnings()) != 1 || first.Diagnostics.Warnings()[0].Summary() != "Virtual key receipt saved; live refresh pending" {
+			t.Fatalf("expected receipt-saved warning without error on first refresh, got %v", first.Diagnostics)
+		}
+
+		// Subsequent failed read with credentials already saved must return an error.
+		stillFailing := resource.ReadResponse{State: first.State, Private: first.Private}
+		r.Read(ctx, resource.ReadRequest{State: first.State, Private: first.Private}, &stillFailing)
+		assertDiagnostic(t, stillFailing.Diagnostics, "Failed to read virtual key")
 
 		second := resource.ReadResponse{State: first.State, Private: first.Private}
 		r.Read(ctx, resource.ReadRequest{State: first.State, Private: first.Private}, &second)
 		assertDiagnostic(t, second.Diagnostics, "")
 		var got virtualKeyModel
 		if diags := second.State.Get(ctx, &got); diags.HasError() || got.Token.ValueString() != "signed" || receipts != 1 {
-			t.Fatalf("second refresh did not recover saved token (receipts=%d): %v", receipts, diags)
+			t.Fatalf("third refresh did not recover saved token (receipts=%d): %v", receipts, diags)
 		}
 	})
 
