@@ -187,7 +187,10 @@ func (r *virtualKeyResource) Schema(_ context.Context, _ resource.SchemaRequest,
 		Version: 1,
 		Description: "A busbar virtual key: a signed, expiring bearer token. A key is pure identity: budgets and rate " +
 			"limits live on the gateway group it binds to. Access is deny by default: a key reaches only the pools " +
-			"in allowed_pools. The token is returned once at creation and stored as a sensitive value.",
+			"in allowed_pools. The token is returned once at creation and stored as a sensitive value. " +
+			"Managing this resource requires the get_keys list permission in addition to the item-level key permissions " +
+			"(get_keys_id, post_keys, patch_keys_id, and delete_keys_id). On HTTP 404, refresh uses the list permission " +
+			"to distinguish a deleted key from a governance-disabled gateway.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:    true,
@@ -979,6 +982,8 @@ func (r *virtualKeyResource) readKeyWithRetry(ctx context.Context, id string, at
 			return nil, nil
 		case http.StatusNotFound:
 			return nil, fmt.Errorf("GET /api/v1/admin/keys returned 404 (governance is not enabled on this gateway); preserving virtual key state")
+		case http.StatusForbidden:
+			return nil, fmt.Errorf("GET /api/v1/admin/keys/%s returned 404, and the governance probe GET /api/v1/admin/keys?limit=1 returned 403 forbidden: grant the admin credential the get_keys list permission so Terraform can distinguish a deleted key from a governance-disabled gateway; preserving virtual key state", id)
 		default:
 			return nil, fmt.Errorf("GET /api/v1/admin/keys?limit=1 returned %d: %s", checkResp.StatusCode, checkResp.errorMessage())
 		}

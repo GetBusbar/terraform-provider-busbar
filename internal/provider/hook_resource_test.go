@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 )
 
 // TestAccHookResource exercises the full lifecycle of a routing hook against a
@@ -51,7 +52,7 @@ resource "busbar_hook" "test" {
 					resource.TestCheckResourceAttr("busbar_hook.test", "on_error", "nothing"),
 				),
 			},
-			// Replace in place (PUT): change timeout, priority, and settings.
+			// Update in place (PUT): change timeout, priority, and settings.
 			{
 				Config: replacements.Replace(`
 provider "busbar" {}
@@ -66,6 +67,11 @@ resource "busbar_hook" "test" {
   settings   = jsonencode({ threshold = 0.9 })
 }
 `),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("busbar_hook.test", plancheck.ResourceActionUpdate),
+					},
+				},
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr("busbar_hook.test", "timeout_ms", "120"),
 					resource.TestCheckResourceAttr("busbar_hook.test", "priority", "9"),
