@@ -120,7 +120,7 @@ func TestConfigCreateReconcilesAcknowledgedApply(t *testing.T) {
 					reads.Add(1)
 					w.Header().Set("ETag", tc.liveETag)
 					w.WriteHeader(tc.readStatus)
-					_, _ = io.WriteString(w, `{"version":42}`)
+					_, _ = io.WriteString(w, `{"version":1,"config_generation":42}`)
 				default:
 					t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
 					w.WriteHeader(http.StatusBadRequest)
@@ -158,6 +158,60 @@ func TestConfigCreateReconcilesAcknowledgedApply(t *testing.T) {
 			if model.ID.ValueString() != configSingletonID || model.ConfigVersion.ValueInt64() != 42 ||
 				diags.HasError() || string(raw) != string(encodeETag(tc.ackETag)) {
 				t.Fatalf("incorrect recovered state: %v, ETag %s, diagnostics %v", model, raw, diags)
+			}
+		})
+	}
+}
+
+func TestConfigReadPrefersConfigGenerationOverSchemaVersion(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		body      string
+		want      int64
+		wantError string
+	}{
+		{"busbar_1_6_generation", `{"version":1,"config_generation":42}`, 42, ""},
+		{"legacy_1_5_fallback", `{"version":7}`, 7, ""},
+		{"missing_both", `{}`, 0, "Failed to read config"},
+		{"overflow_generation", `{"version":1,"config_generation":9223372036854775808}`, 0, "Failed to read config"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.Method != http.MethodGet || req.URL.Path != adminPrefix+"/config" {
+					t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("ETag", hookGeneration8)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer server.Close()
+			var r configResource
+			r.client = newAdminClient(server.URL, "token", server.Client())
+			ctx := context.Background()
+			plan := configPlan(t, &r)
+			state := tfsdk.State{Schema: plan.Schema}
+			prior := configModel{
+				ID:            types.StringValue(configSingletonID),
+				Document:      types.StringValue(`{"config":{}}`),
+				ConfigVersion: types.Int64Value(1),
+			}
+			if diags := state.Set(ctx, &prior); diags.HasError() {
+				t.Fatal(diags)
+			}
+			response := resource.ReadResponse{State: state}
+			initializePrivate(&response.Private)
+			r.Read(ctx, resource.ReadRequest{State: state}, &response)
+			assertDiagnostic(t, response.Diagnostics, tc.wantError)
+			if tc.wantError != "" {
+				return
+			}
+			var got configModel
+			if diags := response.State.Get(ctx, &got); diags.HasError() {
+				t.Fatal(diags)
+			}
+			if got.ConfigVersion.ValueInt64() != tc.want {
+				t.Fatalf("config_version = %d, want %d", got.ConfigVersion.ValueInt64(), tc.want)
 			}
 		})
 	}
