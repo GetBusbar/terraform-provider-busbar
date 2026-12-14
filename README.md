@@ -99,9 +99,13 @@ terraform plan                     # reads busbar_info against the live gateway
 With dev overrides, skip `terraform init` — Terraform prints a warning that the
 provider is dev-overridden, which is expected.
 
-## Acceptance tests
+## Lifecycle and acceptance tests
 
-Gated on `TF_ACC`; require a reachable gateway:
+`go-check` runs protocol-level plan, apply, replacement planning, and destroy
+tests against an in-process HTTP stub as part of `go test ./...`.
+
+`scripts/acceptance/test.sh` runs acceptance tests against a live Busbar gateway
+with `TF_ACC=1`. For local acceptance, `make testacc` supplies that setting:
 
 ```sh
 BUSBAR_ENDPOINT=http://localhost:8081 \

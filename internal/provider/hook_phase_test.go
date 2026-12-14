@@ -171,6 +171,7 @@ func TestHookPhaseRequestsAndReadback(t *testing.T) {
 						t.Errorf("refresh method = %q, want GET", req.Method)
 					}
 					if calls == mutationCall && method == http.MethodPost {
+						w.Header().Set("ETag", hookGeneration8)
 						w.WriteHeader(http.StatusCreated)
 					}
 					phaseJSON, firesJSON := tc.phaseJSON, tc.firesJSON

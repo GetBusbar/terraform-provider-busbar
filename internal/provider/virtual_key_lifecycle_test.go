@@ -558,13 +558,14 @@ func TestKeyMintReconcilesPersistedPendingAction(t *testing.T) {
 		receipt       string
 		expectedID    string
 		wantReadError string
+		wantWarning   string
 		wantDelete    int32
 	}{
-		{"applied", `"state":"applied","status":201,"response":{"id":"vk_recovered","token":"signed"}`, "vk_recovered", "", 1},
-		{"applied_missing_credential", `"state":"applied","status":201,"response":{"id":"vk_recovered"}`, "vk_recovered", "Recovered virtual key credential unavailable", 1},
-		{"rejected", `"state":"rejected","status":400`, "", "", 0},
-		{"in_flight", `"state":"in_flight"`, "", "Pending virtual key mint", 0},
-		{"expired_or_unknown", "", "", "Pending virtual key mint", 0},
+		{"applied", `"state":"applied","status":201,"response":{"id":"vk_recovered","token":"signed"}`, "vk_recovered", "", "", 1},
+		{"applied_missing_credential", `"state":"applied","status":201,"response":{"id":"vk_recovered"}`, "vk_recovered", "", "Recovered virtual key credential unavailable", 1},
+		{"rejected", `"state":"rejected","status":400`, "", "", "", 0},
+		{"in_flight", `"state":"in_flight"`, "", "Pending virtual key mint", "", 0},
+		{"expired_or_unknown", "", "", "Pending virtual key mint", "", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -635,6 +636,7 @@ func TestKeyMintReconcilesPersistedPendingAction(t *testing.T) {
 			nextApply := virtualKeyResource{}
 			nextApply.client = newAdminClient(server.URL, "token", server.Client())
 			read := resource.ReadResponse{State: prior}
+			initializePrivate(&read.Private)
 			nextApply.Read(ctx, resource.ReadRequest{State: prior}, &read)
 			assertDiagnostic(t, read.Diagnostics, tc.wantReadError)
 			if tc.expectedID != "" {
@@ -642,12 +644,20 @@ func TestKeyMintReconcilesPersistedPendingAction(t *testing.T) {
 				if diags := read.State.Get(ctx, &recovered); diags.HasError() || !read.State.Raw.IsFullyKnown() || recovered.ID.ValueString() != tc.expectedID || recovered.CreatedAt.ValueInt64() != 10 {
 					t.Fatalf("receipt did not restore fully known key state: %v", diags)
 				}
-				if tc.wantReadError == "" {
+				raw, diags := read.Private.GetKey(ctx, keyETagState)
+				if diags.HasError() || string(raw) != string(encodeETag(`"key.1"`)) {
+					t.Fatalf("receipt recovery did not store the key ETag: %s %v", raw, diags)
+				}
+				if tc.wantWarning == "" {
 					if recovered.Token.ValueString() != "signed" {
 						t.Fatal("receipt did not restore the token")
 					}
 				} else {
-					detail := read.Diagnostics.Errors()[0].Detail()
+					warnings := read.Diagnostics.Warnings()
+					if len(warnings) != 1 || warnings[0].Summary() != tc.wantWarning {
+						t.Fatalf("expected recovery warning, got %v", read.Diagnostics)
+					}
+					detail := warnings[0].Detail()
 					if !recovered.Token.IsNull() || !strings.Contains(detail, "id=vk_recovered") || !strings.Contains(detail, "terraform apply -replace") {
 						t.Fatal("missing credential did not preserve identity and explain how to recover")
 					}
@@ -664,11 +674,11 @@ func TestKeyMintReconcilesPersistedPendingAction(t *testing.T) {
 
 			// A replacement with refresh disabled must also resolve the saved
 			// action before Terraform can complete deletion and call Create. If
-			// recovery returned the real ID with an error, it can be deleted directly.
+			// recovery returned the real ID with a warning, it can be deleted directly.
 			var deleted resource.DeleteResponse
 			deleteState := prior
 			wantLookups := int32(3)
-			if tc.expectedID != "" && tc.wantReadError != "" {
+			if tc.wantWarning != "" {
 				deleteState = read.State
 				wantLookups = 2
 			}
@@ -680,6 +690,87 @@ func TestKeyMintReconcilesPersistedPendingAction(t *testing.T) {
 			assertDiagnostic(t, deleted.Diagnostics, wantDeleteError)
 			if posts.Load() != 2 || deletes.Load() != tc.wantDelete || lookups.Load() != wantLookups {
 				t.Fatalf("POSTs = %d, DELETEs = %d, operation lookups = %d", posts.Load(), deletes.Load(), lookups.Load())
+			}
+		})
+	}
+}
+
+func TestKeyMintReconcilesIncompleteMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		replay, readFails bool
+	}{
+		{name: "initial response"},
+		{name: "replayed response", replay: true},
+		{name: "readback failure", readFails: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var posts, reads atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				switch req.Method + " " + req.URL.Path {
+				case "POST " + adminPrefix + "/keys":
+					if posts.Add(1) == 1 && tc.replay {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					w.WriteHeader(http.StatusCreated)
+					_, _ = io.WriteString(w, `{"id":"vk_minted","name":"key","enabled":true,"token":"signed","issued":[{"kind":"sigv4","public_id":"public","secret":"private"}]}`)
+				case "GET " + adminPrefix + "/keys/vk_minted":
+					reads.Add(1)
+					if tc.readFails {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					w.Header().Set("ETag", `"key.2"`)
+					_, _ = io.WriteString(w, `{"id":"vk_minted","name":"key","enabled":true,"state":"active","created_at":10,"allowed_pools":null,"group":null,"labels":{},"expires_at":99}`)
+				default:
+					t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer server.Close()
+
+			ctx := context.Background()
+			model := unknownKeyPlan()
+			model.Issue = types.StringValue("sigv4")
+			plan := tfsdk.Plan{Schema: keySchema(t).Schema}
+			if diags := plan.Set(ctx, &model); diags.HasError() {
+				t.Fatal(diags)
+			}
+			var r virtualKeyResource
+			r.client = newAdminClient(server.URL, "token", server.Client())
+			response := resource.CreateResponse{State: tfsdk.State{Schema: plan.Schema}}
+			initializePrivate(&response.Private)
+			r.Create(ctx, resource.CreateRequest{Plan: plan}, &response)
+			if diags := response.State.Get(ctx, &model); diags.HasError() || !response.State.Raw.IsFullyKnown() {
+				t.Fatalf("mint did not preserve fully known state: %v", diags)
+			}
+			if model.ID.ValueString() != "vk_minted" || model.Token.ValueString() != "signed" ||
+				model.IssuedPublicID.ValueString() != "public" || model.IssuedSecret.ValueString() != "private" {
+				t.Fatal("mint lost the ID or once-only credentials")
+			}
+			wantPosts := int32(1)
+			if tc.replay {
+				wantPosts++
+			}
+			if posts.Load() != wantPosts || reads.Load() != 1 {
+				t.Fatalf("POSTs = %d, readbacks = %d", posts.Load(), reads.Load())
+			}
+			if tc.readFails {
+				assertDiagnostic(t, response.Diagnostics, "Incomplete virtual key create response")
+				if !strings.Contains(response.Diagnostics.Errors()[0].Detail(), "metadata readback failed") ||
+					!model.CreatedAt.IsNull() || !model.State.IsNull() {
+					t.Fatal("failed readback did not report the cause and leave missing metadata null")
+				}
+				return
+			}
+			assertDiagnostic(t, response.Diagnostics, "")
+			if model.CreatedAt.ValueInt64() != 10 || model.State.ValueString() != "active" || model.ExpiresAt.ValueInt64() != 99 {
+				t.Fatal("mint did not apply readback metadata")
+			}
+			raw, diags := response.Private.GetKey(ctx, keyETagState)
+			if diags.HasError() || string(raw) != string(encodeETag(`"key.2"`)) {
+				t.Fatalf("mint did not retain readback ETag: %s %v", raw, diags)
 			}
 		})
 	}

@@ -331,10 +331,12 @@ func (r *hookResource) Create(ctx context.Context, req resource.CreateRequest, r
 	}
 	httpResp, postErr := r.client.doIfMatch(ctx, http.MethodPost, hooksPath, body, etag)
 	if httpResp == nil {
+		r.client.invalidateHookNames()
 		resp.Diagnostics.AddError("Hook registration could not be confirmed", "The POST response was lost, so ownership cannot be verified without an HTTP 201 acknowledgement. Inspect the gateway and import the hook if this apply created it.")
 		return
 	}
 	if httpResp.StatusCode != http.StatusCreated {
+		r.client.invalidateHookNames()
 		resp.Diagnostics.AddError(
 			"busbar rejected the hook registration",
 			fmt.Sprintf("POST /api/v1/admin/hooks returned %d: %s", httpResp.StatusCode, httpResp.errorMessage()),
@@ -347,14 +349,15 @@ func (r *hookResource) Create(ctx context.Context, req resource.CreateRequest, r
 	if strongETag(httpResp.ETag) {
 		version = httpResp.ETag
 	}
-	r.client.recordConfigTransition(etag, version)
-	if postErr != nil || httpResp.decode(&view) != nil || view.validate() != nil || view.Name != body.Name {
+	if version == "" || postErr != nil || httpResp.decode(&view) != nil || view.validate() != nil || view.Name != body.Name {
 		recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
 		if recovered, recoveredVersion := r.recoverHookCreate(recovery, body, etag, version); recovered != nil {
 			view, version = *recovered, recoveredVersion
 			resp.Diagnostics.AddWarning("Recovered hook registration", "The gateway readback confirmed the hook after an incomplete registration response.")
 		} else {
+			r.client.recordConfigTransition(etag, version)
+			r.client.invalidateHookNames()
 			// The 201 confirms ownership of the name. Preserve it even
 			// when readback is unavailable, so Terraform can reconcile it.
 			stateCtx := context.WithoutCancel(ctx)
@@ -367,6 +370,7 @@ func (r *hookResource) Create(ctx context.Context, req resource.CreateRequest, r
 			return
 		}
 	}
+	r.client.recordHookMutation(etag, version, body.Name, true)
 	applyHookView(&plan, &view)
 	stateCtx := context.WithoutCancel(ctx)
 	resp.Diagnostics.Append(resp.State.Set(stateCtx, &plan)...)
@@ -420,9 +424,18 @@ func hookIdentityMatches(view hookView, name, module, kind, prompt, user string)
 		target != nil && *target == module && *view.Prompt == prompt && *view.User == user
 }
 
-// hookCreateVersion checks every page at one configuration generation.
+// hookCreateVersion uses a generation-bound snapshot or reads every registry page.
 func (r *hookResource) hookCreateVersion(ctx context.Context, name string) (string, error) {
+	if version := r.client.hookNamesETag; version != "" {
+		// A stale negative still requires If-Match on POST. Recheck a positive
+		// so an external deletion cannot cause a false duplicate rejection.
+		if _, exists := r.client.hookNames[name]; !exists {
+			return version, nil
+		}
+		r.client.invalidateHookNames()
+	}
 	var version, cursor string
+	names := make(map[string]struct{})
 	seen := make(map[string]bool)
 	for {
 		endpoint := hooksPath
@@ -456,15 +469,17 @@ func (r *hookResource) hookCreateVersion(ctx context.Context, name string) (stri
 			if hook.Name == "" {
 				return "", fmt.Errorf("the gateway omitted a hook name")
 			}
-			if hook.Name == name {
-				return "", fmt.Errorf("hook %q already exists; import it before managing it with Terraform", name)
-			}
+			names[hook.Name] = struct{}{}
 		}
 		var next *string
 		if err := json.Unmarshal(page.Next, &next); err != nil {
 			return "", fmt.Errorf("the gateway returned an invalid hook registry cursor")
 		}
 		if next == nil {
+			r.client.hookNamesETag, r.client.hookNames = version, names
+			if _, exists := names[name]; exists {
+				return "", fmt.Errorf("hook %q already exists; import it before managing it with Terraform", name)
+			}
 			return version, nil
 		}
 		cursor = *next
@@ -558,6 +573,9 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	defer r.client.unlockConfigMutation()
 
 	current, err := r.client.do(ctx, http.MethodGet, hookPath(plan.Name.ValueString()), nil)
+	if current != nil && current.ETag != r.client.hookNamesETag {
+		r.client.invalidateHookNames()
+	}
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to read hook before update", err.Error())
 		return
@@ -662,6 +680,7 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	cfg.Signals = &existing.Signals
 	body := putHookReq{Config: cfg}
 
+	r.client.invalidateHookNames()
 	httpResp, err := r.client.doIfMatch(ctx, http.MethodPut, hookPath(plan.Name.ValueString()), body, current.ETag)
 	if httpResp != nil && httpResp.StatusCode == http.StatusOK {
 		r.client.recordConfigTransition(current.ETag, httpResp.ETag)
@@ -747,6 +766,9 @@ func (r *hookResource) Delete(ctx context.Context, req resource.DeleteRequest, r
 	}
 	version = r.client.resolveConfigETag(version)
 	httpResp, err := r.client.doIfMatch(ctx, http.MethodDelete, hookPath(state.Name.ValueString()), nil, version)
+	if httpResp == nil || httpResp.StatusCode != http.StatusNoContent {
+		r.client.invalidateHookNames()
+	}
 	if httpResp.versionConflict() {
 		resp.Diagnostics.AddError("Hook changed since planning", "Refresh and create a new plan before deleting this hook.")
 		return
@@ -767,7 +789,7 @@ func (r *hookResource) Delete(ctx context.Context, req resource.DeleteRequest, r
 				next = current.ETag
 			}
 		}
-		r.client.recordConfigTransition(version, next)
+		r.client.recordHookMutation(version, next, state.Name.ValueString(), false)
 	} else if httpResp.StatusCode != http.StatusNotFound {
 		resp.Diagnostics.AddError(
 			"busbar rejected the hook delete",
