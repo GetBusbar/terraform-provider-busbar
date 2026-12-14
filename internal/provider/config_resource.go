@@ -109,7 +109,7 @@ func (r *configResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 }
 
 // apply returns whether to save state. An acknowledged apply can have an unknown generation.
-func (r *configResource) apply(ctx context.Context, document, etag string, diags *diag.Diagnostics) (types.Int64, string, bool) {
+func (r *configResource) apply(ctx context.Context, document, etag string, creating bool, diags *diag.Diagnostics) (types.Int64, string, bool) {
 	payload, err := json.Marshal(json.RawMessage(document))
 	if err != nil {
 		diags.AddError("Invalid config document", "document must be valid JSON")
@@ -172,7 +172,11 @@ func (r *configResource) apply(ctx context.Context, document, etag string, diags
 				return types.Int64Value(version), acknowledged, true
 			}
 		}
-		diags.AddError("Config apply acknowledged but readback could not confirm it", "The gateway returned HTTP 200 and may already have applied the configuration. Inspect GET /api/v1/admin/config and run terraform refresh before creating a new plan.")
+		nextStep := "run terraform refresh before creating a new plan"
+		if creating {
+			nextStep = "import the singleton (terraform import busbar_config.<name> config) if it was applied before creating a new plan"
+		}
+		diags.AddError("Config apply acknowledged but readback could not confirm it", fmt.Sprintf("The gateway returned HTTP 200 and may already have applied the configuration. Inspect GET /api/v1/admin/config and %s.", nextStep))
 		return types.Int64Null(), "", false
 	}
 	if len(view.ReloadToApply) > 0 {
@@ -223,7 +227,7 @@ func (r *configResource) Create(ctx context.Context, req resource.CreateRequest,
 			return
 		}
 	}
-	next, saved := r.applyPlan(ctx, req.Plan, &resp.State, etag, &resp.Diagnostics)
+	next, saved := r.applyPlan(ctx, req.Plan, &resp.State, etag, true, &resp.Diagnostics)
 	if saved && resp.Private != nil {
 		stateCtx := context.WithoutCancel(ctx)
 		resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, configETagState, encodeETag(next))...)
@@ -233,14 +237,14 @@ func (r *configResource) Create(ctx context.Context, req resource.CreateRequest,
 	}
 }
 
-func (r *configResource) applyPlan(ctx context.Context, plan tfsdk.Plan, state *tfsdk.State, etag string, diags *diag.Diagnostics) (string, bool) {
+func (r *configResource) applyPlan(ctx context.Context, plan tfsdk.Plan, state *tfsdk.State, etag string, creating bool, diags *diag.Diagnostics) (string, bool) {
 	var model configModel
 	diags.Append(plan.Get(ctx, &model)...)
 	if diags.HasError() {
 		return "", false
 	}
 
-	version, next, ok := r.apply(ctx, model.Document.ValueString(), etag, diags)
+	version, next, ok := r.apply(ctx, model.Document.ValueString(), etag, creating, diags)
 	if !ok {
 		return "", false
 	}
@@ -386,7 +390,7 @@ func (r *configResource) Update(ctx context.Context, req resource.UpdateRequest,
 		resp.Diagnostics.AddError("Missing or invalid stored config ETag", "Refresh and create a new plan before applying the configuration.")
 		return
 	}
-	next, saved := r.applyPlan(ctx, req.Plan, &resp.State, etag, &resp.Diagnostics)
+	next, saved := r.applyPlan(ctx, req.Plan, &resp.State, etag, false, &resp.Diagnostics)
 	if saved && resp.Private != nil {
 		stateCtx := context.WithoutCancel(ctx)
 		resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, configETagState, encodeETag(next))...)

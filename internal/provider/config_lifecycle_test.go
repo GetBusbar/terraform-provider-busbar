@@ -158,7 +158,7 @@ func TestConfigCreateReconcilesAcknowledgedApply(t *testing.T) {
 			if tc.wantError != "" {
 				detail := response.Diagnostics.Errors()[0].Detail()
 				if !response.State.Raw.IsNull() || !strings.Contains(detail, "HTTP 200") ||
-					!strings.Contains(detail, "terraform refresh") || !strings.Contains(detail, "GET /api/v1/admin/config") {
+					!strings.Contains(detail, "terraform import") || !strings.Contains(detail, "GET /api/v1/admin/config") {
 					t.Fatalf("ambiguous apply was not reported with reconciliation instructions: %s", detail)
 				}
 				return
