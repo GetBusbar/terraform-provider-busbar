@@ -2284,4 +2284,53 @@ func TestKeyReadFailedGetSavesRecoveredReceiptAndProbesIncompleteIssued(t *testi
 			t.Fatalf("expected receipt probe for incomplete issued credential, got %d", receipts)
 		}
 	})
+
+	t.Run("identical incomplete issued receipt does not warn and saved etag guards destroy", func(t *testing.T) {
+		var deleteIfMatch string
+		transport := mutationTestTransport(func(req *http.Request) (*http.Response, error) {
+			header := make(http.Header)
+			switch req.Method + " " + req.URL.Path {
+			case "GET " + adminPrefix + "/keys/vk_1":
+				return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: header, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+			case "GET " + adminPrefix + "/operations/terraform-mint-act":
+				return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(strings.NewReader(`{"idempotency_key":"terraform-mint-act","state":"applied","status":201,"response":{"id":"vk_1","etag":"\"key.1\"","token":"signed","issued":[{"kind":"sigv4","public_id":"public","secret":""}]}}`))}, nil
+			case "DELETE " + adminPrefix + "/keys/vk_1":
+				deleteIfMatch = req.Header.Get("If-Match")
+				return &http.Response{StatusCode: http.StatusNoContent, Header: header, Body: io.NopCloser(strings.NewReader(""))}, nil
+			default:
+				t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+				return &http.Response{StatusCode: http.StatusBadRequest, Header: header, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+			}
+		})
+		r := virtualKeyResource{managedResource: managedResource{client: newAdminClient("http://gateway.example", "token", &http.Client{Transport: transport})}}
+		schema := keySchema(t).Schema
+		model := nullKeyModel("terraform-mint-act")
+		model.Issue = types.StringValue("sigv4")
+		state := tfsdk.State{Schema: schema}
+		if diags := state.Set(ctx, &model); diags.HasError() {
+			t.Fatal(diags)
+		}
+		tok := "signed"
+		first := resource.ReadResponse{State: state}
+		initializePrivate(&first.Private)
+		raw, _ := json.Marshal(pendingKeyMint{
+			ActionID: "terraform-mint-act", KeyID: "vk_1", ETag: `"key.1"`, Token: &tok,
+			Issued: []issuedCredential{{Kind: "sigv4", PublicID: "public", Secret: ""}},
+		})
+		if diags := first.Private.SetKey(ctx, keyPendingMintState, raw); diags.HasError() {
+			t.Fatal(diags)
+		}
+		r.Read(ctx, resource.ReadRequest{State: state, Private: first.Private}, &first)
+		assertDiagnostic(t, first.Diagnostics, "Failed to read virtual key")
+		if len(first.Diagnostics.Warnings()) != 0 {
+			t.Fatalf("identical incomplete receipt unexpectedly warned: %v", first.Diagnostics.Warnings())
+		}
+
+		deleted := resource.DeleteResponse{State: state, Private: first.Private}
+		r.Delete(ctx, resource.DeleteRequest{State: state, Private: first.Private}, &deleted)
+		assertDiagnostic(t, deleted.Diagnostics, "")
+		if deleteIfMatch != `"key.1"` {
+			t.Fatalf("DELETE If-Match = %q, want %q", deleteIfMatch, `"key.1"`)
+		}
+	})
 }

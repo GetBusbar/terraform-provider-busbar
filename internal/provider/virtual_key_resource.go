@@ -40,6 +40,7 @@ var errKeyDeleteVersionConflict = errors.New("virtual key changed since planning
 type pendingKeyMint struct {
 	ActionID          string `json:"action_id,omitempty"`
 	KeyID             string `json:"key_id,omitempty"`
+	ETag              string `json:"etag,omitempty"`
 	DisableOnRecovery bool   `json:"disable_on_recovery"`
 	// These credentials are withheld until a live read verifies KeyID.
 	Token  *string            `json:"token,omitempty"`
@@ -597,6 +598,10 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 			changed := false
 			if pending.KeyID != id {
 				pending.KeyID = id
+				changed = true
+			}
+			if pending.ETag == "" && strongETag(receipt.ETag) {
+				pending.ETag = receipt.ETag
 				changed = true
 			}
 			if (pending.Token == nil || *pending.Token == "") && receipt.Token != nil && *receipt.Token != "" {
@@ -1271,17 +1276,17 @@ func (r *virtualKeyResource) Delete(ctx context.Context, req resource.DeleteRequ
 	var etag string
 	action, explicitPlaceholder := strings.CutPrefix(id, "pending:")
 	if explicitPlaceholder || strings.HasPrefix(id, pendingMintPrefix) {
-		var resolvedID string
+		var resolvedID, resolvedETag string
 		if req.Private != nil {
 			if raw, diags := req.Private.GetKey(ctx, keyPendingMintState); !diags.HasError() && len(raw) != 0 {
 				var pending pendingKeyMint
 				if json.Unmarshal(raw, &pending) == nil && pending.KeyID != "" && pending.ActionID == action {
-					resolvedID = pending.KeyID
+					resolvedID, resolvedETag = pending.KeyID, pending.ETag
 				}
 			}
 		}
 		if resolvedID != "" {
-			id = resolvedID
+			id, etag = resolvedID, resolvedETag
 		} else {
 			minted, _, err := r.resolveMint(ctx, action)
 			if errors.Is(err, errMintReceiptNotFound) {
