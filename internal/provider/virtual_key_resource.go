@@ -602,7 +602,6 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 			}
 			if pending.ETag == "" && strongETag(receipt.ETag) {
 				pending.ETag = receipt.ETag
-				changed = true
 			}
 			if (pending.Token == nil || *pending.Token == "") && receipt.Token != nil && *receipt.Token != "" {
 				pending.Token = receipt.Token
@@ -1312,6 +1311,14 @@ func (r *virtualKeyResource) Delete(ctx context.Context, req resource.DeleteRequ
 		if len(storedETag) != 0 && json.Unmarshal(storedETag, &etag) != nil {
 			resp.Diagnostics.AddError("Invalid stored key version", "Refresh and create a new plan before deleting this key.")
 			return
+		}
+		if etag == "" {
+			if raw, diags := req.Private.GetKey(ctx, keyPendingMintState); !diags.HasError() && len(raw) != 0 {
+				var pending pendingKeyMint
+				if json.Unmarshal(raw, &pending) == nil && pending.KeyID == id && strongETag(pending.ETag) {
+					etag = pending.ETag
+				}
+			}
 		}
 	}
 	if err := r.deleteKey(ctx, id, etag); errors.Is(err, errKeyDeleteVersionConflict) {
