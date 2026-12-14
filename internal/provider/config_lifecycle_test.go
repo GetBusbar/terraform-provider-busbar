@@ -322,14 +322,20 @@ func TestConfigApplyGenerationFallback(t *testing.T) {
 func TestConfigReadPrefersConfigGenerationOverSchemaVersion(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
+		etag      string
 		body      string
 		want      int64
 		wantError string
 	}{
-		{"busbar_1_6_generation", `{"version":1,"config_generation":42}`, 42, ""},
-		{"legacy_1_5_fallback", `{"version":7}`, 7, ""},
-		{"missing_both", `{}`, 0, "Failed to read config"},
-		{"overflow_generation", `{"version":1,"config_generation":9223372036854775808}`, 0, "Failed to read config"},
+		{"matching generation", `"dep_1.42"`, `{"version":1,"config_generation":42}`, 42, ""},
+		{"generation from ETag", `"dep_1.42"`, `{"version":1}`, 42, ""},
+		{"generation disagrees with ETag", `"dep_1.42"`, `{"config_generation":99}`, 0, "gateway config_generation disagrees with config ETag"},
+		{"body generation with opaque ETag", `"opaque.7"`, `{"version":1,"config_generation":42}`, 42, ""},
+		{"no generation with opaque ETag", `"opaque.7"`, `{"version":1}`, 0, "the gateway omitted config_generation"},
+		{"no generation with weak ETag", `W/"dep_1.42"`, `{"version":1}`, 0, "the gateway omitted config_generation"},
+		{"legacy fallback", "", `{"version":7}`, 7, ""},
+		{"missing both", "", `{}`, 0, "the gateway omitted config_generation"},
+		{"overflow generation", "", `{"version":1,"config_generation":9223372036854775808}`, 0, "config_generation exceeds the Terraform integer range"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -338,7 +344,9 @@ func TestConfigReadPrefersConfigGenerationOverSchemaVersion(t *testing.T) {
 					w.WriteHeader(http.StatusBadRequest)
 					return
 				}
-				w.Header().Set("ETag", hookGeneration8)
+				if tc.etag != "" {
+					w.Header().Set("ETag", tc.etag)
+				}
 				_, _ = io.WriteString(w, tc.body)
 			}))
 			defer server.Close()
@@ -358,10 +366,14 @@ func TestConfigReadPrefersConfigGenerationOverSchemaVersion(t *testing.T) {
 			response := resource.ReadResponse{State: state}
 			initializePrivate(&response.Private)
 			r.Read(ctx, resource.ReadRequest{State: state}, &response)
-			assertDiagnostic(t, response.Diagnostics, tc.wantError)
 			if tc.wantError != "" {
+				assertDiagnostic(t, response.Diagnostics, "Failed to read config")
+				if got := response.Diagnostics.Errors()[0].Detail(); got != tc.wantError {
+					t.Fatalf("Read error = %q, want %q", got, tc.wantError)
+				}
 				return
 			}
+			assertDiagnostic(t, response.Diagnostics, "")
 			var got configModel
 			if diags := response.State.Get(ctx, &got); diags.HasError() {
 				t.Fatal(diags)

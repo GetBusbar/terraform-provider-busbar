@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -25,11 +26,14 @@ import (
 )
 
 const (
-	virtualKeysPath     = "/keys"
-	keyETagState        = "key_etag"
-	keyPendingMintState = "key_pending_mint"
-	pendingMintPrefix   = "terraform-mint-"
+	virtualKeysPath            = "/keys"
+	keyETagState               = "key_etag"
+	keyPendingMintState        = "key_pending_mint"
+	keyImportedCreateOnlyState = "key_imported_create_only"
+	pendingMintPrefix          = "terraform-mint-"
 )
+
+var errMintReceiptNotFound = errors.New("mint receipt not found")
 
 type pendingKeyMint struct {
 	ActionID          string `json:"action_id,omitempty"`
@@ -477,11 +481,16 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 
 func replaceKnownKeySetting() planmodifier.String {
 	return stringplanmodifier.RequiresReplaceIf(
-		func(_ context.Context, req planmodifier.StringRequest, resp *stringplanmodifier.RequiresReplaceIfFuncResponse) {
-			resp.RequiresReplace = !req.StateValue.IsNull()
+		func(ctx context.Context, req planmodifier.StringRequest, resp *stringplanmodifier.RequiresReplaceIfFuncResponse) {
+			raw, diags := req.Private.GetKey(ctx, keyImportedCreateOnlyState)
+			resp.Diagnostics.Append(diags...)
+			if resp.Diagnostics.HasError() {
+				return
+			}
+			resp.RequiresReplace = !req.StateValue.IsNull() || len(raw) == 0
 		},
-		"Changing a previously recorded value requires replacement.",
-		"Changing a previously recorded value requires replacement.",
+		"Changing this value requires replacement unless it was unrecorded during import.",
+		"Changing this value requires replacement unless it was unrecorded during import.",
 	)
 }
 
@@ -690,6 +699,9 @@ func (r *virtualKeyResource) Update(ctx context.Context, req resource.UpdateRequ
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 	if resp.Private != nil {
 		resp.Diagnostics.Append(resp.Private.SetKey(ctx, keyETagState, encodeETag(view.ETag))...)
+		if !resp.Diagnostics.HasError() {
+			resp.Diagnostics.Append(resp.Private.SetKey(ctx, keyImportedCreateOnlyState, nil)...)
+		}
 	}
 }
 
@@ -838,7 +850,7 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 }
 
 // resolveMint reports whether receipt lookup has reached a terminal outcome.
-// Callers without a verified key ID must still keep the pending action on error.
+// A missing receipt is reported separately from other terminal lookup failures.
 func (r *virtualKeyResource) resolveMint(ctx context.Context, action string) (*keyView, bool, error) {
 	response, err := r.client.do(ctx, http.MethodGet, "/operations/"+url.PathEscape(action), nil)
 	if err == nil && response.StatusCode == http.StatusOK {
@@ -858,6 +870,9 @@ func (r *virtualKeyResource) resolveMint(ctx context.Context, action string) (*k
 				return &minted, true, nil
 			}
 		}
+	}
+	if err == nil && (response.StatusCode == http.StatusNotFound || response.StatusCode == http.StatusGone) {
+		return nil, true, fmt.Errorf("%w for operation %s; verify the mint outcome on the gateway", errMintReceiptNotFound, action)
 	}
 	terminal := response != nil && (response.StatusCode == http.StatusNotFound ||
 		response.StatusCode == http.StatusGone || response.StatusCode == http.StatusForbidden)
@@ -1067,6 +1082,11 @@ func (r *virtualKeyResource) Delete(ctx context.Context, req resource.DeleteRequ
 	id := state.ID.ValueString()
 	if strings.HasPrefix(id, pendingMintPrefix) {
 		minted, _, err := r.resolveMint(ctx, id)
+		if errors.Is(err, errMintReceiptNotFound) {
+			resp.Diagnostics.AddWarning("Pending virtual key mint receipt not found",
+				fmt.Sprintf("The gateway has no receipt for operation %s. If the receipt may have expired, verify that no orphan virtual key exists on the gateway and revoke it if found.", id))
+			return
+		}
 		if err != nil {
 			resp.Diagnostics.AddError("Pending virtual key mint", err.Error())
 			return
@@ -1085,6 +1105,9 @@ func (r *virtualKeyResource) Delete(ctx context.Context, req resource.DeleteRequ
 // issued secret cannot be recovered (they are create-only), so they stay null.
 func (r *virtualKeyResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
+	if !resp.Diagnostics.HasError() {
+		resp.Diagnostics.Append(resp.Private.SetKey(ctx, keyImportedCreateOnlyState, []byte("1"))...)
+	}
 }
 
 // applyKeyView folds a keyView's metadata into the model (leaving the

@@ -38,7 +38,7 @@ resource "busbar_hook" "ranker" {
 ### Optional
 
 - `default` (Boolean) Whether this hook is the default for its stage. Defaults to false.
-- `global` (Boolean) Whether the hook itself is configured to apply globally (all pools). Defaults to false on creation. A global pool attachment can make the hook effective globally while this setting remains false. When the configured value is unknown, such as on import, the provider uses the effective value.
+- `global` (Boolean) Whether the hook fires globally across all pools (attached at pools.hooks). Defaults to false on creation. Omitting it on an existing hook preserves its current global attachment.
 - `on_empty` (String) Fallback policy when the hook yields an empty ranking: weighted, reject, or first. Unset reads back null.
 - `on_error` (String) Behavior when the hook errors/times out: a terminal (weighted, reject, first, nothing) or another hook name. Defaults to nothing.
 - `phase` (List of String) Configured pipeline stages: request, candidate, routing, or response. Omitted or empty selects all four core stages. Reads preserve the configured list.

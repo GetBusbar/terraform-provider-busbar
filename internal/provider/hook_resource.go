@@ -230,7 +230,7 @@ func (r *hookResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 			"global": schema.BoolAttribute{
 				Optional:    true,
 				Computed:    true,
-				Description: "Whether the hook itself is configured to apply globally (all pools). Defaults to false on creation. A global pool attachment can make the hook effective globally while this setting remains false. When the configured value is unknown, such as on import, the provider uses the effective value.",
+				Description: "Whether the hook fires globally across all pools (attached at pools.hooks). Defaults to false on creation. Omitting it on an existing hook preserves its current global attachment.",
 			},
 			"default": schema.BoolAttribute{
 				Optional:    true,
@@ -382,9 +382,6 @@ func (r *hookResource) Create(ctx context.Context, req resource.CreateRequest, r
 		}
 	}
 	r.client.recordHookMutation(etag, version, body.Name, true)
-	if plan.Global.IsUnknown() || plan.Global.IsNull() {
-		plan.Global = types.BoolValue(false)
-	}
 	applyHookView(&plan, &view)
 	stateCtx := context.WithoutCancel(ctx)
 	resp.Diagnostics.Append(resp.State.Set(stateCtx, &plan)...)
@@ -567,16 +564,13 @@ func (r *hookResource) Read(ctx context.Context, req resource.ReadRequest, resp 
 func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var plan hookModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
-	var state hookModel
-	if !req.State.Raw.IsNull() {
-		resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	}
 	if resp.Diagnostics.HasError() {
 		return
 	}
 	// Configuration distinguishes an omitted computed value from an expression
 	// that is still unknown. Never replace a definition using the latter.
 	omittedSettings := plan.Settings.IsNull() || plan.Settings.IsUnknown()
+	omittedGlobal := plan.Global.IsNull() || plan.Global.IsUnknown()
 	if !req.Config.Raw.IsNull() {
 		var configured types.String
 		resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("settings"), &configured)...)
@@ -588,6 +582,12 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 			return
 		}
 		omittedSettings = configured.IsNull()
+		var configuredGlobal types.Bool
+		resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("global"), &configuredGlobal)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		omittedGlobal = configuredGlobal.IsNull()
 	}
 
 	cfg, err := r.buildCfg(&plan)
@@ -723,15 +723,8 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 		// validate already checked that the live value is a string or null.
 		_ = json.Unmarshal(existing.OnEmpty, &cfg.OnEmpty)
 	}
-	if cfg.Global == nil {
-		if !state.Global.IsNull() && !state.Global.IsUnknown() {
-			cfg.Global = state.Global.ValueBoolPointer()
-			if plan.Global.IsUnknown() || plan.Global.IsNull() {
-				plan.Global = state.Global
-			}
-		} else {
-			cfg.Global = existing.Global
-		}
+	if omittedGlobal || cfg.Global == nil {
+		cfg.Global = existing.Global
 	}
 	if cfg.Default == nil {
 		cfg.Default = existing.Default
@@ -902,9 +895,7 @@ func applyHookView(m *hookModel, v *hookView) {
 	// Phase is the canonical configured list; only fires_at expands defaults or
 	// normalizes the effective stage set. Refresh it to expose remote drift.
 	m.Phase = stringList(v.Phase)
-	if !*v.Global || m.Global.IsNull() || m.Global.IsUnknown() {
-		m.Global = types.BoolValue(*v.Global)
-	}
+	m.Global = types.BoolValue(*v.Global)
 	// The gateway projects settings as key names only: keep the configured
 	// write-only bag, and record the server default {} when none was configured.
 	if m.Settings.IsUnknown() {

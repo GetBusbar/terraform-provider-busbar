@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -794,12 +795,16 @@ func TestKeyMintReconcilesPersistedPendingAction(t *testing.T) {
 		wantReadError string
 		wantWarning   string
 		wantDelete    int32
+		receiptStatus int
 	}{
-		{"applied", `"state":"applied","status":201,"response":{"id":"vk_recovered","token":"signed"}`, "vk_recovered", "", "", 1},
-		{"applied_missing_credential", `"state":"applied","status":201,"response":{"id":"vk_recovered"}`, "vk_recovered", "", "Recovered virtual key credential unavailable", 1},
-		{"rejected", `"state":"rejected","status":400`, "", "", "", 0},
-		{"in_flight", `"state":"in_flight"`, "", "Pending virtual key mint", "", 0},
-		{"expired_or_unknown", "", "", "Pending virtual key mint", "", 0},
+		{"applied", `"state":"applied","status":201,"response":{"id":"vk_recovered","token":"signed"}`, "vk_recovered", "", "", 1, http.StatusOK},
+		{"applied_missing_credential", `"state":"applied","status":201,"response":{"id":"vk_recovered"}`, "vk_recovered", "", "Recovered virtual key credential unavailable", 1, http.StatusOK},
+		{"rejected", `"state":"rejected","status":400`, "", "", "", 0, http.StatusOK},
+		{"in_flight", `"state":"in_flight"`, "", "Pending virtual key mint", "", 0, http.StatusOK},
+		{"not_found", "", "", "Pending virtual key mint", "", 0, http.StatusNotFound},
+		{"gone", "", "", "Pending virtual key mint", "", 0, http.StatusGone},
+		{"unavailable", "", "", "Pending virtual key mint", "", 0, http.StatusServiceUnavailable},
+		{"forbidden", "", "", "Pending virtual key mint", "", 0, http.StatusForbidden},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -831,8 +836,8 @@ func TestKeyMintReconcilesPersistedPendingAction(t *testing.T) {
 					}
 					if lookups.Add(1) == 1 {
 						w.WriteHeader(http.StatusServiceUnavailable)
-					} else if tc.receipt == "" {
-						w.WriteHeader(http.StatusNotFound)
+					} else if tc.receiptStatus != http.StatusOK {
+						w.WriteHeader(tc.receiptStatus)
 					} else {
 						_, _ = io.WriteString(w, `{"idempotency_key":"`+id+`",`+tc.receipt+`}`)
 					}
@@ -921,11 +926,47 @@ func TestKeyMintReconcilesPersistedPendingAction(t *testing.T) {
 			if tc.expectedID != "" {
 				wantDeleteError = ""
 			}
+			missingReceipt := tc.receiptStatus == http.StatusNotFound || tc.receiptStatus == http.StatusGone
+			if missingReceipt {
+				wantDeleteError = ""
+			}
 			assertDiagnostic(t, deleted.Diagnostics, wantDeleteError)
+			warnings := deleted.Diagnostics.Warnings()
+			if missingReceipt {
+				if len(warnings) != 1 || warnings[0].Summary() != "Pending virtual key mint receipt not found" ||
+					!strings.Contains(warnings[0].Detail(), "verify that no orphan virtual key exists") {
+					t.Fatalf("expected orphan-key warning, got %v", deleted.Diagnostics)
+				}
+			} else if len(warnings) != 0 {
+				t.Fatalf("unexpected delete warnings: %v", warnings)
+			}
 			if posts.Load() != 2 || deletes.Load() != tc.wantDelete || lookups.Load() != wantLookups {
 				t.Fatalf("POSTs = %d, DELETEs = %d, operation lookups = %d", posts.Load(), deletes.Load(), lookups.Load())
 			}
 		})
+	}
+}
+
+func TestKeyDeletePendingMintKeepsStateOnTransportFailure(t *testing.T) {
+	ctx := context.Background()
+	model := nullKeyModel(pendingMintPrefix + "transport-failure")
+	state := tfsdk.State{Schema: keySchema(t).Schema}
+	if diags := state.Set(ctx, &model); diags.HasError() {
+		t.Fatal(diags)
+	}
+	transport := mutationTestTransport(func(req *http.Request) (*http.Response, error) {
+		if req.Method != http.MethodGet || req.URL.Path != adminPrefix+"/operations/"+model.ID.ValueString() {
+			t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+		}
+		return nil, errors.New("connection lost")
+	})
+	var r virtualKeyResource
+	r.client = newAdminClient("http://gateway.example", "token", &http.Client{Transport: transport})
+	var response resource.DeleteResponse
+	r.Delete(ctx, resource.DeleteRequest{State: state}, &response)
+	assertDiagnostic(t, response.Diagnostics, "Pending virtual key mint")
+	if len(response.Diagnostics.Warnings()) != 0 {
+		t.Fatalf("transport failure was treated as a missing receipt: %v", response.Diagnostics)
 	}
 }
 
@@ -1485,50 +1526,116 @@ func TestKeyRevokedAfterPlanning(t *testing.T) {
 }
 
 func TestKeyCreateOnlyReplacementModifiers(t *testing.T) {
-	ctx := context.Background()
-	keySchema := keySchema(t).Schema
 	for _, attribute := range []struct {
-		name, original, changed string
+		name, value, changed, unsetName, unsetValue string
 	}{
-		{"expires_in", "90d", "30d"},
-		{"issue", "sigv4", "other"},
+		{"expires_in", "30d", "90d", "issue", "sigv4"},
+		{"issue", "sigv4", "other", "expires_in", "30d"},
 	} {
 		t.Run(attribute.name, func(t *testing.T) {
-			for _, tc := range []struct {
-				name          string
-				before, after types.String
-				replace       bool
-			}{
-				{"set after import", types.StringNull(), types.StringValue(attribute.original), false},
-				{"change known value", types.StringValue(attribute.original), types.StringValue(attribute.changed), true},
-				{"remove known value", types.StringValue(attribute.original), types.StringNull(), true},
-			} {
-				t.Run(tc.name, func(t *testing.T) {
-					state := tfsdk.State{Schema: keySchema}
-					model := nullKeyModel("vk_1")
-					if diags := state.Set(ctx, &model); diags.HasError() {
-						t.Fatal(diags)
-					}
-					if diags := state.SetAttribute(ctx, path.Root(attribute.name), tc.before); diags.HasError() {
-						t.Fatal(diags)
-					}
-					plan := tfsdk.Plan{Schema: keySchema, Raw: state.Raw}
-					if diags := plan.SetAttribute(ctx, path.Root(attribute.name), tc.after); diags.HasError() {
-						t.Fatal(diags)
-					}
-					req := planmodifier.StringRequest{State: state, Plan: plan, StateValue: tc.before, PlanValue: tc.after}
-					var replaced bool
-					for _, modifier := range keySchema.Attributes[attribute.name].(schema.StringAttribute).PlanModifiers {
+			ctx := context.Background()
+			currentSchema := keySchema(t).Schema
+			attrPath := path.Root(attribute.name)
+			const live = `{"id":"vk_1","name":"key","enabled":true,"state":"active","created_at":10,"expires_at":null,"allowed_pools":[],"group":null,"labels":{}}`
+			for _, origin := range []string{"create", "import"} {
+				t.Run(origin, func(t *testing.T) {
+					transport := mutationTestTransport(func(req *http.Request) (*http.Response, error) {
+						status, body := http.StatusOK, live
+						switch req.Method + " " + req.URL.Path {
+						case "GET " + adminPrefix + "/keys/vk_1":
+						case "POST " + adminPrefix + "/keys":
+							if origin != "create" {
+								t.Error("adopting an existing key minted a new one")
+							}
+							status = http.StatusCreated
+							body = strings.TrimSuffix(live, "}") + `,"token":"signed"}`
+						default:
+							t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+							status = http.StatusBadRequest
+						}
+						return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+					})
+					r := virtualKeyResource{}
+					r.client = newAdminClient("http://gateway.example", "token", &http.Client{Transport: transport})
+					refreshed := resource.ReadResponse{State: tfsdk.State{Schema: currentSchema}}
+					initializePrivate(&refreshed.Private)
+
+					checkReplacement := func(state tfsdk.State, name string, before, after types.String, want bool) {
+						t.Helper()
+						attrPath := path.Root(name)
+						if diags := state.SetAttribute(ctx, attrPath, before); diags.HasError() {
+							t.Fatal(diags)
+						}
+						plan := tfsdk.Plan{Schema: currentSchema, Raw: state.Raw}
+						if diags := plan.SetAttribute(ctx, attrPath, after); diags.HasError() {
+							t.Fatal(diags)
+						}
+						req := planmodifier.StringRequest{
+							State: state, Plan: plan, StateValue: before, PlanValue: after, Private: refreshed.Private,
+						}
+						modifier := currentSchema.Attributes[name].(schema.StringAttribute).PlanModifiers[0]
 						var resp planmodifier.StringResponse
 						modifier.PlanModifyString(ctx, req, &resp)
-						if resp.Diagnostics.HasError() {
-							t.Fatal(resp.Diagnostics)
+						if resp.Diagnostics.HasError() || resp.RequiresReplace != want {
+							t.Fatalf("%s -> %s requires replacement = %t, want %t: %v", before, after, resp.RequiresReplace, want, resp.Diagnostics)
 						}
-						replaced = replaced || resp.RequiresReplace
 					}
-					if replaced != tc.replace {
-						t.Fatalf("requires replacement = %t, want %t", replaced, tc.replace)
+
+					switch origin {
+					case "create":
+						model := unknownKeyPlan()
+						plan := tfsdk.Plan{Schema: currentSchema}
+						if diags := plan.Set(ctx, &model); diags.HasError() {
+							t.Fatal(diags)
+						}
+						created := resource.CreateResponse{State: refreshed.State, Private: refreshed.Private}
+						r.Create(ctx, resource.CreateRequest{Plan: plan}, &created)
+						assertDiagnostic(t, created.Diagnostics, "")
+						refreshed.State = created.State
+					case "import":
+						empty := tftypes.NewValue(currentSchema.Type().TerraformType(ctx), nil)
+						imported := resource.ImportStateResponse{
+							State: tfsdk.State{Schema: currentSchema, Raw: empty}, Private: refreshed.Private,
+						}
+						r.ImportState(ctx, resource.ImportStateRequest{ID: "vk_1"}, &imported)
+						assertDiagnostic(t, imported.Diagnostics, "")
+						refreshed.State = imported.State
 					}
+
+					r.Read(ctx, resource.ReadRequest{State: refreshed.State, Private: refreshed.Private}, &refreshed)
+					assertDiagnostic(t, refreshed.Diagnostics, "")
+					legacy := origin != "create"
+					raw, diags := refreshed.Private.GetKey(ctx, keyImportedCreateOnlyState)
+					if diags.HasError() || (len(raw) != 0) != legacy {
+						t.Fatalf("unexpected provenance after refresh: %q, %v", raw, diags)
+					}
+					unset, value := types.StringNull(), types.StringValue(attribute.value)
+					checkReplacement(refreshed.State, attribute.name, unset, value, !legacy)
+					checkReplacement(refreshed.State, attribute.name, value, types.StringValue(attribute.changed), true)
+					checkReplacement(refreshed.State, attribute.name, value, unset, true)
+					if !legacy {
+						return
+					}
+
+					plan := tfsdk.Plan{Schema: currentSchema, Raw: refreshed.State.Raw}
+					if diags := plan.SetAttribute(ctx, attrPath, value); diags.HasError() {
+						t.Fatal(diags)
+					}
+					updated := resource.UpdateResponse{State: refreshed.State, Private: refreshed.Private}
+					r.Update(ctx, resource.UpdateRequest{State: refreshed.State, Plan: plan, Private: refreshed.Private}, &updated)
+					assertDiagnostic(t, updated.Diagnostics, "")
+					var adopted types.String
+					if diags := updated.State.GetAttribute(ctx, attrPath, &adopted); diags.HasError() || !adopted.Equal(value) {
+						t.Fatalf("adopted value = %s, want %s: %v", adopted, value, diags)
+					}
+					if raw, diags := updated.Private.GetKey(ctx, keyImportedCreateOnlyState); diags.HasError() || len(raw) != 0 {
+						t.Fatalf("update retained provenance: %q, %v", raw, diags)
+					}
+					var unrecorded types.String
+					if diags := updated.State.GetAttribute(ctx, path.Root(attribute.unsetName), &unrecorded); diags.HasError() || !unrecorded.IsNull() {
+						t.Fatalf("unconfigured setting = %s, want null: %v", unrecorded, diags)
+					}
+					checkReplacement(updated.State, attribute.unsetName, unrecorded, types.StringValue(attribute.unsetValue), true)
 				})
 			}
 		})
