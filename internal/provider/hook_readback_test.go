@@ -129,7 +129,7 @@ func TestHookReadClearsModuleWithoutPluginTransport(t *testing.T) {
 	}))
 	defer server.Close()
 
-	r := hookResource{client: newAdminClient(server.URL, "token", server.Client())}
+	r := hookResource{managedResource: managedResource{client: newAdminClient(server.URL, "token", server.Client())}}
 	state := observerState(t, &r)
 	response := resource.ReadResponse{State: state}
 	r.Read(ctx, resource.ReadRequest{State: state}, &response)
