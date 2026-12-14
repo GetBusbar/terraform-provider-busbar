@@ -382,6 +382,7 @@ func TestKeyCreateDisabled(t *testing.T) {
 		truncated       bool
 		dropped         bool
 		wantReadback    bool
+		staleDelete     bool
 		deleteStatus    int
 		wantStateAbsent bool
 		wantSuccess     bool
@@ -432,6 +433,7 @@ func TestKeyCreateDisabled(t *testing.T) {
 			patchStatus:     http.StatusConflict,
 			patchBody:       `{"error":{"code":"version_conflict"}}`,
 			deleteStatus:    http.StatusNoContent,
+			staleDelete:     true,
 			wantStateAbsent: true,
 		},
 		"committed disable with no response headers": {
@@ -503,12 +505,28 @@ func TestKeyCreateDisabled(t *testing.T) {
 						w.WriteHeader(http.StatusServiceUnavailable)
 						return
 					}
-					if !tc.wantReadback {
+					if !tc.wantReadback && !tc.staleDelete {
 						t.Error("unexpected readback")
 					}
 					w.Header().Set("ETag", `"key.2"`)
+					if tc.staleDelete {
+						_, _ = io.WriteString(w, strings.Replace(disabledKeyView, `"state":"disabled","enabled":false`, `"state":"active","enabled":true`, 1))
+						return
+					}
 					_, _ = io.WriteString(w, disabledKeyView)
 				case http.MethodDelete:
+					if tc.staleDelete {
+						switch r.Header.Get("If-Match") {
+						case `"key.1"`:
+							w.WriteHeader(http.StatusPreconditionFailed)
+							return
+						case `"key.2"`:
+						default:
+							t.Errorf("unexpected DELETE If-Match: %q", r.Header.Get("If-Match"))
+							w.WriteHeader(http.StatusBadRequest)
+							return
+						}
+					}
 					if tc.deleteStatus == 0 {
 						t.Error("unexpected revoke")
 						w.WriteHeader(http.StatusBadRequest)
@@ -557,6 +575,9 @@ func TestKeyCreateDisabled(t *testing.T) {
 			}
 			if !tc.wantSuccess {
 				wantMethods = append(wantMethods, http.MethodDelete+" "+adminPrefix+"/keys/vk_disabled")
+			}
+			if tc.staleDelete {
+				wantMethods = append(wantMethods, http.MethodGet+" "+adminPrefix+"/keys/vk_disabled", http.MethodDelete+" "+adminPrefix+"/keys/vk_disabled")
 			}
 			if !reflect.DeepEqual(methods, wantMethods) {
 				t.Fatalf("requests = %v, want %v", methods, wantMethods)
@@ -885,8 +906,13 @@ func TestKeyMintVerifiesRecoveredKeyBeforeReturningCredentials(t *testing.T) {
 						model.IssuedPublicID.ValueString() != "public" || model.IssuedSecret.ValueString() != "secret" {
 						t.Fatalf("refresh did not restore live metadata and verified credentials: %v", diags)
 					}
+				} else if name == "unavailable then revoked" {
+					if diags := refreshed.State.Get(ctx, &model); diags.HasError() || model.ID.ValueString() != "vk_gone" ||
+						model.State.ValueString() != "revoked" || !model.Enabled.Equal(types.BoolValue(false)) || !model.Token.IsNull() {
+						t.Fatalf("refresh did not retain the revoked key without a credential: %v", diags)
+					}
 				} else if !refreshed.State.Raw.IsNull() {
-					t.Fatal("refresh retained state for a missing, revoked, or tombstoned key")
+					t.Fatal("refresh retained state for a missing or tombstoned key")
 				}
 				if saved, diags := refreshed.Private.GetKey(ctx, keyPendingMintState); diags.HasError() || len(saved) != 0 {
 					t.Fatal("refresh retained a completed pending mint")
@@ -1096,6 +1122,8 @@ func TestKeyDeleteReconcilesIncompleteConflict(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const id = "vk_deleted"
+			const originalETag, revokedETag = `"key.1"`, `"key.2"`
+			revoked := tc.name == "partial mutation receipt with revoked readback"
 			var methods []string
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				if req.URL.Path != adminPrefix+"/keys/"+id {
@@ -1104,12 +1132,29 @@ func TestKeyDeleteReconcilesIncompleteConflict(t *testing.T) {
 				methods = append(methods, req.Method)
 				switch req.Method {
 				case http.MethodDelete:
+					if revoked {
+						if len(methods) > 1 {
+							if got := req.Header.Get("If-Match"); got != revokedETag {
+								t.Errorf("retry DELETE If-Match = %q, want %s", got, revokedETag)
+								w.WriteHeader(http.StatusPreconditionFailed)
+								return
+							}
+							w.WriteHeader(http.StatusNoContent)
+							return
+						}
+						if got := req.Header.Get("If-Match"); got != originalETag {
+							t.Errorf("initial DELETE If-Match = %q, want %s", got, originalETag)
+						}
+					}
 					if tc.length != "" {
 						w.Header().Set("Content-Length", tc.length)
 					}
 					w.WriteHeader(http.StatusConflict)
 					_, _ = io.WriteString(w, tc.body)
 				case http.MethodGet:
+					if revoked {
+						w.Header().Set("ETag", revokedETag)
+					}
 					if tc.view == "" {
 						w.WriteHeader(http.StatusNotFound)
 					} else {
@@ -1123,17 +1168,57 @@ func TestKeyDeleteReconcilesIncompleteConflict(t *testing.T) {
 
 			ctx := context.Background()
 			model := nullKeyModel(id)
+			model.State = types.StringValue("active")
+			model.Enabled = types.BoolValue(true)
 			state := tfsdk.State{Schema: keySchema(t).Schema}
 			if diags := state.Set(ctx, &model); diags.HasError() {
 				t.Fatal(diags)
 			}
 			r := virtualKeyResource{managedResource: managedResource{client: newAdminClient(server.URL, "token", server.Client())}}
+			refreshed := resource.ReadResponse{State: state}
+			initializePrivate(&refreshed.Private)
+			if diags := refreshed.Private.SetKey(ctx, keyETagState, encodeETag(originalETag)); diags.HasError() {
+				t.Fatal(diags)
+			}
 			var response resource.DeleteResponse
-			r.Delete(ctx, resource.DeleteRequest{State: state}, &response)
+			r.Delete(ctx, resource.DeleteRequest{State: state, Private: refreshed.Private}, &response)
 			assertDiagnostic(t, response.Diagnostics, tc.wantError)
 			want := []string{http.MethodDelete}
 			if !tc.noReadback {
 				want = append(want, http.MethodGet)
+			}
+			if revoked {
+				r.Read(ctx, resource.ReadRequest{State: state, Private: refreshed.Private}, &refreshed)
+				assertDiagnostic(t, refreshed.Diagnostics, "")
+				if diags := refreshed.State.Get(ctx, &model); diags.HasError() || model.ID.ValueString() != id ||
+					model.State.ValueString() != "revoked" || !model.Enabled.Equal(types.BoolValue(false)) {
+					t.Fatalf("refresh did not retain the revoked key: %v", diags)
+				}
+				if raw, diags := refreshed.Private.GetKey(ctx, keyETagState); diags.HasError() || string(raw) != string(encodeETag(revokedETag)) {
+					t.Fatalf("refresh saved ETag %s, diagnostics %v", raw, diags)
+				}
+
+				plan := tfsdk.Plan{Schema: state.Schema, Raw: refreshed.State.Raw}
+				apply := resource.ModifyPlanResponse{Plan: plan}
+				r.ModifyPlan(ctx, resource.ModifyPlanRequest{State: refreshed.State, Plan: plan}, &apply)
+				assertDiagnostic(t, apply.Diagnostics, "")
+				if !apply.RequiresReplace.Contains(path.Root("state")) {
+					t.Fatal("apply did not require replacement for the revoked key")
+				}
+				var plannedState types.String
+				if diags := apply.Plan.GetAttribute(ctx, path.Root("state"), &plannedState); diags.HasError() || !plannedState.IsUnknown() {
+					t.Fatalf("apply did not plan a new key disposition: %v", diags)
+				}
+				var destroy resource.ModifyPlanResponse
+				r.ModifyPlan(ctx, resource.ModifyPlanRequest{State: refreshed.State}, &destroy)
+				assertDiagnostic(t, destroy.Diagnostics, "")
+				if len(destroy.RequiresReplace) != 0 {
+					t.Fatal("destroy unexpectedly required replacement")
+				}
+				var retry resource.DeleteResponse
+				r.Delete(ctx, resource.DeleteRequest{State: refreshed.State, Private: refreshed.Private}, &retry)
+				assertDiagnostic(t, retry.Diagnostics, "")
+				want = append(want, http.MethodGet, http.MethodDelete)
 			}
 			if !reflect.DeepEqual(methods, want) {
 				t.Fatalf("requests = %v, want %v", methods, want)
@@ -1702,7 +1787,7 @@ func TestKeyCollectionReplacementModifiers(t *testing.T) {
 
 func TestKeyRevokedAfterPlanning(t *testing.T) {
 	const revoked = `{"id":"vk_1","name":"key","enabled":false,"state":"revoked","created_at":10,"allowed_pools":null,"group":null,"expires_at":null,"labels":{}}`
-	for _, operation := range []string{"refresh", "state-only update", "legacy update", "conditional update"} {
+	for _, operation := range []string{"refresh", "state-only update", "legacy update", "conditional update", "revoked prior state"} {
 		t.Run(operation, func(t *testing.T) {
 			requests := 0
 			transport := mutationTestTransport(func(req *http.Request) (*http.Response, error) {
@@ -1730,6 +1815,10 @@ func TestKeyRevokedAfterPlanning(t *testing.T) {
 			model := nullKeyModel("vk_1")
 			model.Enabled = types.BoolValue(true)
 			model.State = types.StringValue("active")
+			if operation == "revoked prior state" {
+				model.State = types.StringValue("revoked")
+				model.Enabled = types.BoolValue(false)
+			}
 			if diags := prior.Set(ctx, &model); diags.HasError() {
 				t.Fatal(diags)
 			}
@@ -1737,14 +1826,19 @@ func TestKeyRevokedAfterPlanning(t *testing.T) {
 				response := resource.ReadResponse{State: prior}
 				r.Read(ctx, resource.ReadRequest{State: prior}, &response)
 				assertDiagnostic(t, response.Diagnostics, "")
-				if !response.State.Raw.IsNull() {
-					t.Fatal("refresh retained a revoked key")
+				if diags := response.State.Get(ctx, &model); diags.HasError() ||
+					model.State.ValueString() != "revoked" || !model.Enabled.Equal(types.BoolValue(false)) {
+					t.Fatalf("refresh failed to retain the revoked key: %v", diags)
 				}
 			} else {
 				wantError := "Virtual key no longer exists"
 				if operation != "state-only update" {
 					model.Enabled = types.BoolValue(false)
 					wantError = "No usable key version before update"
+				}
+				if operation == "revoked prior state" {
+					wantError = "Revoked virtual key requires replacement"
+					model.Enabled = types.BoolValue(true)
 				}
 				plan := tfsdk.Plan{Schema: prior.Schema}
 				if diags := plan.Set(ctx, &model); diags.HasError() {
@@ -1764,8 +1858,12 @@ func TestKeyRevokedAfterPlanning(t *testing.T) {
 					t.Fatal("failed update wrote revoked key metadata to state")
 				}
 			}
-			if requests != 1 {
-				t.Fatalf("sent %d requests, want 1", requests)
+			wantRequests := 1
+			if operation == "revoked prior state" {
+				wantRequests = 0
+			}
+			if requests != wantRequests {
+				t.Fatalf("sent %d requests, want %d", requests, wantRequests)
 			}
 		})
 	}

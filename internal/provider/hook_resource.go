@@ -8,6 +8,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
+	"slices"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -739,53 +740,91 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	body := putHookReq{Config: cfg}
 
 	httpResp, err := r.client.doIfMatch(ctx, http.MethodPut, hookPath(plan.Name.ValueString()), body, current.ETag)
-	if httpResp != nil && httpResp.StatusCode == http.StatusOK {
-		r.client.advanceHookNames(current.ETag, httpResp.ETag, plan.Name.ValueString())
-	} else {
-		r.client.invalidateHookNames()
-	}
 	if httpResp.versionConflict() {
+		r.client.invalidateHookNames()
 		resp.Diagnostics.AddError("Hook changed since planning", "Refresh and create a new plan before updating this hook.")
 		return
 	}
+	var view hookView
+	stateCtx := ctx
 	if err != nil {
-		resp.Diagnostics.AddError("Failed to update hook", err.Error())
-		return
-	}
-	if httpResp.StatusCode != http.StatusOK {
+		var recovered bool
+		if httpResp != nil && httpResp.StatusCode == http.StatusOK {
+			acknowledged := validETag(httpResp.ETag)
+			if nextConfigGeneration(current.ETag, acknowledged) {
+				stateCtx = context.WithoutCancel(ctx)
+				recovery, cancel := context.WithTimeout(stateCtx, 15*time.Second)
+				view, recovered = r.recoverHookUpdate(recovery, plan.Name.ValueString(), acknowledged, cfg)
+				cancel()
+			}
+		}
+		if !recovered {
+			r.client.invalidateHookNames()
+			resp.Diagnostics.AddError("Failed to update hook", err.Error())
+			return
+		}
+	} else if httpResp.StatusCode != http.StatusOK {
+		r.client.invalidateHookNames()
 		resp.Diagnostics.AddError(
 			"busbar rejected the hook update",
 			fmt.Sprintf("PUT /api/v1/admin/hooks/%s returned %d: %s", plan.Name.ValueString(), httpResp.StatusCode, httpResp.errorMessage()),
 		)
 		return
+	} else {
+		r.client.advanceHookNames(current.ETag, httpResp.ETag, plan.Name.ValueString())
+		if err := httpResp.decode(&view); err != nil {
+			resp.Diagnostics.AddError("Failed to decode hook update response", err.Error())
+			return
+		}
+		if err := view.validate(); err != nil {
+			resp.Diagnostics.AddError("Incomplete hook response", err.Error())
+			return
+		}
+		if view.Name != plan.Name.ValueString() {
+			resp.Diagnostics.AddError("Mismatched hook response", "The gateway must return the requested hook name.")
+			return
+		}
 	}
 
-	var view hookView
-	if err := httpResp.decode(&view); err != nil {
-		resp.Diagnostics.AddError("Failed to decode hook update response", err.Error())
-		return
-	}
-	if err := view.validate(); err != nil {
-		resp.Diagnostics.AddError("Incomplete hook response", err.Error())
-		return
-	}
-	if view.Name != plan.Name.ValueString() {
-		resp.Diagnostics.AddError("Mismatched hook response", "The gateway must return the requested hook name.")
-		return
+	if err != nil {
+		r.client.advanceHookNames(current.ETag, httpResp.ETag, plan.Name.ValueString())
 	}
 	applyHookView(&plan, &view)
-	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	resp.Diagnostics.Append(resp.State.Set(stateCtx, &plan)...)
 	if resp.Private != nil {
 		version := ""
 		if strongETag(httpResp.ETag) {
 			version = httpResp.ETag
-			resp.Diagnostics.Append(resp.Private.SetKey(ctx, hookETagState, encodeETag(version))...)
+			resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, hookETagState, encodeETag(version))...)
 		}
 		if view.SettingsKeys == nil || !hookSettingsKeysMatch(plan.Settings.ValueString(), view.SettingsKeys) {
 			version = ""
 		}
-		resp.Diagnostics.Append(resp.Private.SetKey(ctx, hookSettingsETagState, encodeETag(version))...)
+		resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, hookSettingsETagState, encodeETag(version))...)
 	}
+}
+
+func (r *hookResource) recoverHookUpdate(ctx context.Context, name, acknowledged string, cfg hookCfg) (hookView, bool) {
+	var view hookView
+	response, err := r.client.do(ctx, http.MethodGet, hookPath(name), nil)
+	if err != nil || response.StatusCode != http.StatusOK || response.ETag != acknowledged ||
+		response.decode(&view) != nil || view.validate() != nil ||
+		!hookIdentityMatches(view, name, cfg.Module, cfg.Kind, hookGrant(cfg.Prompt), hookGrant(cfg.User)) {
+		return view, false
+	}
+	var onEmpty *string
+	_ = json.Unmarshal(view.OnEmpty, &onEmpty) // Already validated.
+	settings := string(cfg.Settings)
+	if settings == "" {
+		settings = "{}"
+	}
+	// Compare the complete write config, including values carried forward
+	// from the preflight read rather than present in the Terraform plan.
+	return view, *view.Priority == *cfg.Priority && *view.TimeoutMS == *cfg.TimeoutMS &&
+		*view.Global == *cfg.Global && *view.Default == *cfg.Default && *view.OnError == *cfg.OnError &&
+		optString(onEmpty).Equal(optString(cfg.OnEmpty)) && slices.Equal(view.Phase, *cfg.Phase) &&
+		slices.Equal(view.Groups, *cfg.Groups) && slices.Equal(view.Signals, *cfg.Signals) &&
+		hookSettingsKeysMatch(settings, view.SettingsKeys)
 }
 
 // The read projection exposes names only. Exact key agreement is required before

@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -160,5 +161,106 @@ func TestHookUpdateUnknownSettings(t *testing.T) {
 				t.Fatalf("settings state=%s, want exact %q", updated.Settings, tc.wantSettings)
 			}
 		})
+	}
+}
+
+func TestHookUpdateRecoversTruncatedResponseAndPreservesSettings(t *testing.T) {
+	const settings = `{"credential":"private"}`
+	version := func(generation int32) string {
+		return fmt.Sprintf(`"dep_0123456789abcdef0123456789abcdef.%d"`, generation)
+	}
+	var generation, reads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		current := generation.Load()
+		if req.Method == http.MethodGet && req.URL.Path == adminPrefix+"/hooks" {
+			w.Header().Set("ETag", version(current))
+			_, _ = io.WriteString(w, `{"items":[],"next_cursor":null}`)
+			return
+		}
+		status := http.StatusOK
+		switch {
+		case req.Method == http.MethodPost && req.URL.Path == adminPrefix+"/hooks":
+			var body registerHookReq
+			if err := json.NewDecoder(req.Body).Decode(&body); err != nil ||
+				body.Name != "observer" || string(body.Config.Settings) != settings || req.Header.Get("If-Match") != version(0) {
+				t.Error("unexpected hook registration")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			current = generation.Add(1)
+			status = http.StatusCreated
+		case req.Method == http.MethodGet && req.URL.Path == adminPrefix+"/hooks/observer":
+			reads.Add(1)
+		case req.Method == http.MethodPut && req.URL.Path == adminPrefix+"/hooks/observer":
+			var body putHookReq
+			if err := json.NewDecoder(req.Body).Decode(&body); err != nil || body.Config.Priority == nil ||
+				*body.Config.Priority != int64(current+1) || string(body.Config.Settings) != settings ||
+				req.Header.Get("If-Match") != version(current) {
+				t.Error("PUT did not carry forward the settings or use the expected priority and version")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			current = generation.Add(1)
+			if current == 2 {
+				w.Header().Set("ETag", version(current))
+				w.Header().Set("Content-Length", "100")
+				_, _ = io.WriteString(w, `{"name":`)
+				return
+			}
+		default:
+			t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("ETag", version(current))
+		w.WriteHeader(status)
+		_, _ = fmt.Fprintf(w, `{"name":"observer","kind":"gate","transport":{"kind":"plugin","target":"observer"},"prompt":"no","user":"no","priority":%d,"on_error":"reject","on_empty":null,"timeout_ms":0,"default":false,"global":false,"phase":[],"groups":[],"signals":[],"fires_at":[],"attachments":[],"settings_keys":["credential"]}`, current)
+	}))
+	defer server.Close()
+
+	ctx := context.Background()
+	r := hookResource{managedResource: managedResource{client: newAdminClient(server.URL, "token", server.Client())}}
+	var schemaResp resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &schemaResp)
+	assertDiagnostic(t, schemaResp.Diagnostics, "")
+	plan := tfsdk.Plan{Schema: schemaResp.Schema}
+	model := nullHookModel("observer")
+	model.Kind = types.StringValue("gate")
+	model.Module = types.StringValue("observer")
+	model.Settings = types.StringValue(settings)
+	model.Priority = types.Int64Value(1)
+	assertDiagnostic(t, plan.Set(ctx, &model), "")
+	created := resource.CreateResponse{State: tfsdk.State{Schema: schemaResp.Schema}}
+	initializePrivate(&created.Private)
+	r.Create(ctx, resource.CreateRequest{Plan: plan}, &created)
+	assertDiagnostic(t, created.Diagnostics, "")
+
+	state := created.State
+	for priority := int32(2); priority <= 3; priority++ {
+		assertDiagnostic(t, state.Get(ctx, &model), "")
+		model.Priority = types.Int64Value(int64(priority))
+		model.Settings = types.StringNull()
+		configValue := tfsdk.State{Schema: schemaResp.Schema}
+		assertDiagnostic(t, configValue.Set(ctx, &model), "")
+		config := tfsdk.Config{Schema: schemaResp.Schema, Raw: configValue.Raw}
+		model.Settings = types.StringUnknown()
+		assertDiagnostic(t, plan.Set(ctx, &model), "")
+		response := resource.UpdateResponse{State: state, Private: created.Private}
+		r.Update(ctx, resource.UpdateRequest{State: state, Config: config, Plan: plan, Private: created.Private}, &response)
+		assertDiagnostic(t, response.Diagnostics, "")
+		for _, key := range []string{hookETagState, hookSettingsETagState} {
+			raw, diags := response.Private.GetKey(ctx, key)
+			if diags.HasError() || string(raw) != string(encodeETag(version(priority))) {
+				t.Fatalf("priority %d: %s = %s, diagnostics %v", priority, key, raw, diags)
+			}
+		}
+		state = response.State
+		assertDiagnostic(t, state.Get(ctx, &model), "")
+		if model.Settings.ValueString() != settings || model.Priority.ValueInt64() != int64(priority) {
+			t.Fatalf("priority %d: update did not save the new priority and preserved settings", priority)
+		}
+	}
+	if generation.Load() != 3 || reads.Load() != 3 {
+		t.Fatalf("generation = %d, hook reads = %d, want 3 each", generation.Load(), reads.Load())
 	}
 }
