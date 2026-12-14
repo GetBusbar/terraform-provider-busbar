@@ -645,3 +645,56 @@ fn ci_config_rejects_workflow_rule_changes_and_missing_job_timeout() {
     let no_timeout = original.replace("ci-checks:\n  timeout: 3h\n", "ci-checks:\n");
     assert!(!run(&no_timeout).status.success());
 }
+
+#[test]
+fn fetch_verified_prunes_only_sibling_toolchain_archives() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let f = Fixture::new("fetch-verified");
+    let cache = f.root.join("pkg/mod/cache/dl");
+    let module = cache.join("download/github.com/example/@v/v1.0.0.zip");
+    fs::create_dir_all(module.parent().unwrap()).unwrap();
+    fs::write(&module, "module fixture").unwrap();
+    let unrelated = cache.join("terraform_1.0.0_linux_amd64.zip");
+    fs::write(&unrelated, "unrelated archive").unwrap();
+    let old = cache.join("go1.25.0.linux-amd64.tar.gz");
+    fs::write(&old, "old toolchain").unwrap();
+
+    let archive = cache.join("go1.26.11.linux-amd64.tar.gz");
+    fs::write(f.root.join("fixture"), "toolchain fixture").unwrap();
+    assert!(Command::new("tar")
+        .arg("-czf")
+        .arg(&archive)
+        .arg("fixture")
+        .current_dir(&f.root)
+        .status()
+        .unwrap()
+        .success());
+    let checksum = Command::new("shasum")
+        .args(["-a", "256"])
+        .arg(&archive)
+        .output()
+        .unwrap();
+    assert!(checksum.status.success(), "{}", stderr(&checksum));
+    let checksum = String::from_utf8(checksum.stdout).unwrap();
+    let sha = checksum.split_whitespace().next().unwrap();
+
+    executable(&f.bin.join("curl"), "#!/bin/sh\nexit 99\n");
+    let dest = f.root.join("tool");
+    let result = Command::new("sh")
+        .arg(repo().join("scripts/ci/fetch-verified.sh"))
+        .args(["https://example.invalid/toolchain", sha])
+        .arg(&dest)
+        .arg(&archive)
+        .envs(&f.env)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert!(!old.exists());
+    assert!(archive.is_file());
+    assert_eq!(fs::read_to_string(module).unwrap(), "module fixture");
+    assert_eq!(fs::read_to_string(unrelated).unwrap(), "unrelated archive");
+    assert_eq!(
+        fs::read_to_string(dest.join("fixture")).unwrap(),
+        "toolchain fixture"
+    );
+}

@@ -33,6 +33,7 @@ const (
 )
 
 var errMintReceiptNotFound = errors.New("mint receipt not found")
+var errKeyDeleteVersionConflict = errors.New("virtual key changed since planning")
 
 type pendingKeyMint struct {
 	ActionID          string `json:"action_id,omitempty"`
@@ -448,7 +449,7 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 		var updated *keyView
 		var revoked bool
 		if !canDisable {
-			revoked = r.revokeMintedKey(ctx, plan.ID.ValueString(), resp.Diagnostics.AddError)
+			revoked = r.revokeMintedKey(ctx, plan.ID.ValueString(), view.ETag, resp.Diagnostics.AddError)
 		} else {
 			updated, revoked = r.disableMintedKey(ctx, plan, view.ETag, resp.Diagnostics.AddError)
 		}
@@ -980,7 +981,7 @@ func (r *virtualKeyResource) patch(ctx context.Context, id, etag string, body up
 		addError("Failed to update virtual key", err.Error())
 		return nil, false
 	}
-	if response.mutationApplied("key.patch", id) || response.unstructuredConflict() {
+	if response.ambiguousConflict() {
 		return reconcile()
 	}
 	if response.StatusCode != http.StatusOK {
@@ -1010,6 +1011,10 @@ func keyAbsent(view *keyView) bool {
 	return view == nil || view.State == "tombstoned" || view.State == "revoked"
 }
 
+func keyDeleted(view *keyView) bool {
+	return view == nil || view.State == "tombstoned"
+}
+
 func keyPatchMatches(view *keyView, body updateKeyReq) bool {
 	return !keyAbsent(view) && view.Enabled != nil &&
 		(body.Enabled == nil || *view.Enabled == *body.Enabled) &&
@@ -1025,30 +1030,36 @@ func (r *virtualKeyResource) disableMintedKey(ctx context.Context, state virtual
 			return updated, false
 		}
 	}
-	if r.revokeMintedKey(ctx, id, addError) {
+	if r.revokeMintedKey(ctx, id, version, addError) {
 		addError("Virtual key revoked after disable failure", fmt.Sprintf("Key %s was revoked because the requested disable could not be confirmed.", id))
 		return nil, true
 	}
 	return nil, false
 }
 
-func (r *virtualKeyResource) revokeMintedKey(ctx context.Context, id string, addError func(string, string)) bool {
+func (r *virtualKeyResource) revokeMintedKey(ctx context.Context, id, etag string, addError func(string, string)) bool {
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
-	if err := r.deleteKey(cleanup, id); err != nil {
+	if err := r.deleteKey(cleanup, id, etag); err != nil {
 		addError("Failed to revoke virtual key after disable failure", fmt.Sprintf("Key %s: %s", id, err))
 		return false
 	}
 	return true
 }
 
-func (r *virtualKeyResource) deleteKey(ctx context.Context, id string) error {
-	response, err := r.client.do(ctx, http.MethodDelete, virtualKeyPath(id), nil)
+func (r *virtualKeyResource) deleteKey(ctx context.Context, id, etag string) error {
+	if !strongETag(etag) {
+		etag = ""
+	}
+	response, err := r.client.doIfMatch(ctx, http.MethodDelete, virtualKeyPath(id), nil, etag)
+	if response.versionConflict() {
+		return errKeyDeleteVersionConflict
+	}
 	reconcile := func() error {
 		recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
 		view, err := r.readKey(recovery, id)
-		if err == nil && keyAbsent(view) {
+		if err == nil && keyDeleted(view) {
 			return nil
 		}
 		return fmt.Errorf("virtual key delete outcome could not be confirmed")
@@ -1063,7 +1074,7 @@ func (r *virtualKeyResource) deleteKey(ctx context.Context, id string) error {
 		}
 		return err
 	}
-	if response.mutationApplied("key.delete", id) || response.unstructuredConflict() {
+	if response.ambiguousConflict() {
 		return reconcile()
 	}
 	if response.StatusCode != http.StatusNoContent && response.StatusCode != http.StatusNotFound {
@@ -1079,6 +1090,7 @@ func (r *virtualKeyResource) Delete(ctx context.Context, req resource.DeleteRequ
 		return
 	}
 	id := state.ID.ValueString()
+	var etag string
 	action, explicitPlaceholder := strings.CutPrefix(id, "pending:")
 	if explicitPlaceholder || strings.HasPrefix(id, pendingMintPrefix) {
 		minted, _, err := r.resolveMint(ctx, action)
@@ -1094,9 +1106,21 @@ func (r *virtualKeyResource) Delete(ctx context.Context, req resource.DeleteRequ
 		if minted == nil {
 			return
 		}
-		id = minted.ID
+		id, etag = minted.ID, minted.ETag
+	} else if req.Private != nil {
+		storedETag, diags := req.Private.GetKey(ctx, keyETagState)
+		resp.Diagnostics.Append(diags...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		if len(storedETag) != 0 && json.Unmarshal(storedETag, &etag) != nil {
+			resp.Diagnostics.AddError("Invalid stored key version", "Refresh and create a new plan before deleting this key.")
+			return
+		}
 	}
-	if err := r.deleteKey(ctx, id); err != nil {
+	if err := r.deleteKey(ctx, id, etag); errors.Is(err, errKeyDeleteVersionConflict) {
+		resp.Diagnostics.AddError("Virtual key changed since planning", "Refresh and create a new plan before deleting this key.")
+	} else if err != nil {
 		resp.Diagnostics.AddError("Failed to delete virtual key", err.Error())
 	}
 }
@@ -1114,7 +1138,7 @@ func applyKeyView(m *virtualKeyModel, v *keyView, addError func(string, string))
 	m.Name = types.StringValue(v.Name)
 	// Deny by default: an omitted list is stored as an empty one. Both reach no
 	// pool, so an empty server list keeps an omitted configuration null.
-	if v.AllowedPools == nil || (len(v.AllowedPools) == 0 && (m.AllowedPools.IsNull() || m.AllowedPools.IsUnknown())) {
+	if len(v.AllowedPools) == 0 && (m.AllowedPools.IsNull() || m.AllowedPools.IsUnknown()) {
 		m.AllowedPools = types.ListNull(types.StringType)
 	} else {
 		m.AllowedPools = stringList(v.AllowedPools)

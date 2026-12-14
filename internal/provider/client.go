@@ -272,8 +272,12 @@ func (r *adminResponse) errorMessage() string {
 	return "admin request failed (response body omitted)"
 }
 
-func (r *adminResponse) unstructuredConflict() bool {
-	return r.StatusCode == http.StatusConflict && strings.TrimSpace(r.errorCode()) == ""
+func (r *adminResponse) ambiguousConflict() bool {
+	if r.StatusCode != http.StatusConflict {
+		return false
+	}
+	code := r.errorCode()
+	return code == "mutation_applied" || strings.TrimSpace(code) == ""
 }
 
 func (r *adminResponse) versionConflict() bool {
@@ -304,18 +308,4 @@ func adminRequestError(err error) error {
 		return fmt.Errorf("admin request timed out")
 	}
 	return fmt.Errorf("admin request failed; check the endpoint, TLS configuration, and network connectivity")
-}
-
-// mutationApplied recognizes a committed key mutation with failed readback.
-func (r *adminResponse) mutationApplied(operation, id string) bool {
-	if r.StatusCode != http.StatusConflict || r.errorMessage() != "mutation_applied" {
-		return false
-	}
-	var receipt struct {
-		Effect    string `json:"effect"`
-		Operation string `json:"operation"`
-		Resource  string `json:"resource"`
-	}
-	return r.decode(&receipt) == nil && receipt.Effect == "applied" &&
-		receipt.Operation == operation && receipt.Resource == "key:"+id
 }
