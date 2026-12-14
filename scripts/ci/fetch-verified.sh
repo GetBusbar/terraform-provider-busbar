@@ -10,7 +10,7 @@ tgz="${keep:-$dest/.download.tgz}"
 mkdir -p "$(dirname "$tgz")"
 if [ -n "$keep" ]; then find "$(dirname "$tgz")" -type f ! -name "$(basename "$tgz")" -delete; fi
 if ! echo "$sha  $tgz" | shasum -a 256 -c - >/dev/null 2>&1; then
-  curl -fsSL --retry 3 -o "$tgz" "$url"
+  curl -fsSL --retry 3 --connect-timeout 30 --max-time 300 --retry-max-time 600 -o "$tgz" "$url"
   echo "$sha  $tgz" | shasum -a 256 -c -
 fi
 tar -xzf "$tgz" -C "$dest"

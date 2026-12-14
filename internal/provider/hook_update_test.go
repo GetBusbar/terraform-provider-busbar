@@ -428,21 +428,23 @@ func TestHookUpdatePreservesSettingsAcrossSiblingUpdates(t *testing.T) {
 	}
 }
 
-func TestHookGlobalConfiguredValueSurvivesEffectiveReadback(t *testing.T) {
+func TestHookGlobalAttachmentLifecycle(t *testing.T) {
 	for _, tc := range []struct {
-		name             string
-		prior, effective bool
-		update           bool
-		planned          types.Bool
+		name                string
+		prior, live, want   bool
+		update              bool
+		planned, configured types.Bool
 	}{
-		{"explicit false with global attachment", false, true, true, types.BoolValue(false)},
-		{"omitted with global attachment", false, true, true, types.BoolUnknown()},
-		{"effective false detects drift", true, false, false, types.BoolNull()},
+		{"refresh detects attachment", false, true, true, false, types.BoolNull(), types.BoolNull()},
+		{"refresh detects detachment", true, false, false, false, types.BoolNull(), types.BoolNull()},
+		{"omitted global uses live attachment", false, true, true, true, types.BoolUnknown(), types.BoolNull()},
+		{"omitted global uses live attachment with stale planned value", false, true, true, true, types.BoolValue(false), types.BoolNull()},
+		{"explicit false detaches", true, true, false, true, types.BoolValue(false), types.BoolValue(false)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			live := observerView
-			if tc.effective {
+			if tc.live {
 				live = strings.Replace(live, `"global":false`, `"global":true`, 1)
 			}
 			var puts int
@@ -459,11 +461,14 @@ func TestHookGlobalConfiguredValueSurvivesEffectiveReadback(t *testing.T) {
 					puts++
 					var wire putHookReq
 					if err := json.NewDecoder(req.Body).Decode(&wire); err != nil ||
-						wire.Config.Global == nil || *wire.Config.Global || wire.Config.Priority == nil || *wire.Config.Priority != 10 {
-						t.Errorf("PUT did not preserve configured global=false and update priority: %+v, %v", wire.Config, err)
+						wire.Config.Global == nil || *wire.Config.Global != tc.want || wire.Config.Priority == nil || *wire.Config.Priority != 10 {
+						t.Errorf("PUT must set global=%t and priority=10: %+v, %v", tc.want, wire.Config, err)
 					}
 					header.Set("ETag", hookGeneration8)
 					body = strings.Replace(live, `"priority":9`, `"priority":10`, 1)
+					if !tc.want {
+						body = strings.Replace(body, `"global":true`, `"global":false`, 1)
+					}
 				default:
 					t.Errorf("unexpected method %s", req.Method)
 				}
@@ -484,8 +489,8 @@ func TestHookGlobalConfiguredValueSurvivesEffectiveReadback(t *testing.T) {
 			initializePrivate(&refreshed.Private)
 			r.Read(ctx, resource.ReadRequest{State: state, Private: refreshed.Private}, &refreshed)
 			assertDiagnostic(t, refreshed.Diagnostics, "")
-			if diags := refreshed.State.Get(ctx, &model); diags.HasError() || !model.Global.Equal(types.BoolValue(false)) {
-				t.Fatalf("Read global = %v, want false: %v", model.Global, diags)
+			if diags := refreshed.State.Get(ctx, &model); diags.HasError() || !model.Global.Equal(types.BoolValue(tc.live)) {
+				t.Fatalf("Read global = %v, want %t: %v", model.Global, tc.live, diags)
 			}
 			if !tc.update {
 				return
@@ -496,10 +501,16 @@ func TestHookGlobalConfiguredValueSurvivesEffectiveReadback(t *testing.T) {
 			if diags := plan.Set(ctx, &model); diags.HasError() {
 				t.Fatal(diags)
 			}
-			response := resource.UpdateResponse{State: refreshed.State, Private: refreshed.Private}
-			r.Update(ctx, resource.UpdateRequest{Plan: plan, State: refreshed.State, Private: refreshed.Private}, &response)
+			model.Global = tc.configured
+			configState := tfsdk.State{Schema: state.Schema}
+			if diags := configState.Set(ctx, &model); diags.HasError() {
+				t.Fatal(diags)
+			}
+			config := tfsdk.Config{Schema: state.Schema, Raw: configState.Raw}
+			response := resource.UpdateResponse{State: state, Private: refreshed.Private}
+			r.Update(ctx, resource.UpdateRequest{Config: config, Plan: plan, State: state, Private: refreshed.Private}, &response)
 			assertDiagnostic(t, response.Diagnostics, "")
-			if diags := response.State.Get(ctx, &model); diags.HasError() || !model.Global.Equal(types.BoolValue(false)) ||
+			if diags := response.State.Get(ctx, &model); diags.HasError() || !model.Global.Equal(types.BoolValue(tc.want)) ||
 				model.Priority.ValueInt64() != 10 || puts != 1 {
 				t.Fatalf("Update returned global=%v and priority=%v after %d PUTs: %v", model.Global, model.Priority, puts, diags)
 			}

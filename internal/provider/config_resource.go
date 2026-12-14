@@ -188,6 +188,7 @@ func (r *configResource) apply(ctx context.Context, document, etag string, diags
 		live, observed, readErr := r.fetchConfig(recovery)
 		cancel()
 		if readErr == nil {
+			observed = validETag(observed)
 			if observed != "" {
 				observedGeneration, _ := configETagGeneration(observed)
 				if nextConfigGeneration(etag, observed) && (live.ConfigGeneration == nil || *live.ConfigGeneration == observedGeneration) {
@@ -215,12 +216,12 @@ func (r *configResource) apply(ctx context.Context, document, etag string, diags
 }
 
 func configETagGeneration(etag string) (uint64, bool) {
-	dot := strings.LastIndexByte(etag, '.')
-	if !strongETag(etag) || dot <= 1 {
+	if !strongETag(etag) {
 		return 0, false
 	}
-	generation, err := strconv.ParseUint(etag[dot+1:len(etag)-1], 10, 64)
-	return generation, err == nil
+	deployment, value, found := strings.Cut(etag[1:len(etag)-1], ".")
+	generation, err := strconv.ParseUint(value, 10, 64)
+	return generation, found && strings.HasPrefix(deployment, "dep_") && err == nil
 }
 
 func (r *configResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -293,11 +294,17 @@ func (r *configResource) readConfig(ctx context.Context) (int64, string, error) 
 	if err != nil {
 		return 0, "", err
 	}
+	etagGen, hasETagGen := configETagGeneration(etag)
 	var raw uint64
 	switch {
 	case view.ConfigGeneration != nil:
 		raw = *view.ConfigGeneration
-	case view.Version != nil:
+		if hasETagGen && raw != etagGen {
+			return 0, "", fmt.Errorf("gateway config_generation disagrees with config ETag")
+		}
+	case hasETagGen:
+		raw = etagGen
+	case view.Version != nil && etag == "":
 		raw = *view.Version
 	default:
 		return 0, "", fmt.Errorf("the gateway omitted config_generation")
@@ -306,7 +313,7 @@ func (r *configResource) readConfig(ctx context.Context) (int64, string, error) 
 	if !ok {
 		return 0, "", fmt.Errorf("config_generation exceeds the Terraform integer range")
 	}
-	return version, etag, nil
+	return version, validETag(etag), nil
 }
 
 func (r *configResource) fetchConfig(ctx context.Context) (effectiveConfigView, string, error) {
@@ -319,7 +326,7 @@ func (r *configResource) fetchConfig(ctx context.Context) (effectiveConfigView, 
 		return view, "", fmt.Errorf("GET /api/v1/admin/config returned %d: %s", response.StatusCode, response.errorMessage())
 	}
 	err = response.decode(&view)
-	return view, validETag(response.ETag), err
+	return view, response.ETag, err
 }
 
 func (r *configResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {

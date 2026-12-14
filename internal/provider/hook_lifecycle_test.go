@@ -189,8 +189,8 @@ func TestHookCreateReconcilesIncompleteRegistration(t *testing.T) {
 				if !response.State.Raw.IsFullyKnown() || saved.Name.ValueString() != "observer" {
 					t.Fatalf("registration identity was not preserved: %s", response.State.Raw)
 				}
-				if tc.post == "attached" && !saved.Global.Equal(types.BoolValue(false)) {
-					t.Fatalf("omitted global saved as %v, want false", saved.Global)
+				if tc.post == "attached" && !saved.Global.Equal(types.BoolValue(true)) {
+					t.Fatalf("gateway attachment saved as %v, want true", saved.Global)
 				}
 				if tc.wantError == "" {
 					stamp, diags := response.Private.GetKey(ctx, hookSettingsETagState)
