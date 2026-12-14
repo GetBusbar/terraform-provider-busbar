@@ -1,6 +1,6 @@
 // terraform-provider-busbar is the Terraform provider for the busbar LLM gateway
-// admin API. Slice 1 ships the client + auth plumbing and a single read-only
-// data source, busbar_info.
+// admin API. It manages virtual keys, hooks, and gateway configuration, and
+// exposes gateway metadata through the busbar_info data source.
 package main
 
 import (

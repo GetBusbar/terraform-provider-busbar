@@ -35,6 +35,9 @@ type pendingKeyMint struct {
 	ActionID          string `json:"action_id,omitempty"`
 	KeyID             string `json:"key_id,omitempty"`
 	DisableOnRecovery bool   `json:"disable_on_recovery"`
+	// These credentials are withheld until a live read verifies KeyID.
+	Token  *string            `json:"token,omitempty"`
+	Issued []issuedCredential `json:"issued,omitempty"`
 }
 
 func virtualKeyPath(id string) string {
@@ -548,27 +551,33 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 		return state.Token.ValueString() == "" ||
 			(issue != "" && (state.IssuedPublicID.ValueString() == "" || state.IssuedSecret.ValueString() == ""))
 	}
-	if recovering && minted == nil && pending.ActionID != "" && missingCredential() {
-		// A receipt is optional once the key ID is verified. It may have
-		// expired or be unavailable to the current admin principal.
-		if receipt, err := r.resolveMint(ctx, pending.ActionID); err == nil && receipt != nil && receipt.ID == id {
-			minted = receipt
+	restoreCredentials := func(token *string, issued []issuedCredential) {
+		if state.Token.ValueString() == "" && token != nil && *token != "" {
+			state.Token = optString(token)
 		}
-	}
-	applyKeyView(&state, view, resp.Diagnostics.AddError)
-	if minted != nil {
-		if minted.Token != nil && *minted.Token != "" {
-			state.Token = optString(minted.Token)
-		}
-		if credential := issuedOfKind(minted.Issued, issue); credential != nil {
-			if credential.PublicID != "" {
+		if credential := issuedOfKind(issued, issue); credential != nil {
+			if state.IssuedPublicID.ValueString() == "" && credential.PublicID != "" {
 				state.IssuedPublicID = types.StringValue(credential.PublicID)
 			}
-			if credential.Secret != "" {
+			if state.IssuedSecret.ValueString() == "" && credential.Secret != "" {
 				state.IssuedSecret = types.StringValue(credential.Secret)
 			}
 		}
 	}
+	if minted != nil {
+		restoreCredentials(minted.Token, minted.Issued)
+	}
+	if pending.KeyID == view.ID {
+		restoreCredentials(pending.Token, pending.Issued)
+	}
+	if recovering && minted == nil && pending.ActionID != "" && missingCredential() {
+		// A receipt is optional once the key ID is verified. It may have
+		// expired or be unavailable to the current admin principal.
+		if receipt, err := r.resolveMint(ctx, pending.ActionID); err == nil && receipt != nil && receipt.ID == id {
+			restoreCredentials(receipt.Token, receipt.Issued)
+		}
+	}
+	applyKeyView(&state, view, resp.Diagnostics.AddError)
 	if resp.Diagnostics.HasError() && len(raw) == 0 && !pending.DisableOnRecovery {
 		return
 	}
@@ -746,7 +755,11 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 		if !verifyLive && view.hasKeyMetadata() {
 			return view, pendingKeyMint{}, nil
 		}
-		readback, err := r.readKey(recovery, view.ID)
+		attempts := 1
+		if verifyLive {
+			attempts = 2
+		}
+		readback, err := r.readKeyWithRetry(recovery, view.ID, attempts)
 		if readback != nil && (readback.State == "tombstoned" || readback.State == "revoked") ||
 			(err == nil && readback == nil) {
 			return nil, pendingKeyMint{}, fmt.Errorf("key %s was minted but is already revoked or missing on the gateway", view.ID)
@@ -757,8 +770,9 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 		}
 		readbackErr := fmt.Errorf("key %s was minted, but metadata readback failed: %w", view.ID, err)
 		if verifyLive {
-			view.Token, view.Issued = nil, nil
 			pending.KeyID = view.ID
+			pending.Token, pending.Issued = view.Token, view.Issued
+			view.Token, view.Issued = nil, nil
 			return view, pending, readbackErr
 		}
 		return view, pendingKeyMint{}, readbackErr
@@ -842,7 +856,25 @@ func keyETag(response *adminResponse, view *keyView) string {
 
 // readKey returns nil for an absent key and validates the identity before use.
 func (r *virtualKeyResource) readKey(ctx context.Context, id string) (*keyView, error) {
+	return r.readKeyWithRetry(ctx, id, 1)
+}
+
+func (r *virtualKeyResource) readKeyWithRetry(ctx context.Context, id string, attempts int) (*keyView, error) {
 	response, err := r.client.do(ctx, http.MethodGet, virtualKeyPath(id), nil)
+	for remaining := attempts - 1; remaining > 0; remaining-- {
+		transient := response == nil || response.StatusCode >= 500 && response.StatusCode < 600
+		if !transient {
+			break
+		}
+		timer := time.NewTimer(100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, adminRequestError(ctx.Err())
+		case <-timer.C:
+		}
+		response, err = r.client.do(ctx, http.MethodGet, virtualKeyPath(id), nil)
+	}
 	if err != nil {
 		return nil, err
 	}

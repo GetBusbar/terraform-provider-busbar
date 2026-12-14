@@ -314,3 +314,116 @@ func TestHookCreateRejectsExistingName(t *testing.T) {
 		t.Fatalf("collision did not produce an import diagnostic without writing: %v", response.Diagnostics)
 	}
 }
+
+func TestHookUpdatePreservesSettingsAcrossSiblingUpdates(t *testing.T) {
+	for _, tc := range []struct {
+		name, secondHook, wantError               string
+		fullApply, externalChange, generationJump bool
+	}{
+		{name: "different hooks", secondHook: "second"},
+		{name: "same hook", secondHook: "first", wantError: "Hook settings generation changed"},
+		{name: "full config apply", secondHook: "second", fullApply: true, wantError: "Hook settings generation changed"},
+		{name: "external change to second hook", secondHook: "second", externalChange: true, wantError: "Hook changed since planning"},
+		{name: "non-successor update ETag", secondHook: "second", generationJump: true, wantError: "Hook changed since planning"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			generation := hookGeneration7
+			puts := 0
+			transport := mutationTestTransport(func(req *http.Request) (*http.Response, error) {
+				name := strings.TrimPrefix(req.URL.Path, adminPrefix+"/hooks/")
+				body := `{"name":"` + name + `","kind":"tap","transport":{"kind":"plugin","target":"observer"},"prompt":"no","user":"no","timeout_ms":1,"on_error":"nothing","priority":0,"phase":[],"on_empty":null,"global":false,"default":false,"groups":[],"signals":[],"settings_keys":["credential"],"fires_at":[],"attachments":[]}`
+				switch {
+				case req.Method == http.MethodPut:
+					puts++
+					if req.Header.Get("If-Match") != generation {
+						t.Error("hook update did not use the live ETag")
+					}
+					var payload putHookReq
+					if err := json.NewDecoder(req.Body).Decode(&payload); err != nil ||
+						string(payload.Config.Settings) != `{"credential":"`+name+`"}` {
+						t.Error("hook update did not preserve its own settings")
+					}
+					if puts == 1 && !tc.generationJump {
+						generation = hookGeneration8
+					} else {
+						generation = hookGeneration9
+					}
+				case req.URL.Path == adminPrefix+"/config" && req.Method == http.MethodGet:
+					body = "{}"
+				case req.URL.Path == adminPrefix+"/config/apply" && req.Method == http.MethodPost:
+					if req.Header.Get("If-Match") != generation {
+						t.Error("config apply did not use the preflight ETag")
+					}
+					generation = hookGeneration9
+					body = `{"applied":true}`
+				case req.Method == http.MethodGet && (name == "first" || name == "second"):
+				default:
+					t.Fatalf("unexpected request %s %s", req.Method, req.URL.Path)
+				}
+				header := make(http.Header)
+				header.Set("ETag", generation)
+				return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+			var r hookResource
+			r.client = newAdminClient("http://gateway.example", "token", &http.Client{Transport: transport})
+			r.client.hookNamesETag = hookGeneration7
+			r.client.hookNames = map[string]struct{}{"first": {}, "second": {}}
+
+			var schemaResponse resource.SchemaResponse
+			r.Schema(ctx, resource.SchemaRequest{}, &schemaResponse)
+			update := func(name, wantError string) {
+				t.Helper()
+				model := nullHookModel(name)
+				model.Kind = types.StringValue("tap")
+				model.Module = types.StringValue("observer")
+				plan := tfsdk.Plan{Schema: schemaResponse.Schema}
+				if diags := plan.Set(ctx, &model); diags.HasError() {
+					t.Fatal(diags)
+				}
+				model.Settings = types.StringValue(`{"credential":"` + name + `"}`)
+				state := tfsdk.State{Schema: schemaResponse.Schema}
+				if diags := state.Set(ctx, &model); diags.HasError() {
+					t.Fatal(diags)
+				}
+				response := resource.UpdateResponse{State: state}
+				initializePrivate(&response.Private)
+				for _, key := range []string{hookETagState, hookSettingsETagState} {
+					if diags := response.Private.SetKey(ctx, key, encodeETag(hookGeneration7)); diags.HasError() {
+						t.Fatal(diags)
+					}
+				}
+				r.Update(ctx, resource.UpdateRequest{Plan: plan, State: state, Private: response.Private}, &response)
+				assertDiagnostic(t, response.Diagnostics, wantError)
+			}
+
+			update("first", "")
+			if tc.generationJump {
+				if r.client.hookNamesETag != "" || r.client.hookNames != nil {
+					t.Fatal("PUT with a non-successor ETag retained the hook-name index")
+				}
+			} else if r.client.hookNamesETag != hookGeneration8 || len(r.client.hookNames) != 2 {
+				t.Fatal("PUT did not advance the hook-name index")
+			}
+			if tc.fullApply {
+				var config configResource
+				config.client = r.client
+				plan := configPlan(t, &config)
+				response := resource.CreateResponse{State: tfsdk.State{Schema: plan.Schema}}
+				config.Create(ctx, resource.CreateRequest{Plan: plan}, &response)
+				assertDiagnostic(t, response.Diagnostics, "")
+			}
+			if tc.externalChange {
+				generation = hookGeneration9
+			}
+			update(tc.secondHook, tc.wantError)
+			if tc.wantError == "" {
+				if puts != 2 || r.client.hookNamesETag != hookGeneration9 || len(r.client.hookNames) != 2 {
+					t.Fatal("both updates must succeed and advance the hook-name index")
+				}
+			} else if puts != 1 {
+				t.Fatal("update wrote settings after losing proof of their generation")
+			}
+		})
+	}
+}

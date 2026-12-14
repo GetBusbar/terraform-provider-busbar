@@ -365,7 +365,7 @@ func (r *hookResource) Create(ctx context.Context, req resource.CreateRequest, r
 			view, version = *recovered, recoveredVersion
 			resp.Diagnostics.AddWarning("Recovered hook registration", "The gateway readback confirmed the hook after an incomplete registration response.")
 		} else {
-			r.client.recordConfigTransition(etag, version)
+			r.client.recordHookTransition(etag, version, body.Name)
 			r.client.invalidateHookNames()
 			// The 201 confirms ownership of the name. Preserve it even
 			// when readback is unavailable, so Terraform can reconcile it.
@@ -667,7 +667,7 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 					return
 				}
 				var version string
-				if json.Unmarshal(raw, &version) != nil || version != current.ETag {
+				if json.Unmarshal(raw, &version) != nil || r.client.resolveHookSettingsETag(version, plan.Name.ValueString()) != current.ETag {
 					resp.Diagnostics.AddError("Hook settings generation changed", "The gateway redacts settings values. Configure the complete settings object explicitly before updating this hook.")
 					return
 				}
@@ -711,10 +711,11 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	cfg.Signals = &existing.Signals
 	body := putHookReq{Config: cfg}
 
-	r.client.invalidateHookNames()
 	httpResp, err := r.client.doIfMatch(ctx, http.MethodPut, hookPath(plan.Name.ValueString()), body, current.ETag)
 	if httpResp != nil && httpResp.StatusCode == http.StatusOK {
-		r.client.recordConfigTransition(current.ETag, httpResp.ETag)
+		r.client.advanceHookNames(current.ETag, httpResp.ETag, plan.Name.ValueString())
+	} else {
+		r.client.invalidateHookNames()
 	}
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to update hook", err.Error())

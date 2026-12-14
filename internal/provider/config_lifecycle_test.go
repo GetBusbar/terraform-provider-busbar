@@ -107,8 +107,8 @@ func TestConfigCreateReconcilesAcknowledgedApply(t *testing.T) {
 				switch req.Method + " " + req.URL.Path {
 				case "POST " + adminPrefix + "/config/apply":
 					posts.Add(1)
-					if got := req.Header.Get("If-Match"); got != "" {
-						t.Errorf("first create unexpectedly sent If-Match %q", got)
+					if got := req.Header.Get("If-Match"); got != hookGeneration7 {
+						t.Errorf("create did not use the preflight ETag: %q", got)
 					}
 					if tc.truncated {
 						w.Header().Set("Content-Length", "32")
@@ -118,6 +118,10 @@ func TestConfigCreateReconcilesAcknowledgedApply(t *testing.T) {
 					_, _ = io.WriteString(w, "{")
 				case "GET " + adminPrefix + "/config":
 					reads.Add(1)
+					if posts.Load() == 0 {
+						w.Header().Set("ETag", hookGeneration7)
+						return
+					}
 					w.Header().Set("ETag", tc.liveETag)
 					w.WriteHeader(tc.readStatus)
 					_, _ = io.WriteString(w, `{"version":1,"config_generation":42}`)
@@ -135,9 +139,9 @@ func TestConfigCreateReconcilesAcknowledgedApply(t *testing.T) {
 			initializePrivate(&response.Private)
 			r.Create(ctx, resource.CreateRequest{Plan: plan}, &response)
 			assertDiagnostic(t, response.Diagnostics, tc.wantError)
-			wantReads := int32(1)
+			wantReads := int32(2)
 			if tc.ackETag == "" {
-				wantReads = 0
+				wantReads = 1
 			}
 			if posts.Load() != 1 || reads.Load() != wantReads {
 				t.Fatalf("got %d POSTs and %d readbacks", posts.Load(), reads.Load())
@@ -167,6 +171,10 @@ func TestConfigApplyRejectsGenerationOutsideTerraformRange(t *testing.T) {
 	for _, value := range []string{"-1", "9223372036854775808"} {
 		t.Run(value, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.Method == http.MethodGet && req.URL.Path == adminPrefix+"/config" {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
 				if req.Method != http.MethodPost || req.URL.Path != adminPrefix+"/config/apply" {
 					t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
 					w.WriteHeader(http.StatusBadRequest)
@@ -189,10 +197,10 @@ func TestConfigApplyRejectsGenerationOutsideTerraformRange(t *testing.T) {
 			r.Create(ctx, resource.CreateRequest{Plan: plan}, &response)
 			want := "Invalid config apply generation"
 			if value == "-1" {
-				want = "Config apply acknowledged but readback could not confirm it"
+				want = "Config applied, but durable config_generation could not be confirmed"
 			}
 			assertDiagnostic(t, response.Diagnostics, want)
-			if !response.State.Raw.IsNull() {
+			if value != "-1" && !response.State.Raw.IsNull() {
 				t.Fatal("invalid apply generation entered Terraform state")
 			}
 		})
@@ -203,13 +211,17 @@ func TestConfigApplyGenerationFallback(t *testing.T) {
 	for _, tc := range []struct {
 		name, etag, readBody string
 		readStatus           int
-		want                 int64
+		want                 types.Int64
+		wantError            string
+		wantReads            int32
 	}{
-		{"missing ETag", "", `{"version":1,"config_generation":42}`, http.StatusOK, 42},
-		{"weak ETag", `W/"dep_1.99"`, `{"version":1,"config_generation":42}`, http.StatusOK, 42},
-		{"opaque ETag", `"dep_1.legacy"`, `{"version":1,"config_generation":42}`, http.StatusOK, 42},
-		{"legacy GET", "", `{"version":1}`, http.StatusOK, 3},
-		{"unavailable GET", "", `{}`, http.StatusServiceUnavailable, 3},
+		{"strong ETag", `"dep_1.42"`, `{"version":1,"config_generation":99}`, http.StatusOK, types.Int64Value(42), "", 1},
+		{"missing ETag", "", `{"version":1,"config_generation":42}`, http.StatusOK, types.Int64Value(42), "", 2},
+		{"weak ETag", `W/"dep_1.99"`, `{"version":1,"config_generation":42}`, http.StatusOK, types.Int64Value(42), "", 2},
+		{"opaque ETag", `"dep_1.legacy"`, `{"version":1,"config_generation":42}`, http.StatusOK, types.Int64Value(42), "", 2},
+		{"legacy GET", "", `{"version":1}`, http.StatusOK, types.Int64Value(1), "", 2},
+		{"unavailable GET", "", `{}`, http.StatusServiceUnavailable, types.Int64Null(), "Config applied, but durable config_generation could not be confirmed", 2},
+		{"missing generations", "", `{}`, http.StatusOK, types.Int64Null(), "Config applied, but durable config_generation could not be confirmed", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var posts, reads atomic.Int32
@@ -222,7 +234,15 @@ func TestConfigApplyGenerationFallback(t *testing.T) {
 					}
 					_, _ = io.WriteString(w, `{"applied":true,"config_version":3}`)
 				case "GET " + adminPrefix + "/config":
-					reads.Add(1)
+					read := reads.Add(1)
+					if posts.Load() == 0 {
+						w.Header().Set("ETag", `"dep_1.41"`)
+						return
+					}
+					if read > tc.wantReads && tc.readStatus == http.StatusServiceUnavailable {
+						_, _ = io.WriteString(w, `{"config_generation":42}`)
+						return
+					}
 					w.WriteHeader(tc.readStatus)
 					_, _ = io.WriteString(w, tc.readBody)
 				default:
@@ -238,13 +258,25 @@ func TestConfigApplyGenerationFallback(t *testing.T) {
 			plan := configPlan(t, &r)
 			response := resource.CreateResponse{State: tfsdk.State{Schema: plan.Schema}}
 			r.Create(ctx, resource.CreateRequest{Plan: plan}, &response)
-			assertDiagnostic(t, response.Diagnostics, "")
+			assertDiagnostic(t, response.Diagnostics, tc.wantError)
 			var model configModel
-			if diags := response.State.Get(ctx, &model); diags.HasError() || !model.ConfigVersion.Equal(types.Int64Value(tc.want)) {
-				t.Fatalf("config_version = %s, want %d: %v", model.ConfigVersion, tc.want, diags)
+			if diags := response.State.Get(ctx, &model); diags.HasError() || !model.ConfigVersion.Equal(tc.want) || model.ID.ValueString() != configSingletonID || model.Document.ValueString() != `{"config":{}}` {
+				t.Fatalf("config_version = %s, want %s: %v", model.ConfigVersion, tc.want, diags)
 			}
-			if posts.Load() != 1 || reads.Load() != 1 {
+			if tc.etag == `"dep_1.42"` && (r.client.resolveConfigETag(`"dep_1.41"`) != tc.etag ||
+				r.client.resolveHookSettingsETag(`"dep_1.41"`, "observer") != `"dep_1.41"`) {
+				t.Fatal("create did not record the full config transition from the preflight ETag")
+			}
+			if posts.Load() != 1 || reads.Load() != tc.wantReads {
 				t.Fatalf("got %d applies and %d readbacks", posts.Load(), reads.Load())
+			}
+			if tc.readStatus == http.StatusServiceUnavailable {
+				refreshed := resource.ReadResponse{State: response.State}
+				r.Read(ctx, resource.ReadRequest{State: response.State}, &refreshed)
+				assertDiagnostic(t, refreshed.Diagnostics, "")
+				if diags := refreshed.State.Get(ctx, &model); diags.HasError() || model.ConfigVersion.ValueInt64() != 42 || posts.Load() != 1 {
+					t.Fatalf("refresh did not confirm the generation without reapplying: %v", diags)
+				}
 			}
 		})
 	}
@@ -318,7 +350,8 @@ func TestConfigApplyThenRefreshPreservesGeneration(t *testing.T) {
 				case "GET " + adminPrefix + "/config":
 					reads.Add(1)
 					if posts.Load() != 1 {
-						t.Error("refresh ran before the apply")
+						w.Header().Set("ETag", `"dep_1.41"`)
+						return
 					}
 					w.Header().Set("ETag", appliedETag)
 					_, _ = io.WriteString(w, `{"version":1,"config_generation":42}`)
@@ -371,7 +404,11 @@ func TestConfigApplyThenRefreshPreservesGeneration(t *testing.T) {
 			r.Read(ctx, resource.ReadRequest{State: applied, Private: created.Private}, &refreshed)
 			assertDiagnostic(t, refreshed.Diagnostics, "")
 			assertGeneration("refreshed", refreshed.State)
-			if posts.Load() != 1 || reads.Load() != 1 {
+			wantReads := int32(1)
+			if operation == "create" {
+				wantReads++
+			}
+			if posts.Load() != 1 || reads.Load() != wantReads {
 				t.Fatalf("got %d applies and %d refreshes", posts.Load(), reads.Load())
 			}
 		})

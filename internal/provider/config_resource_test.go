@@ -7,8 +7,11 @@ import (
 	"os"
 	"regexp"
 	"strconv"
+	"strings"
 	"testing"
 
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 )
 
@@ -44,7 +47,7 @@ func testAccConfigDocuments(t *testing.T) (string, string) {
 		if err != nil {
 			t.Fatalf("encode acceptance config: %v", err)
 		}
-		return fmt.Sprintf("provider \"busbar\" {}\nresource \"busbar_config\" \"test\" {\n document = %s\n}\n", strconv.Quote(string(payload)))
+		return fmt.Sprintf("provider \"busbar\" {}\nresource \"busbar_config\" \"test\" {\n document = %s\n}\n", quoteConfigDocument(string(payload)))
 	}
 	initial := document()
 	models, ok := config["models"].(map[string]interface{})
@@ -57,6 +60,26 @@ func testAccConfigDocuments(t *testing.T) (string, string) {
 	}
 	model["max_concurrent"] = 2
 	return initial, document()
+}
+
+func quoteConfigDocument(document string) string {
+	escaped := strings.NewReplacer("${", "$${", "%{", "%%{").Replace(document)
+	return strconv.Quote(escaped)
+}
+
+func TestQuoteConfigDocumentPreservesHCLTemplateMarkers(t *testing.T) {
+	const document = `{"config":{"literal":"${name} %{if}"}}`
+	expr, diags := hclsyntax.ParseExpression([]byte(quoteConfigDocument(document)), "test.tf", hcl.InitialPos)
+	if diags.HasErrors() {
+		t.Fatal(diags)
+	}
+	value, diags := expr.Value(nil)
+	if diags.HasErrors() {
+		t.Fatal(diags)
+	}
+	if got := value.AsString(); got != document {
+		t.Fatalf("document = %q, want %q", got, document)
+	}
 }
 
 // TestAccConfigResource exercises the GitOps singleton against a live gateway:

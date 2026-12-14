@@ -32,9 +32,14 @@ type adminClient struct {
 	baseURL           string // includes the admin API prefix
 	authorization     string
 	configMutation    chan struct{}
-	configTransitions map[string]string
+	configTransitions map[string]configTransition
 	hookNamesETag     string
 	hookNames         map[string]struct{}
+}
+
+type configTransition struct {
+	next     string
+	hookName string // Empty for full config applies or when the scope is unknown.
 }
 
 func newAdminClient(endpoint, token string, httpClient *http.Client) *adminClient {
@@ -43,7 +48,7 @@ func newAdminClient(endpoint, token string, httpClient *http.Client) *adminClien
 		baseURL:           strings.TrimRight(endpoint, "/") + adminPrefix,
 		authorization:     "Bearer " + token,
 		configMutation:    make(chan struct{}, 1),
-		configTransitions: make(map[string]string),
+		configTransitions: make(map[string]configTransition),
 	}
 }
 
@@ -72,21 +77,28 @@ func (c *adminClient) unlockConfigMutation() {
 // resolveConfigETag follows only this client's acknowledged mutations.
 // The caller must hold the config mutation lock when accessing the chain.
 func (c *adminClient) resolveConfigETag(etag string) string {
-	current := etag
-	for c.configTransitions[current] != "" {
-		current = c.configTransitions[current]
+	for transition := c.configTransitions[etag]; transition.next != ""; transition = c.configTransitions[etag] {
+		etag = transition.next
 	}
-	for etag != current {
-		next := c.configTransitions[etag]
-		c.configTransitions[etag] = current
-		etag = next
+	return etag
+}
+
+// resolveHookSettingsETag advances proof only across writes to other hooks.
+// The caller must hold the config mutation lock.
+func (c *adminClient) resolveHookSettingsETag(saved, hookName string) string {
+	for transition := c.configTransitions[saved]; transition.hookName != "" && transition.hookName != hookName; transition = c.configTransitions[saved] {
+		saved = transition.next
 	}
-	return current
+	return saved
 }
 
 func (c *adminClient) recordConfigTransition(before, after string) {
+	c.recordHookTransition(before, after, "")
+}
+
+func (c *adminClient) recordHookTransition(before, after, name string) {
 	if nextConfigGeneration(before, after) {
-		c.configTransitions[before] = after
+		c.configTransitions[before] = configTransition{next: after, hookName: name}
 	}
 }
 
@@ -97,9 +109,7 @@ func (c *adminClient) invalidateHookNames() {
 }
 
 func (c *adminClient) recordHookMutation(before, after, name string, created bool) {
-	c.recordConfigTransition(before, after)
-	if c.hookNamesETag != before || !nextConfigGeneration(before, after) {
-		c.invalidateHookNames()
+	if !c.advanceHookNames(before, after, name) {
 		return
 	}
 	if created {
@@ -107,7 +117,16 @@ func (c *adminClient) recordHookMutation(before, after, name string, created boo
 	} else {
 		delete(c.hookNames, name)
 	}
+}
+
+func (c *adminClient) advanceHookNames(before, after, name string) bool {
+	c.recordHookTransition(before, after, name)
+	if c.hookNamesETag != before || !nextConfigGeneration(before, after) {
+		c.invalidateHookNames()
+		return false
+	}
 	c.hookNamesETag = after
+	return true
 }
 
 func nextConfigGeneration(before, after string) bool {
