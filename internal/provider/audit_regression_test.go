@@ -506,8 +506,8 @@ func TestConfigReadRefreshesVersion(t *testing.T) {
 		if r.Method != http.MethodGet || r.URL.Path != adminPrefix+"/config" {
 			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
 		}
-		w.Header().Set("ETag", hookGeneration7)
-		_, _ = w.Write([]byte(`{"version":42}`))
+		w.Header().Set("ETag", `"dep_1.42"`)
+		_, _ = w.Write([]byte(`{"version":1,"config_generation":42}`))
 	}))
 	defer server.Close()
 	var r configResource
@@ -527,7 +527,7 @@ func TestConfigReadRefreshesVersion(t *testing.T) {
 	response := resource.ReadResponse{State: state}
 	initializePrivate(&response.Private)
 	r.Read(ctx, resource.ReadRequest{State: state}, &response)
-	if raw, diags := response.Private.GetKey(ctx, configETagState); diags.HasError() || string(raw) != string(encodeETag(hookGeneration7)) {
+	if raw, diags := response.Private.GetKey(ctx, configETagState); diags.HasError() || string(raw) != string(encodeETag(`"dep_1.42"`)) {
 		t.Fatalf("saved config ETag = %s, diagnostics %v", raw, diags)
 	}
 	if response.Diagnostics.HasError() {
