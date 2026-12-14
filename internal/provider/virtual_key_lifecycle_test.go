@@ -1622,12 +1622,15 @@ func TestKeyPendingDisableRecoveryLifecycle(t *testing.T) {
 			if tc.readFails {
 				assertDiagnostic(t, read.Diagnostics, "Failed to read virtual key")
 				saved, diags := read.Private.GetKey(ctx, keyPendingMintState)
-				if diags.HasError() || string(saved) != string(pendingRaw) || !read.State.Raw.Equal(created.State.Raw) {
-					t.Fatalf("failed refresh changed pending mint state: %v", diags)
+				var savedPending pendingKeyMint
+				if diags.HasError() || json.Unmarshal(saved, &savedPending) != nil ||
+					savedPending.KeyID != "vk_disabled" || savedPending.Token == nil || *savedPending.Token != "signed" ||
+					!savedPending.DisableOnRecovery || !read.State.Raw.Equal(created.State.Raw) {
+					t.Fatalf("failed refresh did not preserve recovered receipt in pending state: %s %v", saved, diags)
 				}
 				read = refresh(read.State)
-				if reads.Load() != 2 || receipts.Load() != 3 || patches.Load() != 0 || deletes.Load() != 0 {
-					t.Fatal("retried refresh did not verify the key without mutating it")
+				if reads.Load() != 2 || receipts.Load() != 2 || patches.Load() != 0 || deletes.Load() != 0 {
+					t.Fatal("retried refresh did not reuse preserved receipt without another receipt lookup")
 				}
 			}
 			assertDiagnostic(t, read.Diagnostics, "")
@@ -2176,4 +2179,97 @@ func TestKeyMintForbiddenReceiptReportedWhenKeyReadbackFails(t *testing.T) {
 	if !foundReadGuidance {
 		t.Fatalf("read diagnostics omitted get_operations_key guidance: %v", refreshed.Diagnostics)
 	}
+}
+
+func TestKeyReadFailedGetSavesRecoveredReceiptAndProbesIncompleteIssued(t *testing.T) {
+	ctx := context.Background()
+	t.Run("known id saves receipt before expiry", func(t *testing.T) {
+		var reads, receipts int
+		const active = `{"id":"vk_1","name":"key","enabled":true,"state":"active","created_at":10,"allowed_pools":null,"group":null,"expires_at":null,"labels":{}}`
+		transport := mutationTestTransport(func(req *http.Request) (*http.Response, error) {
+			header := make(http.Header)
+			switch req.Method + " " + req.URL.Path {
+			case "GET " + adminPrefix + "/keys/vk_1":
+				reads++
+				if reads == 1 {
+					return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: header, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+				}
+				header.Set("ETag", `"key.1"`)
+				return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(strings.NewReader(active))}, nil
+			case "GET " + adminPrefix + "/operations/pending-act":
+				receipts++
+				if receipts == 1 {
+					return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(strings.NewReader(`{"idempotency_key":"pending-act","state":"applied","status":201,"response":{"id":"vk_1","token":"signed"}}`))}, nil
+				}
+				return &http.Response{StatusCode: http.StatusGone, Header: header, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+			default:
+				t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+				return &http.Response{StatusCode: http.StatusBadRequest, Header: header, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+			}
+		})
+		r := virtualKeyResource{managedResource: managedResource{client: newAdminClient("http://gateway.example", "token", &http.Client{Transport: transport})}}
+		schema := keySchema(t).Schema
+		model := nullKeyModel("vk_1")
+		state := tfsdk.State{Schema: schema}
+		if diags := state.Set(ctx, &model); diags.HasError() {
+			t.Fatal(diags)
+		}
+		first := resource.ReadResponse{State: state}
+		initializePrivate(&first.Private)
+		raw, _ := json.Marshal(pendingKeyMint{ActionID: "pending-act", KeyID: "vk_1"})
+		if diags := first.Private.SetKey(ctx, keyPendingMintState, raw); diags.HasError() {
+			t.Fatal(diags)
+		}
+		r.Read(ctx, resource.ReadRequest{State: state, Private: first.Private}, &first)
+		assertDiagnostic(t, first.Diagnostics, "Failed to read virtual key")
+
+		second := resource.ReadResponse{State: first.State, Private: first.Private}
+		r.Read(ctx, resource.ReadRequest{State: first.State, Private: first.Private}, &second)
+		assertDiagnostic(t, second.Diagnostics, "")
+		var got virtualKeyModel
+		if diags := second.State.Get(ctx, &got); diags.HasError() || got.Token.ValueString() != "signed" || receipts != 1 {
+			t.Fatalf("second refresh did not recover saved token (receipts=%d): %v", receipts, diags)
+		}
+	})
+
+	t.Run("incomplete pending issued still probes receipt", func(t *testing.T) {
+		var receipts int
+		transport := mutationTestTransport(func(req *http.Request) (*http.Response, error) {
+			header := make(http.Header)
+			switch req.Method + " " + req.URL.Path {
+			case "GET " + adminPrefix + "/keys/vk_1":
+				return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: header, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+			case "GET " + adminPrefix + "/operations/pending-act":
+				receipts++
+				return &http.Response{StatusCode: http.StatusForbidden, Header: header, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+			default:
+				t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+				return &http.Response{StatusCode: http.StatusBadRequest, Header: header, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+			}
+		})
+		r := virtualKeyResource{managedResource: managedResource{client: newAdminClient("http://gateway.example", "token", &http.Client{Transport: transport})}}
+		schema := keySchema(t).Schema
+		model := nullKeyModel("vk_1")
+		model.Issue = types.StringValue("sigv4")
+		state := tfsdk.State{Schema: schema}
+		if diags := state.Set(ctx, &model); diags.HasError() {
+			t.Fatal(diags)
+		}
+		tok := "signed"
+		resp := resource.ReadResponse{State: state}
+		initializePrivate(&resp.Private)
+		raw, _ := json.Marshal(pendingKeyMint{
+			ActionID: "pending-act", KeyID: "vk_1", Token: &tok,
+			Issued: []issuedCredential{{Kind: "sigv4", PublicID: "public", Secret: ""}},
+		})
+		if diags := resp.Private.SetKey(ctx, keyPendingMintState, raw); diags.HasError() {
+			t.Fatal(diags)
+		}
+		r.Read(ctx, resource.ReadRequest{State: state, Private: resp.Private}, &resp)
+		assertDiagnostic(t, resp.Diagnostics, "Failed to read virtual key")
+		assertDiagnostic(t, resp.Diagnostics, "Virtual key receipt permission required")
+		if receipts != 1 {
+			t.Fatalf("expected receipt probe for incomplete issued credential, got %d", receipts)
+		}
+	})
 }

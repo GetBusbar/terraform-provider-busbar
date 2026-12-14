@@ -584,10 +584,43 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 	}
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to read virtual key", err.Error())
-		pendingHasCredential := pending.KeyID == id && pending.Token != nil && *pending.Token != "" &&
-			(issue == "" || issuedOfKind(pending.Issued, issue) != nil)
-		if recovering && minted == nil && pending.ActionID != "" && missingCredential() && !pendingHasCredential {
-			if _, _, receiptErr := r.resolveMint(ctx, pending.ActionID); errors.Is(receiptErr, errMintReceiptForbidden) {
+		saveRecoveredPending := func(receipt *keyView) {
+			if resp.Private == nil || receipt == nil {
+				return
+			}
+			if receipt.ID != "" && receipt.ID != id {
+				return
+			}
+			if pending.ActionID == "" && strings.HasPrefix(state.ID.ValueString(), pendingMintPrefix) {
+				pending.ActionID = state.ID.ValueString()
+			}
+			pending.KeyID = id
+			if (pending.Token == nil || *pending.Token == "") && receipt.Token != nil && *receipt.Token != "" {
+				pending.Token = receipt.Token
+			}
+			if len(receipt.Issued) > 0 {
+				pending.Issued = receipt.Issued
+			}
+			if saved, marshalErr := json.Marshal(pending); marshalErr == nil {
+				resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, keyPendingMintState, saved)...)
+			}
+		}
+		if minted != nil {
+			saveRecoveredPending(minted)
+			return
+		}
+		pendingIssuedReady := issue == ""
+		if !pendingIssuedReady {
+			if cred := issuedOfKind(pending.Issued, issue); cred != nil && cred.PublicID != "" && cred.Secret != "" {
+				pendingIssuedReady = true
+			}
+		}
+		pendingHasCredential := pending.KeyID == id && pending.Token != nil && *pending.Token != "" && pendingIssuedReady
+		if recovering && pending.ActionID != "" && missingCredential() && !pendingHasCredential {
+			receipt, _, receiptErr := r.resolveMint(ctx, pending.ActionID)
+			if receiptErr == nil && receipt != nil {
+				saveRecoveredPending(receipt)
+			} else if errors.Is(receiptErr, errMintReceiptForbidden) {
 				resp.Diagnostics.AddError("Virtual key receipt permission required", receiptErr.Error())
 			}
 		}
@@ -1213,20 +1246,33 @@ func (r *virtualKeyResource) Delete(ctx context.Context, req resource.DeleteRequ
 	var etag string
 	action, explicitPlaceholder := strings.CutPrefix(id, "pending:")
 	if explicitPlaceholder || strings.HasPrefix(id, pendingMintPrefix) {
-		minted, _, err := r.resolveMint(ctx, action)
-		if errors.Is(err, errMintReceiptNotFound) {
-			resp.Diagnostics.AddError("Pending virtual key mint receipt not found",
-				fmt.Sprintf("The gateway has no receipt for operation %s, so the mint outcome is unknown. Inspect live keys on the Busbar gateway (GET /api/v1/admin/keys) to determine whether the mint committed. Revoke the minted key or adopt it with terraform import if found. Once you confirm the key is absent, run terraform state rm <resource address> to remove the pending placeholder.", action))
-			return
+		var resolvedID string
+		if req.Private != nil {
+			if raw, diags := req.Private.GetKey(ctx, keyPendingMintState); !diags.HasError() && len(raw) != 0 {
+				var pending pendingKeyMint
+				if json.Unmarshal(raw, &pending) == nil && pending.KeyID != "" && pending.ActionID == action {
+					resolvedID = pending.KeyID
+				}
+			}
 		}
-		if err != nil {
-			resp.Diagnostics.AddError("Pending virtual key mint", err.Error())
-			return
+		if resolvedID != "" {
+			id = resolvedID
+		} else {
+			minted, _, err := r.resolveMint(ctx, action)
+			if errors.Is(err, errMintReceiptNotFound) {
+				resp.Diagnostics.AddError("Pending virtual key mint receipt not found",
+					fmt.Sprintf("The gateway has no receipt for operation %s, so the mint outcome is unknown. Inspect live keys on the Busbar gateway (GET /api/v1/admin/keys) to determine whether the mint committed. Revoke the minted key or adopt it with terraform import if found. Once you confirm the key is absent, run terraform state rm <resource address> to remove the pending placeholder.", action))
+				return
+			}
+			if err != nil {
+				resp.Diagnostics.AddError("Pending virtual key mint", err.Error())
+				return
+			}
+			if minted == nil {
+				return
+			}
+			id, etag = minted.ID, minted.ETag
 		}
-		if minted == nil {
-			return
-		}
-		id, etag = minted.ID, minted.ETag
 	} else if req.Private != nil {
 		storedETag, diags := req.Private.GetKey(ctx, keyETagState)
 		resp.Diagnostics.Append(diags...)
