@@ -2189,6 +2189,7 @@ func TestKeyReadFailedGetSavesRecoveredReceiptAndProbesIncompleteIssued(t *testi
 	ctx := context.Background()
 	t.Run("known id saves receipt before expiry", func(t *testing.T) {
 		var reads, receipts int
+		var deleteIfMatch string
 		const active = `{"id":"vk_1","name":"key","enabled":true,"state":"active","created_at":10,"allowed_pools":null,"group":null,"expires_at":null,"labels":{}}`
 		transport := mutationTestTransport(func(req *http.Request) (*http.Response, error) {
 			header := make(http.Header)
@@ -2203,9 +2204,12 @@ func TestKeyReadFailedGetSavesRecoveredReceiptAndProbesIncompleteIssued(t *testi
 			case "GET " + adminPrefix + "/operations/pending-act":
 				receipts++
 				if receipts == 1 {
-					return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(strings.NewReader(`{"idempotency_key":"pending-act","state":"applied","status":201,"response":{"id":"vk_1","token":"signed"}}`))}, nil
+					return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(strings.NewReader(`{"idempotency_key":"pending-act","state":"applied","status":201,"response":{"id":"vk_1","etag":"\"key.1\"","token":"signed"}}`))}, nil
 				}
 				return &http.Response{StatusCode: http.StatusGone, Header: header, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+			case "DELETE " + adminPrefix + "/keys/vk_1":
+				deleteIfMatch = req.Header.Get("If-Match")
+				return &http.Response{StatusCode: http.StatusNoContent, Header: header, Body: io.NopCloser(strings.NewReader(""))}, nil
 			default:
 				t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
 				return &http.Response{StatusCode: http.StatusBadRequest, Header: header, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
@@ -2228,6 +2232,14 @@ func TestKeyReadFailedGetSavesRecoveredReceiptAndProbesIncompleteIssued(t *testi
 		assertDiagnostic(t, first.Diagnostics, "")
 		if len(first.Diagnostics.Warnings()) != 1 || first.Diagnostics.Warnings()[0].Summary() != "Virtual key receipt saved; live refresh pending" {
 			t.Fatalf("expected receipt-saved warning without error on first refresh, got %v", first.Diagnostics)
+		}
+
+		// Destroy from this state (real ID with no key_etag) must use the ETag persisted from the receipt.
+		deleted := resource.DeleteResponse{State: first.State, Private: first.Private}
+		r.Delete(ctx, resource.DeleteRequest{State: first.State, Private: first.Private}, &deleted)
+		assertDiagnostic(t, deleted.Diagnostics, "")
+		if deleteIfMatch != `"key.1"` {
+			t.Fatalf("known-ID DELETE If-Match = %q, want %q", deleteIfMatch, `"key.1"`)
 		}
 
 		// Subsequent failed read with credentials already saved must return an error.
@@ -2314,7 +2326,7 @@ func TestKeyReadFailedGetSavesRecoveredReceiptAndProbesIncompleteIssued(t *testi
 		first := resource.ReadResponse{State: state}
 		initializePrivate(&first.Private)
 		raw, _ := json.Marshal(pendingKeyMint{
-			ActionID: "terraform-mint-act", KeyID: "vk_1", ETag: `"key.1"`, Token: &tok,
+			ActionID: "terraform-mint-act", KeyID: "vk_1", Token: &tok,
 			Issued: []issuedCredential{{Kind: "sigv4", PublicID: "public", Secret: ""}},
 		})
 		if diags := first.Private.SetKey(ctx, keyPendingMintState, raw); diags.HasError() {
@@ -2326,6 +2338,13 @@ func TestKeyReadFailedGetSavesRecoveredReceiptAndProbesIncompleteIssued(t *testi
 			t.Fatalf("identical incomplete receipt unexpectedly warned: %v", first.Diagnostics.Warnings())
 		}
 
+		// Placeholder destroy with saved pending ETag sends If-Match.
+		rawWithETag, _ := json.Marshal(pendingKeyMint{
+			ActionID: "terraform-mint-act", KeyID: "vk_1", ETag: `"key.1"`, Token: &tok,
+		})
+		if diags := first.Private.SetKey(ctx, keyPendingMintState, rawWithETag); diags.HasError() {
+			t.Fatal(diags)
+		}
 		deleted := resource.DeleteResponse{State: state, Private: first.Private}
 		r.Delete(ctx, resource.DeleteRequest{State: state, Private: first.Private}, &deleted)
 		assertDiagnostic(t, deleted.Diagnostics, "")
