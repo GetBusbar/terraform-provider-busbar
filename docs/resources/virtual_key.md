@@ -3,12 +3,12 @@
 page_title: "busbar_virtual_key Resource - busbar"
 subcategory: ""
 description: |-
-  A busbar virtual key: a signed, expiring bearer token. A key is pure identity: budgets and rate limits live on the gateway group it binds to. Access is deny by default: a key reaches only the pools in allowed_pools. The token is returned once at creation and stored as a sensitive value.
+  A busbar virtual key: a signed, expiring bearer token. A key is pure identity: budgets and rate limits live on the gateway group it binds to. Access is deny by default: a key reaches only the pools in allowed_pools. The token is returned once at creation and stored as a sensitive value. Managing this resource requires the get_keys list permission in addition to the item-level key permissions (get_keys_id, post_keys, patch_keys_id, and delete_keys_id). On HTTP 404, refresh uses the list permission to distinguish a deleted key from a governance-disabled gateway.
 ---
 
 # busbar_virtual_key (Resource)
 
-A busbar virtual key: a signed, expiring bearer token. A key is pure identity: budgets and rate limits live on the gateway group it binds to. Access is deny by default: a key reaches only the pools in allowed_pools. The token is returned once at creation and stored as a sensitive value.
+A busbar virtual key: a signed, expiring bearer token. A key is pure identity: budgets and rate limits live on the gateway group it binds to. Access is deny by default: a key reaches only the pools in allowed_pools. The token is returned once at creation and stored as a sensitive value. Managing this resource requires the get_keys list permission in addition to the item-level key permissions (get_keys_id, post_keys, patch_keys_id, and delete_keys_id). On HTTP 404, refresh uses the list permission to distinguish a deleted key from a governance-disabled gateway.
 
 ## Example Usage
 

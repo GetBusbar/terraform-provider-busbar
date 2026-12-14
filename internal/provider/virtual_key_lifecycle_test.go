@@ -990,47 +990,64 @@ func TestKeyMintVerifiesRecoveredKeyBeforeReturningCredentials(t *testing.T) {
 	}
 }
 
-func TestKeyReadPreservesStateWhenGovernanceIsDisabled(t *testing.T) {
-	var requests []string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		requests = append(requests, req.Method+" "+req.URL.RequestURI())
-		w.WriteHeader(http.StatusNotFound)
-		_, _ = io.WriteString(w, `{"error":{"code":"not_found"}}`)
-	}))
-	defer server.Close()
+func TestKeyReadPreservesStateWhenGovernanceProbeCannotConfirmDeletion(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		probeStatus int
+		wantDetails []string
+	}{
+		{"governance disabled", http.StatusNotFound, []string{"governance is not enabled"}},
+		{"list permission denied", http.StatusForbidden, []string{"403 forbidden", "get_keys list permission"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				requests = append(requests, req.Method+" "+req.URL.RequestURI())
+				if req.URL.Path == adminPrefix+"/keys" {
+					w.WriteHeader(tc.probeStatus)
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"error":{"code":"not_found"}}`)
+			}))
+			defer server.Close()
 
-	ctx := context.Background()
-	model := nullKeyModel("vk_saved")
-	model.State = types.StringValue("active")
-	model.Enabled = types.BoolValue(true)
-	model.Token = types.StringValue("signed")
-	model.IssuedPublicID = types.StringValue("public")
-	model.IssuedSecret = types.StringValue("secret")
-	state := tfsdk.State{Schema: keySchema(t).Schema}
-	if diags := state.Set(ctx, &model); diags.HasError() {
-		t.Fatal(diags)
-	}
-	r := virtualKeyResource{managedResource: managedResource{client: newAdminClient(server.URL, "token", server.Client())}}
-	response := resource.ReadResponse{State: state}
-	initializePrivate(&response.Private)
-	etag := encodeETag(`"key.7"`)
-	if diags := response.Private.SetKey(ctx, keyETagState, etag); diags.HasError() {
-		t.Fatal(diags)
-	}
-	r.Read(ctx, resource.ReadRequest{State: state, Private: response.Private}, &response)
-	assertDiagnostic(t, response.Diagnostics, "Failed to read virtual key")
-	if !strings.Contains(response.Diagnostics.Errors()[0].Detail(), "governance is not enabled") {
-		t.Fatalf("expected a governance-disabled diagnostic: %v", response.Diagnostics)
-	}
-	if !response.State.Raw.Equal(state.Raw) {
-		t.Fatal("read changed the saved state or credentials")
-	}
-	if raw, diags := response.Private.GetKey(ctx, keyETagState); diags.HasError() || string(raw) != string(etag) {
-		t.Fatalf("read changed the saved ETag: %s, %v", raw, diags)
-	}
-	want := []string{"GET " + adminPrefix + "/keys/vk_saved", "GET " + adminPrefix + "/keys?limit=1"}
-	if !reflect.DeepEqual(requests, want) {
-		t.Fatalf("requests = %v, want %v", requests, want)
+			ctx := context.Background()
+			model := nullKeyModel("vk_saved")
+			model.State = types.StringValue("active")
+			model.Enabled = types.BoolValue(true)
+			model.Token = types.StringValue("signed")
+			model.IssuedPublicID = types.StringValue("public")
+			model.IssuedSecret = types.StringValue("secret")
+			state := tfsdk.State{Schema: keySchema(t).Schema}
+			if diags := state.Set(ctx, &model); diags.HasError() {
+				t.Fatal(diags)
+			}
+			r := virtualKeyResource{managedResource: managedResource{client: newAdminClient(server.URL, "token", server.Client())}}
+			response := resource.ReadResponse{State: state}
+			initializePrivate(&response.Private)
+			etag := encodeETag(`"key.7"`)
+			if diags := response.Private.SetKey(ctx, keyETagState, etag); diags.HasError() {
+				t.Fatal(diags)
+			}
+			r.Read(ctx, resource.ReadRequest{State: state, Private: response.Private}, &response)
+			assertDiagnostic(t, response.Diagnostics, "Failed to read virtual key")
+			for _, detail := range tc.wantDetails {
+				if !strings.Contains(response.Diagnostics.Errors()[0].Detail(), detail) {
+					t.Fatalf("expected diagnostic detail containing %q: %v", detail, response.Diagnostics)
+				}
+			}
+			if !response.State.Raw.Equal(state.Raw) {
+				t.Fatal("read changed the saved state or credentials")
+			}
+			if raw, diags := response.Private.GetKey(ctx, keyETagState); diags.HasError() || string(raw) != string(etag) {
+				t.Fatalf("read changed the saved ETag: %s, %v", raw, diags)
+			}
+			want := []string{"GET " + adminPrefix + "/keys/vk_saved", "GET " + adminPrefix + "/keys?limit=1"}
+			if !reflect.DeepEqual(requests, want) {
+				t.Fatalf("requests = %v, want %v", requests, want)
+			}
+		})
 	}
 }
 

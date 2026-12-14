@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -100,10 +101,10 @@ func protocolPlan(t *testing.T, server tfprotov6.ProviderServer, typeName string
 	return plan
 }
 
-func protocolApply(t *testing.T, server tfprotov6.ProviderServer, prior, config *tfprotov6.DynamicValue, plan *tfprotov6.PlanResourceChangeResponse) *tfprotov6.ApplyResourceChangeResponse {
+func protocolApply(t *testing.T, server tfprotov6.ProviderServer, typeName string, prior, config *tfprotov6.DynamicValue, plan *tfprotov6.PlanResourceChangeResponse) *tfprotov6.ApplyResourceChangeResponse {
 	t.Helper()
 	applied, err := server.ApplyResourceChange(context.Background(), &tfprotov6.ApplyResourceChangeRequest{
-		TypeName: protocolKeyType, PriorState: prior, Config: config, PlannedState: plan.PlannedState,
+		TypeName: typeName, PriorState: prior, Config: config, PlannedState: plan.PlannedState,
 		PlannedPrivate: plan.PlannedPrivate,
 	})
 	if err != nil {
@@ -129,7 +130,7 @@ func protocolDestroyKey(t *testing.T, server tfprotov6.ProviderServer, typ tftyp
 	t.Helper()
 	null := protocolValue(t, typ, nil)
 	plan := protocolPlan(t, server, protocolKeyType, prior, null, null, private)
-	applied := protocolApply(t, server, prior, null, plan)
+	applied := protocolApply(t, server, protocolKeyType, prior, null, plan)
 	state, err := applied.NewState.Unmarshal(typ)
 	if err != nil || !state.IsNull() {
 		t.Fatalf("destroy did not return null state: %v", err)
@@ -177,7 +178,7 @@ func TestProtocolVirtualKeyLifecycle(t *testing.T) {
 	server, typ := protocolResource(t, gateway.URL, protocolKeyType)
 	createConfig := protocolObject(t, typ, map[string]any{"name": "key", "enabled": true}, nil)
 	null := protocolValue(t, typ, nil)
-	created := protocolApply(t, server, null, createConfig, protocolPlan(t, server, protocolKeyType, null, createConfig, createConfig, nil))
+	created := protocolApply(t, server, protocolKeyType, null, createConfig, protocolPlan(t, server, protocolKeyType, null, createConfig, createConfig, nil))
 	original := protocolFields(t, typ, created.NewState)
 	if !original["id"].Equal(tftypes.NewValue(tftypes.String, "vk_protocol")) ||
 		!original["token"].Equal(tftypes.NewValue(tftypes.String, "signed-once")) ||
@@ -201,7 +202,7 @@ func TestProtocolVirtualKeyLifecycle(t *testing.T) {
 	if len(disablePlan.RequiresReplace) != 0 {
 		t.Fatalf("disabling a key requires replacement at %v", disablePlan.RequiresReplace)
 	}
-	updated := protocolApply(t, server, refreshed.NewState, disableConfig, disablePlan)
+	updated := protocolApply(t, server, protocolKeyType, refreshed.NewState, disableConfig, disablePlan)
 	fields := protocolFields(t, typ, updated.NewState)
 	if !fields["id"].Equal(original["id"]) || !fields["token"].Equal(original["token"]) ||
 		!fields["enabled"].Equal(tftypes.NewValue(tftypes.Bool, false)) {
@@ -267,5 +268,80 @@ func TestProtocolHookKindRequiresReplacement(t *testing.T) {
 	if len(plan.RequiresReplace) != 1 ||
 		!plan.RequiresReplace[0].Equal(tftypes.NewAttributePath().WithAttributeName("kind")) {
 		t.Fatalf("changing hook kind must require replacement, got %v", plan.RequiresReplace)
+	}
+}
+
+func TestProtocolHookPriorityUpdatesInPlace(t *testing.T) {
+	const typeName = "busbar_hook"
+	const view = `{"name":"observer","kind":"gate","transport":{"kind":"plugin","target":"observer"},"prompt":"rw","user":"ro","priority":%d,"on_error":"reject","on_empty":null,"timeout_ms":0,"default":false,"global":false,"phase":[],"fires_at":[],"attachments":[],"groups":[],"signals":[],"settings_keys":[]}`
+
+	var puts atomic.Int32
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodPost || req.Method == http.MethodDelete {
+			t.Errorf("priority update attempted replacement with %s %s", req.Method, req.URL.Path)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		switch req.Method + " " + req.URL.Path {
+		case "GET " + adminPrefix + "/hooks/observer":
+			w.Header().Set("ETag", hookGeneration7)
+			_, _ = fmt.Fprintf(w, view, 3)
+		case "PUT " + adminPrefix + "/hooks/observer":
+			puts.Add(1)
+			if got := req.Header.Get("If-Match"); got != hookGeneration7 {
+				t.Errorf("PUT If-Match = %q, want %q", got, hookGeneration7)
+			}
+			var payload struct {
+				Config struct {
+					Priority int64  `json:"priority"`
+					Prompt   string `json:"prompt"`
+					User     string `json:"user"`
+				} `json:"config"`
+			}
+			if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+				t.Errorf("decode PUT request: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if cfg := payload.Config; cfg.Priority != 9 || cfg.Prompt != "rw" || cfg.User != "ro" {
+				t.Errorf("PUT sent priority %d, prompt %q, user %q", cfg.Priority, cfg.Prompt, cfg.User)
+			}
+			w.Header().Set("ETag", hookGeneration8)
+			_, _ = fmt.Fprintf(w, view, 9)
+		default:
+			t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer gateway.Close()
+
+	server, typ := protocolResource(t, gateway.URL, typeName)
+	prior := protocolObject(t, typ, map[string]any{"name": "observer", "settings": "{}"}, nil)
+	refreshed, err := server.ReadResource(context.Background(), &tfprotov6.ReadResourceRequest{
+		TypeName: typeName, CurrentState: prior,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireProtocolSuccess(t, refreshed.Diagnostics)
+	before := protocolFields(t, typ, refreshed.NewState)
+
+	edit := map[string]any{"name": "observer", "module": "observer", "kind": "gate", "priority": 9}
+	config := protocolObject(t, typ, edit, nil)
+	proposed := protocolObject(t, typ, edit, refreshed.NewState)
+	plan := protocolPlan(t, server, typeName, refreshed.NewState, proposed, config, refreshed.Private)
+	if len(plan.RequiresReplace) != 0 {
+		t.Fatalf("changing hook priority requires replacement at %v", plan.RequiresReplace)
+	}
+
+	applied := protocolApply(t, server, typeName, refreshed.NewState, config, plan)
+	after := protocolFields(t, typ, applied.NewState)
+	if !after["name"].Equal(before["name"]) ||
+		!after["prompt"].Equal(before["prompt"]) || !after["user"].Equal(before["user"]) ||
+		!after["priority"].Equal(tftypes.NewValue(tftypes.Number, 9)) {
+		t.Fatal("update did not set priority to 9 and preserve the hook identity and grants")
+	}
+	if got := puts.Load(); got != 1 {
+		t.Fatalf("PUT requests = %d, want 1", got)
 	}
 }
