@@ -360,8 +360,8 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 		body.Issue = []string{issue}
 	}
 
-	view, pending, err := r.mint(ctx, body)
-	if err != nil {
+	view, pending, mintErr := r.mint(ctx, body)
+	if view == nil {
 		if pending != "" {
 			// A non-null state survives a failed create. The pending ID is
 			// recognizable even when the next apply skips refresh.
@@ -369,7 +369,7 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 			resp.Diagnostics.Append(resp.State.Set(context.WithoutCancel(ctx), &plan)...)
 			finalizePartialState(&resp.State, &resp.Diagnostics)
 		}
-		resp.Diagnostics.AddError("Failed to create virtual key", err.Error())
+		resp.Diagnostics.AddError("Failed to create virtual key", mintErr.Error())
 		return
 	}
 
@@ -377,7 +377,15 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 	disable := !plan.Enabled.IsNull() && !plan.Enabled.IsUnknown() && !plan.Enabled.ValueBool()
 
 	// Fold the metadata into state, then stamp the once-shown credentials.
-	applyKeyView(&plan, view, resp.Diagnostics.AddError)
+	if mintErr == nil {
+		applyKeyView(&plan, view, resp.Diagnostics.AddError)
+	} else {
+		plan.ID = types.StringValue(view.ID)
+		if view.Enabled != nil {
+			plan.Enabled = types.BoolPointerValue(view.Enabled)
+		}
+		resp.Diagnostics.AddError("Incomplete virtual key create response", mintErr.Error())
+	}
 	plan.Token = optString(view.Token)
 	plan.IssuedPublicID = types.StringNull()
 	plan.IssuedSecret = types.StringNull()
@@ -389,7 +397,7 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 	if err != nil {
 		resp.Diagnostics.AddError("Incomplete virtual key create response", err.Error())
 	}
-	if view.Enabled == nil {
+	if mintErr == nil && view.Enabled == nil {
 		resp.Diagnostics.AddError("Incomplete virtual key create response", "The gateway omitted the key enabled flag.")
 	}
 	// Keep the returned ID even on an incomplete response so Terraform can clean up the minted key.
@@ -400,7 +408,7 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 	if resp.Private != nil && strongETag(view.ETag) {
 		resp.Diagnostics.Append(resp.Private.SetKey(ctx, keyETagState, encodeETag(view.ETag))...)
 	}
-	if disable && (view.Enabled == nil || *view.Enabled) {
+	if mintErr == nil && disable && (view.Enabled == nil || *view.Enabled) {
 		if resp.Diagnostics.HasError() {
 			if r.revokeMintedKey(ctx, plan.ID.ValueString(), resp.Diagnostics.AddError) {
 				resp.State.RemoveResource(ctx)
@@ -455,10 +463,11 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 	}
 	view, err := r.readKey(ctx, id)
 	if err != nil {
-		resp.Diagnostics.AddError("Failed to read virtual key", err.Error())
 		if credentialErr == nil {
+			resp.Diagnostics.AddError("Failed to read virtual key", err.Error())
 			return
 		}
+		resp.Diagnostics.AddWarning("Recovered virtual key metadata unavailable", err.Error())
 	}
 	if err == nil && (view == nil || view.State == "tombstoned") {
 		resp.State.RemoveResource(ctx)
@@ -466,7 +475,11 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 	}
 
 	if view != nil {
-		applyKeyView(&state, view, resp.Diagnostics.AddError)
+		report := resp.Diagnostics.AddError
+		if credentialErr != nil {
+			report = resp.Diagnostics.AddWarning
+		}
+		applyKeyView(&state, view, report)
 	}
 	if minted != nil {
 		state.ID = types.StringValue(id)
@@ -482,17 +495,18 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 			}
 		}
 	}
-	if resp.Diagnostics.HasError() && credentialErr == nil {
+	if resp.Diagnostics.HasError() {
 		return
 	}
-	resp.Diagnostics.Append(resp.State.Set(context.WithoutCancel(ctx), &state)...)
+	stateCtx := context.WithoutCancel(ctx)
+	resp.Diagnostics.Append(resp.State.Set(stateCtx, &state)...)
+	if resp.Private != nil && view != nil {
+		resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, keyETagState, encodeETag(view.ETag))...)
+	}
 	if credentialErr != nil {
 		finalizePartialState(&resp.State, &resp.Diagnostics)
-		resp.Diagnostics.AddError("Recovered virtual key credential unavailable",
-			fmt.Sprintf("The gateway created the virtual key (id=%s), but its once-only credential is no longer available from the durable receipt. Revoke or replace the key using terraform destroy or terraform apply -replace=<resource address>.", id))
-	}
-	if resp.Private != nil && view != nil {
-		resp.Diagnostics.Append(resp.Private.SetKey(ctx, keyETagState, encodeETag(view.ETag))...)
+		resp.Diagnostics.AddWarning("Recovered virtual key credential unavailable",
+			fmt.Sprintf("The gateway created the virtual key (id=%s), but its once-only credential is no longer available from the durable receipt. State has been updated with the key ID so you can revoke or replace it using terraform destroy or terraform apply -replace=<resource address>.", id))
 	}
 }
 
@@ -584,38 +598,91 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 		}
 		if response.StatusCode == http.StatusCreated {
 			var view keyView
-			if response.decode(&view) == nil && view.ID != "" && view.Token != nil && *view.Token != "" {
+			decodeErr := response.decode(&view)
+			if view.ID != "" && !strings.HasPrefix(view.ID, pendingMintPrefix) {
+				if decodeErr != nil {
+					// The ID can still identify the key, but its metadata
+					// must come from a successful readback.
+					view.createdAtPresent = false
+				}
 				view.ETag = keyETag(response, &view)
 				return &view, false, nil
-			}
-			if view.ID != "" {
-				view.ETag = keyETag(response, &view)
-				return &view, true, nil
 			}
 			return nil, true, fmt.Errorf("the gateway omitted the key identity")
 		}
 		return nil, response.StatusCode >= 500 || response.StatusCode == http.StatusConflict,
 			fmt.Errorf("POST /api/v1/admin/keys returned %d: %s", response.StatusCode, response.errorMessage())
 	}
+	issue := ""
+	if len(body.Issue) != 0 {
+		issue = body.Issue[0]
+	}
+	hasCredential := func(view *keyView) bool {
+		if view == nil {
+			return false
+		}
+		_, err := view.mintedCredential(issue)
+		return err == nil
+	}
+	preserveCredential := func(next, prior *keyView) {
+		if prior == nil {
+			return
+		}
+		if next.Token == nil || *next.Token == "" {
+			next.Token = prior.Token
+		}
+		if issued := issuedOfKind(next.Issued, issue); issued == nil || issued.PublicID == "" || issued.Secret == "" {
+			if previous := issuedOfKind(prior.Issued, issue); previous != nil &&
+				(issued == nil || (previous.PublicID != "" && previous.Secret != "")) {
+				next.Issued = prior.Issued
+			}
+		}
+	}
+
 	view, uncertain, err := post(ctx)
-	if !uncertain {
-		return view, "", err
+	if !uncertain && view == nil {
+		return nil, "", err
+	}
+	if hasCredential(view) && view.hasKeyMetadata() {
+		return view, "", nil
 	}
 
 	recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
-	// If a success already identified the key, retain it even if recovery fails.
-	var replay *keyView
-	if ctx.Err() == nil {
-		replay, _, _ = post(recovery)
-	}
-	if replay != nil {
-		if view != nil && replay.ID != view.ID {
+	finish := func(view *keyView, fromReceipt bool) (*keyView, string, error) {
+		if !fromReceipt && view.hasKeyMetadata() {
 			return view, "", nil
 		}
-		view = replay
-		if view.Token != nil && *view.Token != "" {
+		readback, err := r.readKey(recovery, view.ID)
+		if err == nil && readback != nil && readback.State != "tombstoned" {
+			readback.Token, readback.Issued = view.Token, view.Issued
+			return readback, "", nil
+		}
+		if view.hasKeyMetadata() {
 			return view, "", nil
+		}
+		if err != nil {
+			return view, "", fmt.Errorf("key %s was minted, but metadata readback failed: %w", view.ID, err)
+		}
+		return view, "", fmt.Errorf("key %s was minted, but metadata readback found no live key", view.ID)
+	}
+	if hasCredential(view) {
+		return finish(view, false)
+	}
+
+	// If a success already identified the key, retain it even if recovery fails.
+	if ctx.Err() == nil {
+		replay, _, _ := post(recovery)
+		if replay != nil && (view == nil || replay.ID == view.ID) {
+			preserveCredential(replay, view)
+			if hasCredential(replay) {
+				return finish(replay, false)
+			}
+			if view != nil && view.hasKeyMetadata() && !replay.hasKeyMetadata() {
+				view.Token, view.Issued = replay.Token, replay.Issued
+			} else {
+				view = replay
+			}
 		}
 	}
 	minted, lookupErr := r.resolveMint(recovery, action)
@@ -624,18 +691,16 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 			return nil, "", fmt.Errorf("the gateway rejected mint operation %s", action)
 		}
 		if minted != nil && (view == nil || view.ID == minted.ID) {
-			readback, err := r.readKey(recovery, minted.ID)
-			if err == nil && readback != nil && readback.State != "tombstoned" {
-				readback.Token, readback.Issued = minted.Token, minted.Issued
-				return readback, "", nil
+			preserveCredential(minted, view)
+			if view != nil && view.hasKeyMetadata() && !minted.hasKeyMetadata() {
+				view.Token, view.Issued = minted.Token, minted.Issued
+				return finish(view, true)
 			}
-			if view == nil {
-				view = minted
-			}
+			return finish(minted, true)
 		}
 	}
 	if view != nil {
-		return view, "", nil
+		return finish(view, false)
 	}
 	return nil, action, lookupErr
 }

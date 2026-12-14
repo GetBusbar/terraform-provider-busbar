@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -361,5 +362,165 @@ func TestHookDeleteAdvancesOnlyThroughVerifiedGenerations(t *testing.T) {
 				t.Fatalf("final ETag = %s, want %s", etags[generation.Load()], hookGeneration9)
 			}
 		})
+	}
+}
+
+func TestRecoveredHookCreateAdvancesIndependentSavedDelete(t *testing.T) {
+	ctx := context.Background()
+	var deletes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.Method + " " + req.URL.Path {
+		case "GET " + adminPrefix + "/hooks":
+			w.Header().Set("ETag", hookGeneration7)
+			_, _ = io.WriteString(w, `{"items":[{"name":"saved"}],"next_cursor":null}`)
+		case "POST " + adminPrefix + "/hooks":
+			if got := req.Header.Get("If-Match"); got != hookGeneration7 {
+				t.Errorf("POST If-Match = %q, want %q", got, hookGeneration7)
+			}
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, observerView)
+		case "GET " + adminPrefix + "/hooks/observer":
+			w.Header().Set("ETag", hookGeneration8)
+			_, _ = io.WriteString(w, observerView)
+		case "DELETE " + adminPrefix + "/hooks/saved":
+			deletes.Add(1)
+			if got := req.Header.Get("If-Match"); got != hookGeneration8 {
+				t.Errorf("DELETE If-Match = %q, want recovered %q", got, hookGeneration8)
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+			w.Header().Set("ETag", hookGeneration9)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+
+	var r hookResource
+	r.client = newAdminClient(server.URL, "token", server.Client())
+	planned := observerState(t, &r)
+	saved := resource.DeleteRequest{State: tfsdk.State{Schema: planned.Schema}}
+	initializePrivate(&saved.Private)
+	if diags := saved.State.Set(ctx, nullHookModel("saved")); diags.HasError() {
+		t.Fatal(diags)
+	}
+	if diags := saved.Private.SetKey(ctx, hookETagState, encodeETag(hookGeneration7)); diags.HasError() {
+		t.Fatal(diags)
+	}
+
+	created := resource.CreateResponse{State: tfsdk.State{Schema: planned.Schema}}
+	initializePrivate(&created.Private)
+	r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Schema: planned.Schema, Raw: planned.Raw}}, &created)
+	assertDiagnostic(t, created.Diagnostics, "")
+	if warnings := created.Diagnostics.Warnings(); len(warnings) != 1 || warnings[0].Summary() != "Recovered hook registration" {
+		t.Fatalf("expected registration recovery warning, got %v", created.Diagnostics)
+	}
+	raw, diags := created.Private.GetKey(ctx, hookETagState)
+	if diags.HasError() || string(raw) != string(encodeETag(hookGeneration8)) {
+		t.Fatalf("create did not persist recovered ETag: %s %v", raw, diags)
+	}
+
+	var deleted resource.DeleteResponse
+	r.Delete(ctx, saved, &deleted)
+	assertDiagnostic(t, deleted.Diagnostics, "")
+	if deletes.Load() != 1 || r.client.hookNamesETag != hookGeneration9 {
+		t.Fatal("saved delete did not advance through the recovered generation")
+	}
+	if _, exists := r.client.hookNames["saved"]; exists {
+		t.Fatal("deleted hook remains in the name index")
+	}
+}
+
+func TestHookCreateReusesGenerationBoundNameIndex(t *testing.T) {
+	ctx := context.Background()
+	var pages, posts, generation atomic.Int32
+	etags := []string{hookGeneration7, hookGeneration8, hookGeneration9, hookGeneration10, strings.Replace(hookGeneration10, ".10", ".11", 1)}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != adminPrefix+"/hooks" {
+			t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		current := generation.Load()
+		switch req.Method {
+		case http.MethodGet:
+			pages.Add(1)
+			w.Header().Set("ETag", etags[current])
+			if req.URL.Query().Get("cursor") == "" {
+				_, _ = io.WriteString(w, `{"items":[{"name":"existing"}],"next_cursor":"last"}`)
+			} else if current == 3 {
+				_, _ = io.WriteString(w, `{"items":[{"name":"first"},{"name":"second"},{"name":"external"}],"next_cursor":null}`)
+			} else {
+				_, _ = io.WriteString(w, `{"items":[],"next_cursor":null}`)
+			}
+		case http.MethodPost:
+			attempt := posts.Add(1)
+			want := etags[current]
+			if attempt == 3 {
+				want = hookGeneration9
+			}
+			if got := req.Header.Get("If-Match"); got != want {
+				t.Errorf("POST %d If-Match = %q, want %q", attempt, got, want)
+			}
+			if req.Header.Get("If-Match") != etags[current] {
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+			var body registerHookReq
+			if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+				t.Error(err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("ETag", etags[generation.Add(1)])
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, strings.Replace(observerView, `"name":"observer"`, `"name":"`+body.Name+`"`, 1))
+		default:
+			t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+
+	var r hookResource
+	r.client = newAdminClient(server.URL, "token", server.Client())
+	create := func(name, wantError string) {
+		t.Helper()
+		planned := observerState(t, &r)
+		var model hookModel
+		if diags := planned.Get(ctx, &model); diags.HasError() {
+			t.Fatal(diags)
+		}
+		model.Name = types.StringValue(name)
+		if diags := planned.Set(ctx, &model); diags.HasError() {
+			t.Fatal(diags)
+		}
+		response := resource.CreateResponse{State: tfsdk.State{Schema: planned.Schema}}
+		r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Schema: planned.Schema, Raw: planned.Raw}}, &response)
+		assertDiagnostic(t, response.Diagnostics, wantError)
+	}
+	create("first", "")
+	create("second", "")
+	if pages.Load() != 2 || posts.Load() != 2 || r.client.hookNamesETag != hookGeneration9 {
+		t.Fatal("sequential creates did not share the initial two-page registry snapshot")
+	}
+	if _, exists := r.client.hookNames["second"]; !exists {
+		t.Fatal("acknowledged hook is missing from the name index")
+	}
+
+	generation.Add(1) // An external writer registers "external".
+	create("external", "busbar rejected the hook registration")
+	if r.client.hookNamesETag != "" || r.client.hookNames != nil {
+		t.Fatal("precondition failure did not invalidate the name index")
+	}
+	create("external", "Cannot create hook")
+	if pages.Load() != 4 || posts.Load() != 3 {
+		t.Fatal("fresh registry did not detect the external hook before POST")
+	}
+	create("third", "")
+	if pages.Load() != 4 || posts.Load() != 4 {
+		t.Fatal("create did not reuse the refreshed index")
 	}
 }

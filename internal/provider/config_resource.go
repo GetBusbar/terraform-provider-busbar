@@ -120,6 +120,7 @@ func (r *configResource) apply(ctx context.Context, document, etag string, diags
 	}
 	defer r.client.unlockConfigMutation()
 
+	r.client.invalidateHookNames()
 	etag = r.client.resolveConfigETag(etag)
 	httpResp, err := r.client.doJSONIfMatch(ctx, http.MethodPost, "/config/apply", bytes.NewReader(payload), etag)
 	if httpResp.versionConflict() {

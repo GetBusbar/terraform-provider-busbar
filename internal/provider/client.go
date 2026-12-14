@@ -33,6 +33,8 @@ type adminClient struct {
 	authorization     string
 	configMutation    chan struct{}
 	configTransitions map[string]string
+	hookNamesETag     string
+	hookNames         map[string]struct{}
 }
 
 func newAdminClient(endpoint, token string, httpClient *http.Client) *adminClient {
@@ -80,6 +82,26 @@ func (c *adminClient) recordConfigTransition(before, after string) {
 	if nextConfigGeneration(before, after) {
 		c.configTransitions[before] = after
 	}
+}
+
+// The config mutation lock protects the registry index and its generation.
+func (c *adminClient) invalidateHookNames() {
+	c.hookNamesETag = ""
+	c.hookNames = nil
+}
+
+func (c *adminClient) recordHookMutation(before, after, name string, created bool) {
+	c.recordConfigTransition(before, after)
+	if c.hookNamesETag != before || !nextConfigGeneration(before, after) {
+		c.invalidateHookNames()
+		return
+	}
+	if created {
+		c.hookNames[name] = struct{}{}
+	} else {
+		delete(c.hookNames, name)
+	}
+	c.hookNamesETag = after
 }
 
 func nextConfigGeneration(before, after string) bool {
