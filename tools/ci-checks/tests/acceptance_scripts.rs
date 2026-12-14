@@ -213,6 +213,7 @@ impl Fixture {
             .arg(mode)
             .arg(&self.source)
             .arg(&self.state)
+            .env_remove("GITHUB_ACTIONS")
             .envs(&self.env)
             .stdin(Stdio::null());
         command.output().unwrap()
@@ -408,6 +409,61 @@ fn boot_requires_archive_and_checks_live_module() {
         fs::read_to_string(f.state.join("providers.json")).unwrap(),
         "{\n  \"anthropic\": {\n    \"protocol\": \"anthropic\",\n    \"base_url\": \"https://api.anthropic.com\"\n  }\n}\n"
     );
+}
+
+#[test]
+fn boot_masks_admin_token_only_on_github_actions() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for github_actions in [false, true] {
+        let mut f = Fixture::new(if github_actions {
+            "boot-github"
+        } else {
+            "boot-standalone"
+        });
+        if github_actions {
+            f.env.insert("GITHUB_ACTIONS".into(), "true".into());
+        }
+        executable(&f.bin.join("curl"), FAKE_CURL);
+        fs::create_dir_all(f.state.join("plugins")).unwrap();
+        fs::write(f.state.join("plugins/tfacc-gate.tar.gz"), "signed fixture").unwrap();
+        fs::write(
+            f.root.join("definition.json"),
+            r#"{"kind":"gate","transport":{"target":"tfacc-gate"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            f.root.join("health.json"),
+            r#"{"reachable":true,"transport":{"kind":"plugin","target":"tfacc-gate"}}"#,
+        )
+        .unwrap();
+        let env_file = f.root.join("env");
+        fs::write(&env_file, "").unwrap();
+        fs::set_permissions(&env_file, fs::Permissions::from_mode(0o644)).unwrap();
+        let _cleanup = GatewayCleanup(f.root.join("child-pid"));
+
+        let output = f.gateway("boot");
+        assert!(output.status.success(), "boot failed");
+        assert_eq!(
+            fs::metadata(&env_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let env = fs::read_to_string(&env_file).unwrap();
+        let token = env
+            .lines()
+            .find_map(|line| line.strip_prefix("BUSBAR_ADMIN_TOKEN="))
+            .unwrap();
+        assert_eq!(token.len(), 64);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("::add-mask::") && !stderr.contains(token));
+        if github_actions {
+            assert!(stdout
+                .lines()
+                .any(|line| line == format!("::add-mask::{token}")));
+        } else {
+            assert!(!stdout.contains("::add-mask::") && !stdout.contains(token));
+        }
+    }
 }
 
 #[test]

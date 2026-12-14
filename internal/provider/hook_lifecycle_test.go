@@ -436,7 +436,9 @@ func TestRecoveredHookCreateAdvancesIndependentSavedDelete(t *testing.T) {
 func TestHookCreateReusesGenerationBoundNameIndex(t *testing.T) {
 	ctx := context.Background()
 	var pages, posts, generation atomic.Int32
-	etags := []string{hookGeneration7, hookGeneration8, hookGeneration9, hookGeneration10, strings.Replace(hookGeneration10, ".10", ".11", 1)}
+	generation11 := strings.Replace(hookGeneration10, ".10", ".11", 1)
+	generation12 := strings.Replace(hookGeneration10, ".10", ".12", 1)
+	etags := []string{hookGeneration7, hookGeneration8, hookGeneration9, hookGeneration10, generation11, generation12}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if req.URL.Path != adminPrefix+"/hooks" {
 			t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
@@ -450,16 +452,21 @@ func TestHookCreateReusesGenerationBoundNameIndex(t *testing.T) {
 			w.Header().Set("ETag", etags[current])
 			if req.URL.Query().Get("cursor") == "" {
 				_, _ = io.WriteString(w, `{"items":[{"name":"existing"}],"next_cursor":"last"}`)
-			} else if current == 3 {
+			} else if current == 4 {
 				_, _ = io.WriteString(w, `{"items":[{"name":"first"},{"name":"second"},{"name":"external"}],"next_cursor":null}`)
+			} else if current == 2 {
+				_, _ = io.WriteString(w, `{"items":[{"name":"first"}],"next_cursor":null}`)
 			} else {
 				_, _ = io.WriteString(w, `{"items":[],"next_cursor":null}`)
 			}
 		case http.MethodPost:
 			attempt := posts.Add(1)
 			want := etags[current]
-			if attempt == 3 {
-				want = hookGeneration9
+			switch attempt {
+			case 2:
+				want = hookGeneration8
+			case 4:
+				want = hookGeneration10
 			}
 			if got := req.Header.Get("If-Match"); got != want {
 				t.Errorf("POST %d If-Match = %q, want %q", attempt, got, want)
@@ -502,25 +509,25 @@ func TestHookCreateReusesGenerationBoundNameIndex(t *testing.T) {
 		assertDiagnostic(t, response.Diagnostics, wantError)
 	}
 	create("first", "")
+	if pages.Load() != 2 || posts.Load() != 1 || r.client.hookNamesETag != hookGeneration8 {
+		t.Fatal("first create did not advance the cached two-page registry snapshot")
+	}
+	generation.Add(1) // An unrelated external edit advances the registry to generation 9.
 	create("second", "")
-	if pages.Load() != 2 || posts.Load() != 2 || r.client.hookNamesETag != hookGeneration9 {
-		t.Fatal("sequential creates did not share the initial two-page registry snapshot")
+	if pages.Load() != 4 || posts.Load() != 3 || r.client.hookNamesETag != hookGeneration10 {
+		t.Fatal("create did not refresh both registry pages and retry from generation 9")
 	}
 	if _, exists := r.client.hookNames["second"]; !exists {
 		t.Fatal("acknowledged hook is missing from the name index")
 	}
 
 	generation.Add(1) // An external writer registers "external".
-	create("external", "busbar rejected the hook registration")
-	if r.client.hookNamesETag != "" || r.client.hookNames != nil {
-		t.Fatal("precondition failure did not invalidate the name index")
-	}
 	create("external", "Cannot create hook")
-	if pages.Load() != 4 || posts.Load() != 3 {
-		t.Fatal("fresh registry did not detect the external hook before POST")
+	if pages.Load() != 6 || posts.Load() != 4 {
+		t.Fatal("fresh registry did not detect the external hook before retrying POST")
 	}
 	create("third", "")
-	if pages.Load() != 4 || posts.Load() != 4 {
+	if pages.Load() != 6 || posts.Load() != 5 || r.client.hookNamesETag != generation12 {
 		t.Fatal("create did not reuse the refreshed index")
 	}
 }

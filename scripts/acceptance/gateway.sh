@@ -151,10 +151,18 @@ if (health.get("reachable") is not True
         or health.get("transport", {}).get("target") != sys.argv[3]):
     sys.exit("gateway did not resolve the signed gate fixture to a loaded plugin")
 PY
-    echo "::add-mask::$admin_token"
-    echo "BUSBAR_ADMIN_TOKEN=$admin_token" >> "${GITHUB_ENV:?GITHUB_ENV required}"
-    echo "BUSBAR_TEST_CONFIG_FILE=$state_dir/config.yaml" >> "${GITHUB_ENV:?GITHUB_ENV required}"
-    echo "BUSBAR_TEST_HOOK_MODULE=$module" >> "${GITHUB_ENV:?GITHUB_ENV required}"
+    if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+      echo "::add-mask::$admin_token"
+    fi
+    (
+      umask 077
+      env_file=${GITHUB_ENV:?GITHUB_ENV required}
+      touch "$env_file"
+      chmod 600 "$env_file"
+      printf '%s\n' "BUSBAR_ADMIN_TOKEN=$admin_token" \
+        "BUSBAR_TEST_CONFIG_FILE=$state_dir/config.yaml" \
+        "BUSBAR_TEST_HOOK_MODULE=$module" >> "$env_file"
+    )
     trap - EXIT INT TERM HUP
     ;;
   *) echo "unknown mode: $mode" >&2; exit 1 ;;

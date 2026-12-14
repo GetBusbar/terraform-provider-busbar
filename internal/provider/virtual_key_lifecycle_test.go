@@ -323,6 +323,7 @@ const disabledKeyView = `{"id":"vk_disabled","name":"key","allowed_pools":[],"gr
 
 func TestKeyCreateDisabled(t *testing.T) {
 	for name, tc := range map[string]struct {
+		incompleteMint  bool
 		patchStatus     int
 		patchBody       string
 		truncated       bool
@@ -359,6 +360,15 @@ func TestKeyCreateDisabled(t *testing.T) {
 			deleteStatus:    http.StatusInternalServerError,
 			wantStateAbsent: false,
 		},
+		"incomplete mint and delete succeeds": {
+			incompleteMint:  true,
+			deleteStatus:    http.StatusNoContent,
+			wantStateAbsent: true,
+		},
+		"incomplete mint and delete fails retains state for cleanup": {
+			incompleteMint: true,
+			deleteStatus:   http.StatusServiceUnavailable,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var methods []string
@@ -368,6 +378,10 @@ func TestKeyCreateDisabled(t *testing.T) {
 				case http.MethodPost:
 					w.Header().Set("ETag", `"key.1"`)
 					w.WriteHeader(http.StatusCreated)
+					if tc.incompleteMint {
+						_, _ = io.WriteString(w, `{"id":"vk_disabled","token":"signed","issued":[{"kind":"sigv4","public_id":"public","secret":"private"}]}`)
+						return
+					}
 					_, _ = io.WriteString(w, `{"id":"vk_disabled","name":"key","allowed_pools":[],"group":null,"labels":{},"state":"active","enabled":true,"created_at":10,"expires_at":99,"token":"signed","issued":[{"kind":"sigv4","public_id":"public","secret":"private"}]}`)
 				case http.MethodPatch:
 					assertJSONBody(t, r, `{"enabled":false}`)
@@ -377,6 +391,10 @@ func TestKeyCreateDisabled(t *testing.T) {
 					w.WriteHeader(tc.patchStatus)
 					_, _ = io.WriteString(w, tc.patchBody)
 				case http.MethodGet:
+					if tc.incompleteMint {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
 					if !tc.truncated {
 						t.Error("unexpected readback")
 					}
@@ -413,9 +431,15 @@ func TestKeyCreateDisabled(t *testing.T) {
 			if response.Diagnostics.HasError() == tc.wantSuccess {
 				t.Fatalf("unexpected create diagnostics: %v", response.Diagnostics)
 			}
-			wantMethods := []string{
-				http.MethodPost + " " + adminPrefix + "/keys",
-				http.MethodPatch + " " + adminPrefix + "/keys/vk_disabled",
+			wantMethods := []string{http.MethodPost + " " + adminPrefix + "/keys"}
+			if tc.incompleteMint {
+				wantMethods = append(wantMethods, http.MethodGet+" "+adminPrefix+"/keys/vk_disabled")
+				assertDiagnostic(t, response.Diagnostics, "Incomplete virtual key create response")
+				if !tc.wantStateAbsent {
+					assertDiagnostic(t, response.Diagnostics, "Failed to revoke virtual key after disable failure")
+				}
+			} else {
+				wantMethods = append(wantMethods, http.MethodPatch+" "+adminPrefix+"/keys/vk_disabled")
 			}
 			if tc.truncated {
 				wantMethods = append(wantMethods, http.MethodGet+" "+adminPrefix+"/keys/vk_disabled")
@@ -434,6 +458,9 @@ func TestKeyCreateDisabled(t *testing.T) {
 					t.Fatal("revoked key must be removed from state")
 				}
 			} else {
+				if !response.State.Raw.IsFullyKnown() {
+					t.Fatal("create did not finalize the retained state")
+				}
 				var state virtualKeyModel
 				if diagnostics := response.State.Get(ctx, &state); diagnostics.HasError() {
 					t.Fatal(diagnostics)
@@ -549,6 +576,64 @@ func TestKeyMintRecoversAppliedReceipt(t *testing.T) {
 	}
 	if model.ID.ValueString() != "vk_recovered" || !model.Token.IsNull() || len(requests) != 4 {
 		t.Fatalf("mint recovery lost its key identity or skipped readback: %v", requests)
+	}
+}
+
+func TestKeyMintRejectsReceiptForGoneKey(t *testing.T) {
+	for name, status := range map[string]int{
+		"missing":    http.StatusNotFound,
+		"tombstoned": http.StatusOK,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var posts, receipts, reads atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				switch {
+				case req.Method == http.MethodPost && req.URL.Path == adminPrefix+"/keys":
+					if posts.Add(1) == 1 {
+						conn, _, err := w.(http.Hijacker).Hijack()
+						if err != nil {
+							t.Error(err)
+							return
+						}
+						_ = conn.Close()
+						return
+					}
+					w.WriteHeader(http.StatusServiceUnavailable)
+				case req.Method == http.MethodGet && strings.HasPrefix(req.URL.Path, adminPrefix+"/operations/"):
+					receipts.Add(1)
+					action := strings.TrimPrefix(req.URL.Path, adminPrefix+"/operations/")
+					_, _ = io.WriteString(w, `{"idempotency_key":"`+action+`","state":"applied","status":201,"response":{"id":"vk_gone","name":"key","allowed_pools":null,"group":null,"labels":{},"expires_at":null,"enabled":true,"state":"active","created_at":10,"token":"signed"}}`)
+				case req.Method == http.MethodGet && req.URL.Path == adminPrefix+"/keys/vk_gone":
+					reads.Add(1)
+					w.WriteHeader(status)
+					if status == http.StatusOK {
+						_, _ = io.WriteString(w, `{"id":"vk_gone","state":"tombstoned"}`)
+					}
+				default:
+					t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer server.Close()
+
+			ctx := context.Background()
+			plan := tfsdk.Plan{Schema: keySchema(t).Schema}
+			model := unknownKeyPlan()
+			if diags := plan.Set(ctx, &model); diags.HasError() {
+				t.Fatal(diags)
+			}
+			r := virtualKeyResource{client: newAdminClient(server.URL, "token", server.Client())}
+			response := resource.CreateResponse{State: tfsdk.State{Schema: plan.Schema}}
+			r.Create(ctx, resource.CreateRequest{Plan: plan}, &response)
+			assertDiagnostic(t, response.Diagnostics, "Failed to create virtual key")
+			if !strings.Contains(response.Diagnostics.Errors()[0].Detail(), "already revoked or missing on the gateway") {
+				t.Fatalf("create did not report the confirmed disappearance: %v", response.Diagnostics)
+			}
+			if !response.State.Raw.IsNull() || posts.Load() != 2 || receipts.Load() != 1 || reads.Load() != 1 {
+				t.Fatalf("expected absent state after receipt readback, got %v (POSTs %d, receipts %d, reads %d)",
+					response.State.Raw, posts.Load(), receipts.Load(), reads.Load())
+			}
+		})
 	}
 }
 

@@ -101,8 +101,11 @@ provider is dev-overridden, which is expected.
 
 ## Lifecycle and acceptance tests
 
-`go-check` runs protocol-level plan, apply, replacement planning, and destroy
-tests against an in-process HTTP stub as part of `go test ./...`.
+The checked-in GitLab pipeline (`.gitlab-ci.yml`) runs `go-check` for unit
+tests, protocol-level plan, apply, replacement planning, and destroy tests
+against HTTP stubs, OpenAPI contract checks, and Terraform Registry
+documentation drift checks. The `ci-checks` job tests
+`scripts/acceptance/gateway.sh` and `scripts/acceptance/test.sh` with fake fixtures.
 
 `scripts/acceptance/test.sh` runs acceptance tests against a live Busbar gateway
 with `TF_ACC=1`. For local acceptance, `make testacc` supplies that setting:
@@ -115,10 +118,16 @@ BUSBAR_TEST_HOOK_MODULE=tfacc-gate \
 make testacc
 ```
 
-On the CI runner, the `build` and `boot` modes of
-`scripts/acceptance/gateway.sh` build and sign the `tfacc-gate` plugin against
-the matching gateway checkout, start the fixture gateway, and export the inputs
-for this command. For a separately provisioned gateway, point
+Live fixture acceptance runs locally or in cross-repo integration and release
+environments. It requires a matching `GetBusbar/busbar` gateway checkout. Use
+the `build` and `boot` modes of `scripts/acceptance/gateway.sh` to build and
+sign the `tfacc-gate` plugin and start the fixture gateway, then run
+`scripts/acceptance/test.sh` with `TF_ACC=1` and the exported fixture inputs.
+The standalone GitLab pipeline's acceptance coverage is limited to the stub
+and fake-fixture tests above.
+`boot` appends the fixture inputs, including a generated admin token, to the
+`0600` file specified by `GITHUB_ENV`. It emits the token masking command only
+when `GITHUB_ACTIONS=true`. For a separately provisioned gateway, point
 `BUSBAR_TEST_CONFIG_FILE` at the actual boot configuration as a JSON document
 (which can also be used as YAML). Set `BUSBAR_TEST_HOOK_MODULE` to the registered
 name of a signed gate plugin installed and trusted by that gateway. The config
