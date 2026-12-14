@@ -427,3 +427,82 @@ func TestHookUpdatePreservesSettingsAcrossSiblingUpdates(t *testing.T) {
 		})
 	}
 }
+
+func TestHookGlobalConfiguredValueSurvivesEffectiveReadback(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		prior, effective bool
+		update           bool
+		planned          types.Bool
+	}{
+		{"explicit false with global attachment", false, true, true, types.BoolValue(false)},
+		{"omitted with global attachment", false, true, true, types.BoolUnknown()},
+		{"effective false detects drift", true, false, false, types.BoolNull()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			live := observerView
+			if tc.effective {
+				live = strings.Replace(live, `"global":false`, `"global":true`, 1)
+			}
+			var puts int
+			transport := mutationTestTransport(func(req *http.Request) (*http.Response, error) {
+				header := make(http.Header)
+				header.Set("ETag", hookGeneration7)
+				body := live
+				if req.URL.Path != adminPrefix+"/hooks/observer" {
+					t.Errorf("unexpected path %s", req.URL.Path)
+				}
+				switch req.Method {
+				case http.MethodGet:
+				case http.MethodPut:
+					puts++
+					var wire putHookReq
+					if err := json.NewDecoder(req.Body).Decode(&wire); err != nil ||
+						wire.Config.Global == nil || *wire.Config.Global || wire.Config.Priority == nil || *wire.Config.Priority != 10 {
+						t.Errorf("PUT did not preserve configured global=false and update priority: %+v, %v", wire.Config, err)
+					}
+					header.Set("ETag", hookGeneration8)
+					body = strings.Replace(live, `"priority":9`, `"priority":10`, 1)
+				default:
+					t.Errorf("unexpected method %s", req.Method)
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+			r := hookResource{}
+			r.client = newAdminClient("http://gateway.example", "token", &http.Client{Transport: transport})
+			state := observerState(t, &r)
+			var model hookModel
+			if diags := state.Get(ctx, &model); diags.HasError() {
+				t.Fatal(diags)
+			}
+			model.Global = types.BoolValue(tc.prior)
+			if diags := state.Set(ctx, &model); diags.HasError() {
+				t.Fatal(diags)
+			}
+			refreshed := resource.ReadResponse{State: state}
+			initializePrivate(&refreshed.Private)
+			r.Read(ctx, resource.ReadRequest{State: state, Private: refreshed.Private}, &refreshed)
+			assertDiagnostic(t, refreshed.Diagnostics, "")
+			if diags := refreshed.State.Get(ctx, &model); diags.HasError() || !model.Global.Equal(types.BoolValue(false)) {
+				t.Fatalf("Read global = %v, want false: %v", model.Global, diags)
+			}
+			if !tc.update {
+				return
+			}
+			model.Global = tc.planned
+			model.Priority = types.Int64Value(10)
+			plan := tfsdk.Plan{Schema: state.Schema}
+			if diags := plan.Set(ctx, &model); diags.HasError() {
+				t.Fatal(diags)
+			}
+			response := resource.UpdateResponse{State: refreshed.State, Private: refreshed.Private}
+			r.Update(ctx, resource.UpdateRequest{Plan: plan, State: refreshed.State, Private: refreshed.Private}, &response)
+			assertDiagnostic(t, response.Diagnostics, "")
+			if diags := response.State.Get(ctx, &model); diags.HasError() || !model.Global.Equal(types.BoolValue(false)) ||
+				model.Priority.ValueInt64() != 10 || puts != 1 {
+				t.Fatalf("Update returned global=%v and priority=%v after %d PUTs: %v", model.Global, model.Priority, puts, diags)
+			}
+		})
+	}
+}

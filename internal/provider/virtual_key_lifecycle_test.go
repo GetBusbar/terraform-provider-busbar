@@ -14,6 +14,8 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
@@ -1183,4 +1185,221 @@ func TestKeyMintDisablesRecoveredPendingKey(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestKeyMintRetriesCredentialRecoveryOnRefresh(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		terminal int
+		disable  bool
+	}{
+		{name: "recovers after transient failure"},
+		{name: "expired receipt clears pending", terminal: http.StatusNotFound},
+		{name: "gone receipt clears pending", terminal: http.StatusGone},
+		{name: "forbidden receipt clears pending", terminal: http.StatusForbidden},
+		{name: "successful disable preserves pending", disable: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const active = `{"id":"vk_1","name":"key","enabled":true,"state":"active","created_at":10,"allowed_pools":null,"group":null,"expires_at":null,"labels":{}}`
+			ctx := context.Background()
+			var action string
+			var posts, lookups, patches int
+			transport := mutationTestTransport(func(req *http.Request) (*http.Response, error) {
+				status, body := http.StatusOK, "{}"
+				header := make(http.Header)
+				header.Set("ETag", `"key.1"`)
+				switch req.Method + " " + req.URL.Path {
+				case "POST " + adminPrefix + "/keys":
+					posts++
+					if posts == 1 {
+						action = req.Header.Get("Idempotency-Key")
+						status, body = http.StatusCreated, active
+					} else {
+						if req.Header.Get("Idempotency-Key") != action {
+							t.Error("mint replay changed the action ID")
+						}
+						status = http.StatusServiceUnavailable
+					}
+				case "GET " + adminPrefix + "/keys/vk_1":
+					body = active
+					if patches != 0 {
+						body = strings.Replace(active, `"enabled":true,"state":"active"`, `"enabled":false,"state":"disabled"`, 1)
+						header.Set("ETag", `"key.2"`)
+					}
+				case "PATCH " + adminPrefix + "/keys/vk_1":
+					patches++
+					assertJSONBody(t, req, `{"enabled":false}`)
+					body = strings.Replace(active, `"enabled":true,"state":"active"`, `"enabled":false,"state":"disabled"`, 1)
+					header.Set("ETag", `"key.2"`)
+				case "GET " + adminPrefix + "/operations/" + action:
+					lookups++
+					switch {
+					case lookups == 1:
+						status = http.StatusServiceUnavailable
+					case tc.terminal != 0:
+						status = tc.terminal
+					case lookups == 2:
+						status = http.StatusServiceUnavailable
+					default:
+						body = `{"idempotency_key":"` + action + `","state":"applied","status":201,"response":{"id":"vk_1","token":"signed"}}`
+					}
+				default:
+					t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+					status = http.StatusBadRequest
+				}
+				return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+			r := virtualKeyResource{}
+			r.client = newAdminClient("http://gateway.example", "token", &http.Client{Transport: transport})
+			keySchema := keySchema(t).Schema
+			plan := tfsdk.Plan{Schema: keySchema}
+			model := unknownKeyPlan()
+			if tc.disable {
+				model.Enabled = types.BoolValue(false)
+			}
+			if diags := plan.Set(ctx, &model); diags.HasError() {
+				t.Fatal(diags)
+			}
+			created := resource.CreateResponse{State: tfsdk.State{Schema: keySchema}}
+			initializePrivate(&created.Private)
+			r.Create(ctx, resource.CreateRequest{Plan: plan}, &created)
+			assertDiagnostic(t, created.Diagnostics, "Incomplete virtual key create response")
+			if diags := created.State.Get(ctx, &model); diags.HasError() || model.ID.ValueString() != "vk_1" || !model.Token.IsNull() ||
+				model.Enabled.ValueBool() == tc.disable || posts != 2 || lookups != 1 {
+				t.Fatalf("unexpected create result (POSTs=%d, lookups=%d): %v", posts, lookups, diags)
+			}
+			assertPending := func(want bool) {
+				t.Helper()
+				raw, diags := created.Private.GetKey(ctx, keyPendingMintState)
+				if diags.HasError() {
+					t.Fatal(diags)
+				}
+				if !want {
+					if len(raw) != 0 {
+						t.Fatal("refresh did not clear pending mint")
+					}
+					return
+				}
+				var pending pendingKeyMint
+				if err := json.Unmarshal(raw, &pending); err != nil || pending.ActionID == "" ||
+					pending.ActionID != action || pending.KeyID != "vk_1" || pending.DisableOnRecovery {
+					t.Fatalf("pending recovery identity was lost: %v (pending=%+v)", err, pending)
+				}
+			}
+			assertPending(true)
+			refresh := func(state tfsdk.State, wantWarning string) tfsdk.State {
+				t.Helper()
+				response := resource.ReadResponse{State: state, Private: created.Private}
+				r.Read(ctx, resource.ReadRequest{State: state, Private: created.Private}, &response)
+				assertDiagnostic(t, response.Diagnostics, "")
+				warnings := response.Diagnostics.Warnings()
+				if wantWarning == "" {
+					if len(warnings) != 0 {
+						t.Fatalf("unexpected warnings: %v", warnings)
+					}
+				} else if len(warnings) != 1 || warnings[0].Summary() != wantWarning {
+					t.Fatalf("expected %q warning, got %v", wantWarning, warnings)
+				}
+				if diags := response.State.Get(ctx, &model); diags.HasError() || model.ID.ValueString() != "vk_1" {
+					t.Fatalf("refresh lost the verified key: %v", diags)
+				}
+				return response.State
+			}
+			if tc.terminal != 0 {
+				refresh(created.State, "Recovered virtual key credential unavailable")
+				assertPending(false)
+				if !model.Token.IsNull() || lookups != 2 {
+					t.Fatal("expired receipt unexpectedly provided credentials or was looked up again")
+				}
+			} else {
+				state := refresh(created.State, "Virtual key receipt temporarily unavailable")
+				assertPending(true)
+				if !model.Token.IsNull() || lookups != 2 {
+					t.Fatal("first refresh did not leave credential recovery pending")
+				}
+				refresh(state, "")
+				assertPending(false)
+				if model.Token.ValueString() != "signed" || lookups != 3 {
+					t.Fatal("second refresh did not recover the token")
+				}
+			}
+			if posts != 2 || (tc.disable && patches != 1) {
+				t.Fatalf("refresh sent additional mutations: POSTs=%d, PATCHes=%d", posts, patches)
+			}
+		})
+	}
+}
+
+func TestKeyCollectionReplacementModifiers(t *testing.T) {
+	ctx := context.Background()
+	resourceSchema := keySchema(t).Schema
+	state := tfsdk.State{Schema: resourceSchema}
+	model := nullKeyModel("vk_1")
+	if diags := state.Set(ctx, &model); diags.HasError() {
+		t.Fatal(diags)
+	}
+	plan := tfsdk.Plan{Schema: resourceSchema, Raw: state.Raw}
+
+	t.Run("allowed_pools", func(t *testing.T) {
+		empty := types.ListValueMust(types.StringType, nil)
+		nonempty := stringList([]string{"p1"})
+		for _, tc := range []struct {
+			name          string
+			before, after types.List
+			replace       bool
+		}{
+			{"null to empty", types.ListNull(types.StringType), empty, false},
+			{"empty to null", empty, types.ListNull(types.StringType), false},
+			{"add pool", empty, nonempty, true},
+			{"remove pool", nonempty, empty, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				req := planmodifier.ListRequest{State: state, Plan: plan, StateValue: tc.before, PlanValue: tc.after}
+				modifiers := resourceSchema.Attributes["allowed_pools"].(schema.ListAttribute).PlanModifiers
+				var replaced bool
+				for _, modifier := range modifiers {
+					var resp planmodifier.ListResponse
+					modifier.PlanModifyList(ctx, req, &resp)
+					if resp.Diagnostics.HasError() {
+						t.Fatal(resp.Diagnostics)
+					}
+					replaced = replaced || resp.RequiresReplace
+				}
+				if replaced != tc.replace {
+					t.Fatalf("requires replace = %t, want %t", replaced, tc.replace)
+				}
+			})
+		}
+	})
+	t.Run("labels", func(t *testing.T) {
+		empty := types.MapValueMust(types.StringType, nil)
+		nonempty := types.MapValueMust(types.StringType, map[string]attr.Value{"a": types.StringValue("b")})
+		for _, tc := range []struct {
+			name          string
+			before, after types.Map
+			replace       bool
+		}{
+			{"null to empty", types.MapNull(types.StringType), empty, false},
+			{"empty to null", empty, types.MapNull(types.StringType), false},
+			{"add label", empty, nonempty, true},
+			{"remove label", nonempty, empty, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				req := planmodifier.MapRequest{State: state, Plan: plan, StateValue: tc.before, PlanValue: tc.after}
+				modifiers := resourceSchema.Attributes["labels"].(schema.MapAttribute).PlanModifiers
+				var replaced bool
+				for _, modifier := range modifiers {
+					var resp planmodifier.MapResponse
+					modifier.PlanModifyMap(ctx, req, &resp)
+					if resp.Diagnostics.HasError() {
+						t.Fatal(resp.Diagnostics)
+					}
+					replaced = replaced || resp.RequiresReplace
+				}
+				if replaced != tc.replace {
+					t.Fatalf("requires replace = %t, want %t", replaced, tc.replace)
+				}
+			})
+		}
+	})
 }

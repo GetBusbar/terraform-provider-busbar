@@ -128,6 +128,10 @@ func (r *configResource) apply(ctx context.Context, document, etag string, diags
 		if current, err := r.client.do(ctx, http.MethodGet, "/config", nil); err == nil && current.StatusCode == http.StatusOK {
 			etag = validETag(current.ETag)
 		}
+		if etag == "" {
+			diags.AddError("Cannot establish config ETag before apply", "GET /api/v1/admin/config must succeed and return a strong ETag before the configuration can be applied.")
+			return types.Int64Null(), "", false
+		}
 	}
 	httpResp, err := r.client.doJSONIfMatch(ctx, http.MethodPost, "/config/apply", bytes.NewReader(payload), etag)
 	if httpResp.versionConflict() {
@@ -160,7 +164,7 @@ func (r *configResource) apply(ctx context.Context, document, etag string, diags
 	}
 	r.client.recordConfigTransition(etag, acknowledged)
 	if err != nil || view.Applied == nil {
-		if acknowledged != "" {
+		if nextConfigGeneration(etag, acknowledged) {
 			recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 			defer cancel()
 			version, observed, readErr := r.readConfig(recovery)
@@ -180,17 +184,23 @@ func (r *configResource) apply(ctx context.Context, document, etag string, diags
 		recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		live, observed, readErr := r.fetchConfig(recovery)
 		cancel()
-		switch {
-		case readErr == nil && live.ConfigGeneration != nil:
-			generation = *live.ConfigGeneration
-		case readErr == nil && live.Version != nil:
-			generation = *live.Version
-		default:
+		acknowledged = ""
+		if readErr == nil {
+			if observed != "" {
+				observedGeneration, _ := configETagGeneration(observed)
+				if nextConfigGeneration(etag, observed) && (live.ConfigGeneration == nil || *live.ConfigGeneration == observedGeneration) {
+					generation, hasGeneration = observedGeneration, true
+					acknowledged = observed
+					r.client.recordConfigTransition(etag, observed)
+				}
+			} else if prior, ok := configETagGeneration(etag); ok && live.ConfigGeneration != nil &&
+				*live.ConfigGeneration > prior && *live.ConfigGeneration-prior == 1 {
+				generation, hasGeneration = *live.ConfigGeneration, true
+			}
+		}
+		if !hasGeneration {
 			diags.AddError("Config applied, but durable config_generation could not be confirmed", "The gateway acknowledged the apply. Inspect GET /api/v1/admin/config and refresh Terraform state to confirm the generation before applying again.")
 			return types.Int64Null(), "", true
-		}
-		if observed != "" {
-			acknowledged = observed
 		}
 	}
 
@@ -224,30 +234,31 @@ func (r *configResource) Create(ctx context.Context, req resource.CreateRequest,
 			return
 		}
 	}
-	next := r.applyPlan(ctx, req.Plan, &resp.State, etag, &resp.Diagnostics)
-	if !resp.Diagnostics.HasError() && resp.Private != nil {
+	next, saved := r.applyPlan(ctx, req.Plan, &resp.State, etag, &resp.Diagnostics)
+	if saved && resp.Private != nil {
 		resp.Diagnostics.Append(resp.Private.SetKey(context.WithoutCancel(ctx), configETagState, encodeETag(next))...)
 	}
 }
 
-func (r *configResource) applyPlan(ctx context.Context, plan tfsdk.Plan, state *tfsdk.State, etag string, diags *diag.Diagnostics) string {
+func (r *configResource) applyPlan(ctx context.Context, plan tfsdk.Plan, state *tfsdk.State, etag string, diags *diag.Diagnostics) (string, bool) {
 	var model configModel
 	diags.Append(plan.Get(ctx, &model)...)
 	if diags.HasError() {
-		return ""
+		return "", false
 	}
 
 	version, next, ok := r.apply(ctx, model.Document.ValueString(), etag, diags)
 	if !ok {
-		return ""
+		return "", false
 	}
 	model.ID = types.StringValue(configSingletonID)
 	model.ConfigVersion = version
-	diags.Append(state.Set(context.WithoutCancel(ctx), &model)...)
+	stateDiags := state.Set(context.WithoutCancel(ctx), &model)
+	diags.Append(stateDiags...)
 	if version.IsNull() {
 		finalizePartialState(state, diags)
 	}
-	return next
+	return next, !stateDiags.HasError()
 }
 
 func (r *configResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -320,8 +331,8 @@ func (r *configResource) Update(ctx context.Context, req resource.UpdateRequest,
 		resp.Diagnostics.AddError("Missing or invalid stored config ETag", "Refresh and create a new plan before applying the configuration.")
 		return
 	}
-	next := r.applyPlan(ctx, req.Plan, &resp.State, etag, &resp.Diagnostics)
-	if !resp.Diagnostics.HasError() && resp.Private != nil {
+	next, saved := r.applyPlan(ctx, req.Plan, &resp.State, etag, &resp.Diagnostics)
+	if saved && resp.Private != nil {
 		resp.Diagnostics.Append(resp.Private.SetKey(context.WithoutCancel(ctx), configETagState, encodeETag(next))...)
 	}
 }

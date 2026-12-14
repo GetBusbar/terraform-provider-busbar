@@ -199,15 +199,20 @@ func TestHookReadEscapesIdentity(t *testing.T) {
 
 func TestConfigApplyRequiresAcknowledgement(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.Header().Set("ETag", `"dep_1.6"`)
+			return
+		}
 		_, _ = w.Write([]byte(`{"applied":false,"config_version":7}`))
 	}))
 	defer server.Close()
 	var r configResource
 	r.client = newAdminClient(server.URL, "token", server.Client())
 	var diagnostics diag.Diagnostics
-	if _, _, ok := r.apply(context.Background(), `{"config":{}}`, "", &diagnostics); ok || !diagnostics.HasError() {
+	if _, _, ok := r.apply(context.Background(), `{"config":{}}`, "", &diagnostics); ok {
 		t.Fatal("unacknowledged apply succeeded")
 	}
+	assertDiagnostic(t, diagnostics, "Config was not applied")
 }
 func TestConfigImportRejectsOtherIdentity(t *testing.T) {
 	var response resource.ImportStateResponse
