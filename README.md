@@ -18,10 +18,11 @@ its admin API. This build targets the busbar 1.6.0 admin API.
   - **`busbar_virtual_key`** — mint/read/update/delete a signed virtual key
     (`POST/GET/PATCH/DELETE /api/v1/admin/keys`). The token (and any issued
     credential) is returned once, at creation, and stored as a sensitive value.
-    Managing this resource requires the `get_keys` list permission in addition to
-    the item-level key permissions (`get_keys_id`, `post_keys`, `patch_keys_id`,
-    and `delete_keys_id`). On HTTP 404, refresh uses the list permission to
-    distinguish a deleted key from a governance-disabled gateway.
+    Managing this resource requires `get_keys_id`, `post_keys`, `patch_keys_id`,
+    `delete_keys_id`, and `get_operations_key`. Terraform uses
+    `get_operations_key` to recover ambiguous mints via operation receipts.
+    Refresh removes a missing key from state when the gateway returns HTTP 404
+    with reason `unknown_resource`.
   - **`busbar_hook`** — register/read/replace/remove a routing hook
     (`POST/GET/PUT/DELETE /api/v1/admin/hooks`). Creation requires the
     `get_hooks` and `post_hooks` admin verbs. Refresh and registration

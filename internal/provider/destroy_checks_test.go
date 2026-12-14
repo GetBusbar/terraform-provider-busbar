@@ -21,15 +21,12 @@ func TestDestroyCheckBypassesProxyForUppercaseLocalhost(t *testing.T) {
 	var direct, proxied atomic.Int32
 	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		direct.Add(1)
-		if req.Method == http.MethodGet && req.URL.Path == adminPrefix+"/keys" && req.URL.RawQuery == "limit=1" {
-			_, _ = io.WriteString(w, `{"items":[]}`)
-			return
-		}
 		if req.Method != http.MethodGet || req.URL.Path != adminPrefix+"/keys/vk_destroyed" ||
 			req.Header.Get("Authorization") != "Bearer teardown-test-token" {
 			t.Error("unexpected teardown request")
 		}
 		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"error":{"code":"not_found","reason":"unknown_resource","message":"key not found"}}`)
 	}))
 	defer gateway.Close()
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

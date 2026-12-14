@@ -12,9 +12,9 @@ if [ -n "$keep" ]; then
   archive=$(basename "$tgz")
   family=
   case "$archive" in
+    golangci-lint-*.tar.gz) family='golangci-lint-*.tar.gz' ;;
     go*.tar.gz) family='go*.tar.gz' ;;
     terraform_*.zip) family='terraform_*.zip' ;;
-    golangci-lint-*.tar.gz) family='golangci-lint-*.tar.gz' ;;
   esac
   if [ -n "$family" ]; then
     find "$(dirname "$tgz")" -maxdepth 1 -type f -name "$family" ! -name "$archive" -delete

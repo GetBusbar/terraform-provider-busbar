@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -151,9 +152,14 @@ func TestRequestBodiesMatchAdminContract(t *testing.T) {
 
 // Every response member the provider reads must exist in the 1.6.0 contract, or
 // the provider silently records a zero value for a field the gateway never sends.
-func TestResponseViewsMatchAdminContract(t *testing.T) {
+func TestOpenAPIContract(t *testing.T) {
 	doc := loadOpenAPI(t)
-	assertNamesInContract(t, "key view", jsonNames(keyView{}), doc.componentProperties(t, "CreatedKeyView"))
+	keyNames := jsonNames(keyView{})
+	assertNamesInContract(t, "created key view", keyNames, doc.componentProperties(t, "CreatedKeyView"))
+	refreshNames := slices.DeleteFunc(keyNames, func(name string) bool {
+		return name == "token" || name == "issued"
+	})
+	assertNamesInContract(t, "key view", append(refreshNames, "credentials"), doc.componentProperties(t, "KeyView"))
 	assertNamesInContract(t, "hook view", jsonNames(hookView{}), doc.componentProperties(t, "HookView"))
 	assertNamesInContract(t, "hook transport", jsonNames(hookTransport{}), doc.componentProperties(t, "HookTransportView"))
 	assertNamesInContract(t, "info view", jsonNames(infoResponse{}), doc.componentProperties(t, "InfoView"))

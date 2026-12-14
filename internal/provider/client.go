@@ -179,10 +179,11 @@ type adminResponse struct {
 	ETag       string
 }
 
-// adminError is the frozen v1 admin error envelope {"error":{"code,message}}.
+// adminError is the frozen v1 admin error envelope {"error":{"code,reason,message}}.
 type adminError struct {
 	Error struct {
-		Code string `json:"code"`
+		Code   string `json:"code"`
+		Reason string `json:"reason"`
 	} `json:"error"`
 }
 
@@ -279,6 +280,14 @@ func (r *adminResponse) errorCode() string {
 		return ""
 	}
 	return e.Error.Code
+}
+
+func (r *adminResponse) errorReason() string {
+	var e adminError
+	if r == nil || json.Unmarshal(r.Body, &e) != nil {
+		return ""
+	}
+	return strings.TrimSpace(e.Error.Reason)
 }
 
 // errorMessage exposes only recognized error codes, never untrusted response text.

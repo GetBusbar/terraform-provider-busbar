@@ -452,28 +452,28 @@ func TestVirtualKeyDeleteIdempotent(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		status    int
+		body      string
 		wantError bool
 	}{
-		{"revoked", http.StatusNoContent, false},
-		{"already_gone", http.StatusNotFound, false},
-		{"server_error", http.StatusInternalServerError, true},
-		{"forbidden", http.StatusForbidden, true},
+		{"revoked", http.StatusNoContent, "", false},
+		{"already_gone", http.StatusNotFound, `{"error":{"code":"not_found","reason":"unknown_resource","message":"key not found"}}`, false},
+		{"governance_off", http.StatusNotFound, `{"error":{"code":"not_found","reason":"governance_off","message":"governance is not enabled"}}`, true},
+		{"proxy_404", http.StatusNotFound, `404 page not found`, true},
+		{"server_error", http.StatusInternalServerError, `{"error":{"code":"internal"}}`, true},
+		{"forbidden", http.StatusForbidden, `{"error":{"code":"forbidden"}}`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var gotMethod, gotPath atomic.Value
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				gotMethod.Store(r.Method)
 				gotPath.Store(r.URL.EscapedPath())
-				if tc.status >= 400 {
-					w.WriteHeader(tc.status)
-					_, _ = w.Write([]byte(`{"error":{"code":"internal"}}`))
-					return
-				}
 				w.WriteHeader(tc.status)
+				if tc.body != "" {
+					_, _ = io.WriteString(w, tc.body)
+				}
 			}))
 			defer server.Close()
-			var r virtualKeyResource
-			r.client = newAdminClient(server.URL, "token", server.Client())
+			r := virtualKeyResource{managedResource: managedResource{client: newAdminClient(server.URL, "token", server.Client())}}
 			ctx := context.Background()
 			var schemaResp resource.SchemaResponse
 			r.Schema(ctx, resource.SchemaRequest{}, &schemaResp)
@@ -491,6 +491,9 @@ func TestVirtualKeyDeleteIdempotent(t *testing.T) {
 			r.Delete(ctx, deleteReq, &response)
 			if response.Diagnostics.HasError() != tc.wantError {
 				t.Fatalf("diagnostics error = %v, want %v: %v", response.Diagnostics.HasError(), tc.wantError, response.Diagnostics)
+			}
+			if tc.wantError && !response.State.Raw.Equal(state.Raw) {
+				t.Fatal("delete changed state after a failed request")
 			}
 			if gotMethod.Load() != http.MethodDelete {
 				t.Fatalf("method = %v, want DELETE", gotMethod.Load())

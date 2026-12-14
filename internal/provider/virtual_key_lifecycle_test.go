@@ -763,7 +763,7 @@ func TestKeyMintVerifiesRecoveredKeyBeforeReturningCredentials(t *testing.T) {
 			t.Run(source+"/"+name, func(t *testing.T) {
 				const live = `{"id":"vk_gone","name":"key","allowed_pools":null,"group":null,"labels":{},"expires_at":null,"enabled":true,"state":"active","created_at":10}`
 				const historical = `{"id":"vk_gone","name":"key","allowed_pools":null,"group":null,"labels":{},"expires_at":null,"enabled":true,"state":"active","created_at":9,"token":"signed","issued":[{"kind":"sigv4","public_id":"public","secret":"secret"}]}`
-				var posts, receipts, reads, probes, deletes atomic.Int32
+				var posts, receipts, reads, deletes atomic.Int32
 				var original atomic.Value
 				type mintRequest struct{ action, body string }
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -814,12 +814,6 @@ func TestKeyMintVerifiesRecoveredKeyBeforeReturningCredentials(t *testing.T) {
 						}
 						action := strings.TrimPrefix(req.URL.Path, adminPrefix+"/operations/")
 						_, _ = io.WriteString(w, `{"idempotency_key":"`+action+`","state":"applied","status":201,"response":`+historical+`}`)
-					case req.Method == http.MethodGet && req.URL.Path == adminPrefix+"/keys":
-						probes.Add(1)
-						if req.URL.RawQuery != "limit=1" {
-							t.Errorf("unexpected governance probe query %q", req.URL.RawQuery)
-						}
-						_, _ = io.WriteString(w, `{"items":[]}`)
 					case req.Method == http.MethodDelete && req.URL.Path == adminPrefix+"/keys/vk_gone" && name == "revoked":
 						deletes.Add(1)
 						if got := req.Header.Get("If-Match"); got != `"key.3"` {
@@ -848,6 +842,7 @@ func TestKeyMintVerifiesRecoveredKeyBeforeReturningCredentials(t *testing.T) {
 						switch outcome {
 						case "missing":
 							w.WriteHeader(http.StatusNotFound)
+							_, _ = io.WriteString(w, `{"error":{"code":"not_found","reason":"unknown_resource","message":"key not found"}}`)
 						case "live":
 							w.Header().Set("ETag", `"key.2"`)
 							_, _ = io.WriteString(w, live)
@@ -936,13 +931,6 @@ func TestKeyMintVerifiesRecoveredKeyBeforeReturningCredentials(t *testing.T) {
 					if len(saved) != 0 {
 						t.Fatal("completed recovery left a pending mint")
 					}
-					wantProbes := int32(0)
-					if name == "missing" {
-						wantProbes = 1
-					}
-					if probes.Load() != wantProbes {
-						t.Fatalf("governance probes = %d, want %d", probes.Load(), wantProbes)
-					}
 					return
 				}
 				var pending pendingKeyMint
@@ -978,37 +966,27 @@ func TestKeyMintVerifiesRecoveredKeyBeforeReturningCredentials(t *testing.T) {
 				if posts.Load() != 2 || receipts.Load() != wantReceipts || reads.Load() != wantReads+1 {
 					t.Fatal("refresh must verify the known key ID without minting or looking up a receipt")
 				}
-				wantProbes := int32(0)
-				if name == "unavailable then missing" {
-					wantProbes = 1
-				}
-				if probes.Load() != wantProbes {
-					t.Fatalf("governance probes = %d, want %d", probes.Load(), wantProbes)
-				}
 			})
 		}
 	}
 }
 
-func TestKeyReadPreservesStateWhenGovernanceProbeCannotConfirmDeletion(t *testing.T) {
+func TestKeyReadDistinguishesNotFoundReasons(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
-		probeStatus int
+		body        string
 		wantDetails []string
 	}{
-		{"governance disabled", http.StatusNotFound, []string{"governance is not enabled"}},
-		{"list permission denied", http.StatusForbidden, []string{"403 forbidden", "get_keys list permission"}},
+		{"governance disabled", `{"error":{"code":"not_found","reason":"governance_off","message":"key not found (governance is not enabled on this server)"}}`, []string{"governance_off", "governance is not enabled", "preserving virtual key state"}},
+		{"missing reason", `{"error":{"code":"not_found","message":"proxy 404"}}`, []string{"preserving virtual key state"}},
+		{"unknown resource", `{"error":{"code":"not_found","reason":"unknown_resource","message":"key not found"}}`, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var requests []string
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				requests = append(requests, req.Method+" "+req.URL.RequestURI())
-				if req.URL.Path == adminPrefix+"/keys" {
-					w.WriteHeader(tc.probeStatus)
-					return
-				}
 				w.WriteHeader(http.StatusNotFound)
-				_, _ = io.WriteString(w, `{"error":{"code":"not_found"}}`)
+				_, _ = io.WriteString(w, tc.body)
 			}))
 			defer server.Close()
 
@@ -1031,6 +1009,17 @@ func TestKeyReadPreservesStateWhenGovernanceProbeCannotConfirmDeletion(t *testin
 				t.Fatal(diags)
 			}
 			r.Read(ctx, resource.ReadRequest{State: state, Private: response.Private}, &response)
+			want := []string{"GET " + adminPrefix + "/keys/vk_saved"}
+			if !reflect.DeepEqual(requests, want) {
+				t.Fatalf("requests = %v, want %v", requests, want)
+			}
+			if len(tc.wantDetails) == 0 {
+				assertDiagnostic(t, response.Diagnostics, "")
+				if !response.State.Raw.IsNull() {
+					t.Fatal("read retained state for a confirmed missing key")
+				}
+				return
+			}
 			assertDiagnostic(t, response.Diagnostics, "Failed to read virtual key")
 			for _, detail := range tc.wantDetails {
 				if !strings.Contains(response.Diagnostics.Errors()[0].Detail(), detail) {
@@ -1042,10 +1031,6 @@ func TestKeyReadPreservesStateWhenGovernanceProbeCannotConfirmDeletion(t *testin
 			}
 			if raw, diags := response.Private.GetKey(ctx, keyETagState); diags.HasError() || string(raw) != string(etag) {
 				t.Fatalf("read changed the saved ETag: %s, %v", raw, diags)
-			}
-			want := []string{"GET " + adminPrefix + "/keys/vk_saved", "GET " + adminPrefix + "/keys?limit=1"}
-			if !reflect.DeepEqual(requests, want) {
-				t.Fatalf("requests = %v, want %v", requests, want)
 			}
 		})
 	}
@@ -1115,8 +1100,7 @@ func TestKeyMintReconcilesPersistedPendingAction(t *testing.T) {
 			if diags := plan.Set(ctx, &model); diags.HasError() {
 				t.Fatal(diags)
 			}
-			r := virtualKeyResource{}
-			r.client = newAdminClient(server.URL, "token", server.Client())
+			r := virtualKeyResource{managedResource: managedResource{client: newAdminClient(server.URL, "token", server.Client())}}
 			created := resource.CreateResponse{State: tfsdk.State{Schema: schema}}
 			r.Create(ctx, resource.CreateRequest{Plan: plan}, &created)
 			assertDiagnostic(t, created.Diagnostics, "Failed to create virtual key")
@@ -1136,12 +1120,17 @@ func TestKeyMintReconcilesPersistedPendingAction(t *testing.T) {
 			if diags := prior.Get(ctx, &model); diags.HasError() || model.ID.ValueString() != action.Load() {
 				t.Fatalf("pending mint identity was lost: %s %v", model.ID, diags)
 			}
-			nextApply := virtualKeyResource{}
-			nextApply.client = newAdminClient(server.URL, "token", server.Client())
+			nextApply := virtualKeyResource{managedResource: managedResource{client: newAdminClient(server.URL, "token", server.Client())}}
 			read := resource.ReadResponse{State: prior}
 			initializePrivate(&read.Private)
 			nextApply.Read(ctx, resource.ReadRequest{State: prior}, &read)
 			assertDiagnostic(t, read.Diagnostics, tc.wantReadError)
+			if tc.receiptStatus == http.StatusForbidden {
+				detail := read.Diagnostics.Errors()[0].Detail()
+				if !strings.Contains(detail, "403 forbidden") || !strings.Contains(detail, "get_operations_key") {
+					t.Fatalf("missing permission guidance in %q", detail)
+				}
+			}
 			if tc.expectedID != "" {
 				var recovered virtualKeyModel
 				if diags := read.State.Get(ctx, &recovered); diags.HasError() || !read.State.Raw.IsFullyKnown() || recovered.ID.ValueString() != tc.expectedID || recovered.CreatedAt.ValueInt64() != 10 {
@@ -1252,11 +1241,6 @@ func TestKeyDeleteReconcilesIncompleteConflict(t *testing.T) {
 			revoked := tc.name == "partial mutation receipt with revoked readback"
 			var methods []string
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-				if req.Method == http.MethodGet && req.URL.Path == adminPrefix+"/keys" && req.URL.RawQuery == "limit=1" {
-					methods = append(methods, "GET ?limit=1")
-					_, _ = io.WriteString(w, `{"items":[]}`)
-					return
-				}
 				if req.URL.Path != adminPrefix+"/keys/"+id {
 					t.Errorf("unexpected path %s", req.URL.Path)
 				}
@@ -1288,6 +1272,7 @@ func TestKeyDeleteReconcilesIncompleteConflict(t *testing.T) {
 					}
 					if tc.view == "" {
 						w.WriteHeader(http.StatusNotFound)
+						_, _ = io.WriteString(w, `{"error":{"code":"not_found","reason":"unknown_resource","message":"key not found"}}`)
 					} else {
 						_, _ = io.WriteString(w, tc.view)
 					}
@@ -1317,9 +1302,6 @@ func TestKeyDeleteReconcilesIncompleteConflict(t *testing.T) {
 			want := []string{http.MethodDelete}
 			if !tc.noReadback {
 				want = append(want, http.MethodGet)
-				if tc.view == "" {
-					want = append(want, "GET ?limit=1")
-				}
 			}
 			if revoked {
 				r.Read(ctx, resource.ReadRequest{State: state, Private: refreshed.Private}, &refreshed)
