@@ -53,6 +53,7 @@ var (
 	_ resource.Resource                   = (*virtualKeyResource)(nil)
 	_ resource.ResourceWithConfigure      = (*virtualKeyResource)(nil)
 	_ resource.ResourceWithImportState    = (*virtualKeyResource)(nil)
+	_ resource.ResourceWithModifyPlan     = (*virtualKeyResource)(nil)
 	_ resource.ResourceWithValidateConfig = (*virtualKeyResource)(nil)
 	_ resource.ResourceWithUpgradeState   = (*virtualKeyResource)(nil)
 )
@@ -543,13 +544,37 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 	}
 	view, err := r.readKey(ctx, id)
 	recovering := minted != nil || len(raw) != 0
-	if err == nil && keyAbsent(view) {
+	if err == nil && keyDeleted(view) {
 		clearPending()
 		resp.State.RemoveResource(stateCtx)
 		return
 	}
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to read virtual key", err.Error())
+		return
+	}
+	if view.State == "revoked" {
+		// A revoked projection can omit metadata. Keep the prior values
+		// in that case, but always retain the ID and version for deletion.
+		if view.hasKeyMetadata() {
+			applyKeyView(&state, view, resp.Diagnostics.AddError)
+		}
+		state.ID = types.StringValue(view.ID)
+		state.State = types.StringValue(view.State)
+		state.Enabled = types.BoolValue(false)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		resp.Diagnostics.Append(resp.State.Set(stateCtx, &state)...)
+		if recovering {
+			finalizePartialState(&resp.State, &resp.Diagnostics)
+		}
+		if resp.Private != nil {
+			resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, keyETagState, encodeETag(view.ETag))...)
+		}
+		if !resp.Diagnostics.HasError() {
+			clearPending()
+		}
 		return
 	}
 	issue := state.Issue.ValueString()
@@ -618,6 +643,21 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 	}
 }
 
+func (r *virtualKeyResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+		return
+	}
+	var state types.String
+	statePath := path.Root("state")
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, statePath, &state)...)
+	if !resp.Diagnostics.HasError() && state.ValueString() == "revoked" {
+		// Even when configuration is unchanged, the replacement's
+		// disposition differs from the refreshed revoked state.
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, statePath, types.StringUnknown())...)
+		resp.RequiresReplace.Append(statePath)
+	}
+}
+
 func (r *virtualKeyResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var plan, state virtualKeyModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -626,6 +666,10 @@ func (r *virtualKeyResource) Update(ctx context.Context, req resource.UpdateRequ
 		return
 	}
 
+	if state.State.ValueString() == "revoked" {
+		resp.Diagnostics.AddError("Revoked virtual key requires replacement", "Refresh and create a replacement plan before applying.")
+		return
+	}
 	if !plan.ExpiresIn.Equal(state.ExpiresIn) || !plan.Issue.Equal(state.Issue) {
 		resp.Diagnostics.AddError("Mint-only virtual key settings require replacement", "Create a replacement plan to change expires_in or issue.")
 		return
@@ -1040,7 +1084,17 @@ func (r *virtualKeyResource) disableMintedKey(ctx context.Context, state virtual
 func (r *virtualKeyResource) revokeMintedKey(ctx context.Context, id, etag string, addError func(string, string)) bool {
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
-	if err := r.deleteKey(cleanup, id, etag); err != nil {
+	err := r.deleteKey(cleanup, id, etag)
+	if errors.Is(err, errKeyDeleteVersionConflict) {
+		view, readErr := r.readKey(cleanup, id)
+		if readErr == nil && keyDeleted(view) {
+			return true
+		}
+		if readErr == nil && view != nil && view.Enabled != nil && *view.Enabled && strongETag(view.ETag) {
+			err = r.deleteKey(cleanup, id, view.ETag)
+		}
+	}
+	if err != nil {
 		addError("Failed to revoke virtual key after disable failure", fmt.Sprintf("Key %s: %s", id, err))
 		return false
 	}
