@@ -83,7 +83,7 @@ go-check:
     - rm -rf "$GO_JOB_DIR"
 
 # scripts/acceptance/{gateway,test}.sh against fake cargo/curl/go (std-only Rust tests; no gateway needed).
-# The job installs pinned Darwin arm64 Rust and CPython in its own directory. gateway.sh needs Python 3.11+ for tomllib.
+# The job installs pinned Darwin arm64 Rust in its own directory. gateway.sh uses awk and jq.
 # Runs only when what it tests (or the pipeline config) changes.
 ci-checks:
   timeout: 3h
@@ -98,10 +98,7 @@ ci-checks:
     RUST_STD_SHA256: 49dc82ff5b6fb033baa6e85635ed9cf07a27e5297a22314808ab4cf65a81335a
     CI_CHECKS_JOB_DIR: /tmp/ci-checks-job-$CI_JOB_ID
     CARGO_HOME: /tmp/ci-checks-job-$CI_JOB_ID/cargo-home
-    PY_URL: https://github.com/astral-sh/python-build-standalone/releases/download/20261124/cpython-3.12.16%2B20261124-aarch64-apple-darwin-install_only.tar.gz
-    PY_SHA256: 431b99a9c2cdd37ad9b06e425be0e520d2dbce0552abe454257abef592fe3634
   script:
-    - sh scripts/ci/fetch-verified.sh "$PY_URL" "$PY_SHA256" "$CI_CHECKS_JOB_DIR"
     - |
       set -e
       rust_target="$RUST_VERSION-aarch64-apple-darwin"
@@ -111,8 +108,7 @@ ci-checks:
         sh "$CI_CHECKS_JOB_DIR/$package/install.sh" --prefix="$CI_CHECKS_JOB_DIR/rust" --disable-ldconfig
         rm -rf "$CI_CHECKS_JOB_DIR/$package"
       done
-    - export PATH="$CI_CHECKS_JOB_DIR/python/bin:$CI_CHECKS_JOB_DIR/rust/bin:$PATH"
-    - python3 --version
+    - export PATH="$CI_CHECKS_JOB_DIR/rust/bin:$PATH"
     - cargo test --locked --manifest-path tools/ci-checks/Cargo.toml
   after_script:
     - rm -rf "$CI_CHECKS_JOB_DIR"

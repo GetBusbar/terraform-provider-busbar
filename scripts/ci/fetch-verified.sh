@@ -1,6 +1,6 @@
 #!/bin/sh
 # fetch-verified.sh URL SHA256 DEST [ARCHIVE]: download a pinned tarball, check its SHA-256, unpack it into DEST (created
-# if missing). Shared by the Go toolchain and CPython installs in .gitlab-ci.yml. Without ARCHIVE the tarball is removed
+# if missing). Shared by the Go and Rust toolchain installs in .gitlab-ci.yml. Without ARCHIVE the tarball is removed
 # after unpacking. With ARCHIVE it is kept there (a path inside a CI cache): it is downloaded only when the kept copy is
 # missing or fails its SHA-256, and checked before every use; other files beside it (an old version) are removed.
 set -eu

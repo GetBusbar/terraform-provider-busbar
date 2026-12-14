@@ -27,6 +27,7 @@ func TestConfigApplyRestartWarning(t *testing.T) {
 					t.Errorf("unexpected request: %s %s", req.Method, req.URL.Path)
 				}
 				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("ETag", `"dep_1.42"`)
 				_, _ = io.WriteString(w, tc.response)
 			}))
 			defer server.Close()

@@ -346,7 +346,7 @@ func TestConfigUpdateSendsPlannedDocument(t *testing.T) {
 			t.Error("missing saved config precondition")
 		}
 		w.Header().Set("ETag", hookGeneration8)
-		_, _ = w.Write([]byte(`{"applied":true,"config_version":42}`))
+		_, _ = w.Write([]byte(`{"applied":true,"config_version":3}`))
 	}))
 	defer server.Close()
 	var r configResource
@@ -378,7 +378,7 @@ func TestConfigUpdateSendsPlannedDocument(t *testing.T) {
 	if diagnostics := response.State.Get(ctx, &state); diagnostics.HasError() {
 		t.Fatal(diagnostics)
 	}
-	if state.ConfigVersion.ValueInt64() != 42 {
+	if state.ConfigVersion.ValueInt64() != 8 {
 		t.Fatal("new config version was not recorded")
 	}
 }

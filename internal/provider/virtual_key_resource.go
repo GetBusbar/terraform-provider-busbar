@@ -33,7 +33,6 @@ const (
 
 type pendingKeyMint struct {
 	ActionID          string `json:"action_id,omitempty"`
-	RequestBody       []byte `json:"request_body,omitempty"`
 	KeyID             string `json:"key_id,omitempty"`
 	DisableOnRecovery bool   `json:"disable_on_recovery"`
 }
@@ -545,38 +544,23 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 		return
 	}
 	issue := state.Issue.ValueString()
-	var credential *issuedCredential
-	var credentialErr error
-	if minted != nil {
-		credential, credentialErr = minted.mintedCredential(issue)
+	missingCredential := func() bool {
+		return state.Token.ValueString() == "" ||
+			(issue != "" && (state.IssuedPublicID.ValueString() == "" || state.IssuedSecret.ValueString() == ""))
 	}
-	needsCredential := state.Token.ValueString() == "" ||
-		(issue != "" && (state.IssuedPublicID.ValueString() == "" || state.IssuedSecret.ValueString() == ""))
-	if pending.ActionID != "" && len(pending.RequestBody) != 0 && needsCredential && (minted == nil || credentialErr != nil) {
-		recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-		replay, _, err := r.postMint(recovery, pending.ActionID, pending.RequestBody)
-		cancel()
-		if err != nil {
-			resp.Diagnostics.AddError("Could not replay pending virtual key mint", err.Error())
-		} else if replay.ID != id {
-			resp.Diagnostics.AddError("Mismatched virtual key replay response", "The replay must return the verified key ID.")
-		} else if recovered, err := replay.mintedCredential(issue); err != nil {
-			resp.Diagnostics.AddError("Incomplete virtual key replay response", err.Error())
-		} else {
-			minted = replay
-			credential, credentialErr = recovered, nil
+	if recovering && minted == nil && pending.ActionID != "" && missingCredential() {
+		// A receipt is optional once the key ID is verified. It may have
+		// expired or be unavailable to the current admin principal.
+		if receipt, err := r.resolveMint(ctx, pending.ActionID); err == nil && receipt != nil && receipt.ID == id {
+			minted = receipt
 		}
 	}
-	report := resp.Diagnostics.AddError
-	if credentialErr != nil {
-		report = resp.Diagnostics.AddWarning
-	}
-	applyKeyView(&state, view, report)
+	applyKeyView(&state, view, resp.Diagnostics.AddError)
 	if minted != nil {
-		state.Token = optString(minted.Token)
-		state.IssuedPublicID = types.StringNull()
-		state.IssuedSecret = types.StringNull()
-		if credential != nil {
+		if minted.Token != nil && *minted.Token != "" {
+			state.Token = optString(minted.Token)
+		}
+		if credential := issuedOfKind(minted.Issued, issue); credential != nil {
 			if credential.PublicID != "" {
 				state.IssuedPublicID = types.StringValue(credential.PublicID)
 			}
@@ -604,13 +588,13 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 	if resp.Private != nil {
 		resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, keyETagState, encodeETag(view.ETag))...)
 	}
-	if !resp.Diagnostics.HasError() {
-		clearPending()
-	}
-	if credentialErr != nil {
+	if recovering && missingCredential() {
 		finalizePartialState(&resp.State, &resp.Diagnostics)
 		resp.Diagnostics.AddWarning("Recovered virtual key credential unavailable",
 			fmt.Sprintf("The gateway created the virtual key (id=%s), but its once-only credential is no longer available from the durable receipt. State has been updated with the key ID so you can revoke or replace it using terraform destroy or terraform apply -replace=<resource address>.", id))
+	}
+	if !resp.Diagnostics.HasError() {
+		clearPending()
 	}
 }
 
@@ -718,7 +702,7 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 	if err != nil {
 		return nil, pendingKeyMint{}, fmt.Errorf("could not encode the mint request")
 	}
-	pending := pendingKeyMint{ActionID: action, RequestBody: payload}
+	pending := pendingKeyMint{ActionID: action}
 	post := func(ctx context.Context) (*keyView, bool, error) {
 		return r.postMint(ctx, action, payload)
 	}

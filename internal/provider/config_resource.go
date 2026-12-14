@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -66,9 +68,8 @@ type applyConfigView struct {
 	ReloadToApply []string `json:"reload_to_apply"`
 }
 
-// Busbar 1.6.0 GET /config emits the static schema version (1) alongside
-// config_generation, the live generation returned as config_version by
-// POST /config/apply. Older gateways that omit config_generation use version.
+// GET /config reports the durable generation alongside the schema version.
+// Older gateways that omit config_generation use version for refresh.
 type effectiveConfigView struct {
 	ConfigGeneration *uint64 `json:"config_generation"`
 	Version          *uint64 `json:"version"`
@@ -102,13 +103,13 @@ func (r *configResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 			},
 			"config_version": schema.Int64Attribute{
 				Computed:    true,
-				Description: "The gateway's monotonic config generation. Apply returns it as config_version. Refresh reads config_generation and falls back to version only when older gateways omit config_generation.",
+				Description: "Records the gateway's durable config_generation on both apply and refresh. Apply reads it from the response ETag or GET /config, falling back to the apply response's config_version on older gateways. Refresh falls back to version when config_generation is absent.",
 			},
 		},
 	}
 }
 
-// apply POSTs the document and returns the resulting version and generation.
+// apply POSTs the document and returns the durable generation and acknowledged ETag.
 func (r *configResource) apply(ctx context.Context, document, etag string, diags *diag.Diagnostics) (int64, string, bool) {
 	payload, err := json.Marshal(json.RawMessage(document))
 	if err != nil {
@@ -154,7 +155,7 @@ func (r *configResource) apply(ctx context.Context, document, etag string, diags
 		return 0, "", false
 	}
 	r.client.recordConfigTransition(etag, acknowledged)
-	if err != nil || view.Applied == nil || view.ConfigVersion == nil {
+	if err != nil || view.Applied == nil {
 		if acknowledged != "" {
 			recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 			defer cancel()
@@ -170,12 +171,36 @@ func (r *configResource) apply(ctx context.Context, document, etag string, diags
 	if len(view.ReloadToApply) > 0 {
 		diags.AddWarning("Gateway restart required", "The configuration was applied, but affected plane sections require a gateway restart before they can serve traffic. Persist the configuration in config.yaml before restarting, because full config applies are live-only.")
 	}
-	version, ok := signedInt64(*view.ConfigVersion)
+	generation, hasGeneration := configETagGeneration(acknowledged)
+	if !hasGeneration {
+		recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		live, _, readErr := r.fetchConfig(recovery)
+		cancel()
+		switch {
+		case readErr == nil && live.ConfigGeneration != nil:
+			generation = *live.ConfigGeneration
+		case view.ConfigVersion != nil:
+			generation = *view.ConfigVersion
+		default:
+			diags.AddError("Config apply acknowledged but readback could not confirm it", "The gateway did not report a configuration generation. Inspect GET /api/v1/admin/config and run terraform refresh before creating a new plan.")
+			return 0, "", false
+		}
+	}
+	version, ok := signedInt64(generation)
 	if !ok {
-		diags.AddError("Invalid config apply generation", "The config_version returned by the gateway exceeds the Terraform integer range.")
+		diags.AddError("Invalid config apply generation", "The generation returned by the gateway exceeds the Terraform integer range.")
 		return 0, "", false
 	}
 	return version, acknowledged, true
+}
+
+func configETagGeneration(etag string) (uint64, bool) {
+	dot := strings.LastIndexByte(etag, '.')
+	if !strongETag(etag) || dot <= 1 {
+		return 0, false
+	}
+	generation, err := strconv.ParseUint(etag[dot+1:len(etag)-1], 10, 64)
+	return generation, err == nil
 }
 
 func (r *configResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -240,15 +265,8 @@ func (r *configResource) Read(ctx context.Context, req resource.ReadRequest, res
 }
 
 func (r *configResource) readConfig(ctx context.Context) (int64, string, error) {
-	response, err := r.client.do(ctx, http.MethodGet, "/config", nil)
+	view, etag, err := r.fetchConfig(ctx)
 	if err != nil {
-		return 0, "", err
-	}
-	if response.StatusCode != http.StatusOK {
-		return 0, "", fmt.Errorf("GET /api/v1/admin/config returned %d: %s", response.StatusCode, response.errorMessage())
-	}
-	var view effectiveConfigView
-	if err := response.decode(&view); err != nil {
 		return 0, "", err
 	}
 	var raw uint64
@@ -264,7 +282,20 @@ func (r *configResource) readConfig(ctx context.Context) (int64, string, error) 
 	if !ok {
 		return 0, "", fmt.Errorf("config_generation exceeds the Terraform integer range")
 	}
-	return version, validETag(response.ETag), nil
+	return version, etag, nil
+}
+
+func (r *configResource) fetchConfig(ctx context.Context) (effectiveConfigView, string, error) {
+	var view effectiveConfigView
+	response, err := r.client.do(ctx, http.MethodGet, "/config", nil)
+	if err != nil {
+		return view, "", err
+	}
+	if response.StatusCode != http.StatusOK {
+		return view, "", fmt.Errorf("GET /api/v1/admin/config returned %d: %s", response.StatusCode, response.errorMessage())
+	}
+	err = response.decode(&view)
+	return view, validETag(response.ETag), err
 }
 
 func (r *configResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
