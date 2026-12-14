@@ -99,12 +99,60 @@ func TestKeyReadValidatesRequiredMetadata(t *testing.T) {
 			if diags := response.State.Get(ctx, &model); diags.HasError() {
 				t.Fatal(diags)
 			}
-			if !model.AllowedPools.IsNull() || !model.Group.IsNull() || !model.ExpiresAt.IsNull() ||
+			if !model.AllowedPools.Equal(stringList(nil)) || !model.Group.IsNull() || !model.ExpiresAt.IsNull() ||
 				!model.Enabled.Equal(types.BoolValue(false)) || !model.CreatedAt.Equal(types.Int64Value(0)) {
 				t.Fatal("read did not project valid null and zero values")
 			}
 		})
 	}
+}
+
+func TestKeyPreservesExplicitEmptyAllowedPools(t *testing.T) {
+	const live = `{"id":"vk_1","name":"key","enabled":true,"state":"active","created_at":10,"allowed_pools":null,"group":null,"expires_at":null,"labels":{}}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.Method + " " + req.URL.Path {
+		case "POST " + adminPrefix + "/keys":
+			assertJSONBody(t, req, `{"name":"key","allowed_pools":[]}`)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, strings.TrimSuffix(live, "}")+`,"token":"signed"}`)
+		case "GET " + adminPrefix + "/keys/vk_1":
+			_, _ = io.WriteString(w, live)
+		default:
+			t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+
+	ctx := context.Background()
+	plan := tfsdk.Plan{Schema: keySchema(t).Schema}
+	model := unknownKeyPlan()
+	model.AllowedPools = stringList(nil)
+	if diags := plan.Set(ctx, &model); diags.HasError() {
+		t.Fatal(diags)
+	}
+	assertEmptyPools := func(operation string, state tfsdk.State) {
+		t.Helper()
+		var got virtualKeyModel
+		if diags := state.Get(ctx, &got); diags.HasError() {
+			t.Fatal(diags)
+		}
+		if !got.AllowedPools.Equal(stringList(nil)) {
+			t.Errorf("%s allowed_pools = %s, want a known empty list", operation, got.AllowedPools)
+		}
+	}
+	var r virtualKeyResource
+	r.client = newAdminClient(server.URL, "token", server.Client())
+
+	created := resource.CreateResponse{State: tfsdk.State{Schema: plan.Schema}}
+	r.Create(ctx, resource.CreateRequest{Plan: plan}, &created)
+	assertDiagnostic(t, created.Diagnostics, "")
+	assertEmptyPools("create", created.State)
+
+	read := resource.ReadResponse{State: created.State}
+	r.Read(ctx, resource.ReadRequest{State: created.State}, &read)
+	assertDiagnostic(t, read.Diagnostics, "")
+	assertEmptyPools("read", read.State)
 }
 
 func TestKeyCreateProjectionErrorPreservesKnownState(t *testing.T) {
@@ -357,6 +405,12 @@ func TestKeyCreateDisabled(t *testing.T) {
 			wantReadback: true,
 			wantSuccess:  true,
 		},
+		"committed disable with partial conflict receipt": {
+			patchStatus:  http.StatusConflict,
+			patchBody:    `{"error":{"code":"mutation_applied","message":"readback failed"}}`,
+			wantReadback: true,
+			wantSuccess:  true,
+		},
 		"committed disable with empty conflict body": {
 			patchStatus:  http.StatusConflict,
 			wantReadback: true,
@@ -541,7 +595,7 @@ func TestKeyMutationAppliedReceipts(t *testing.T) {
 		{"unconfirmed patch", `{"id":"vk_1","name":"key","allowed_pools":null,"group":null,"labels":{},"expires_at":null,"created_at":10,"enabled":true,"state":"active"}`, "key.patch", false},
 		{"wrong key patch", `{"id":"vk_2","name":"key","allowed_pools":null,"group":null,"labels":{},"expires_at":null,"created_at":10,"enabled":false,"state":"disabled"}`, "key.patch", false},
 		{"confirmed delete", `{"id":"vk_1","state":"tombstoned"}`, "key.delete", true},
-		{"confirmed revoked delete", `{"id":"vk_1","state":"revoked"}`, "key.delete", true},
+		{"unconfirmed revoked delete", `{"id":"vk_1","state":"revoked"}`, "key.delete", false},
 		{"unconfirmed delete", `{"id":"vk_1","enabled":false,"state":"disabled"}`, "key.delete", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -561,7 +615,7 @@ func TestKeyMutationAppliedReceipts(t *testing.T) {
 			if tc.operation == "key.patch" {
 				_, ok = r.patch(ctx, "vk_1", `"key.1"`, updateKeyReq{Enabled: new(bool)}, func(string, string) {})
 			} else {
-				ok = r.deleteKey(ctx, "vk_1") == nil
+				ok = r.deleteKey(ctx, "vk_1", "") == nil
 			}
 			if ok != tc.wantOK {
 				t.Fatalf("mutation reconciled = %t, want %t", ok, tc.wantOK)
@@ -596,6 +650,9 @@ func TestKeyRollbackAfterApplyCancellation(t *testing.T) {
 		if req.Method != http.MethodDelete || req.URL.Path != adminPrefix+"/keys/vk_minted" {
 			t.Errorf("unexpected cleanup request: %s %s", req.Method, req.URL.Path)
 		}
+		if got := req.Header.Get("If-Match"); got != `"key.1"` {
+			t.Errorf("cleanup If-Match = %q, want minted key version", got)
+		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer server.Close()
@@ -603,7 +660,7 @@ func TestKeyRollbackAfterApplyCancellation(t *testing.T) {
 	cancel()
 	var r virtualKeyResource
 	r.client = newAdminClient(server.URL, "token", server.Client())
-	if !r.revokeMintedKey(ctx, "vk_minted", func(summary, detail string) { t.Error(summary, detail) }) {
+	if !r.revokeMintedKey(ctx, "vk_minted", `"key.1"`, func(summary, detail string) { t.Error(summary, detail) }) {
 		t.Fatal("canceled apply prevented cleanup")
 	}
 }
@@ -1014,10 +1071,28 @@ func TestKeyMintReconcilesPersistedPendingAction(t *testing.T) {
 
 func TestKeyDeleteReconcilesIncompleteConflict(t *testing.T) {
 	for _, tc := range []struct {
-		name, length, body string
+		name, length, body, view, wantError string
+		noReadback                          bool
 	}{
-		{"truncated conflict body", "100", `{"error":`},
-		{"empty conflict body", "0", ""},
+		{name: "truncated conflict body", length: "100", body: `{"error":`},
+		{name: "empty conflict body", length: "0"},
+		{
+			name: "partial mutation receipt with tombstoned readback",
+			body: `{"error":{"code":"mutation_applied","message":"readback failed"}}`,
+			view: `{"id":"vk_deleted","state":"tombstoned"}`,
+		},
+		{
+			name:      "partial mutation receipt with revoked readback",
+			body:      `{"error":{"code":"mutation_applied","message":"readback failed"}}`,
+			view:      `{"id":"vk_deleted","state":"revoked"}`,
+			wantError: "Failed to delete virtual key",
+		},
+		{
+			name:       "structured conflict rejects delete",
+			body:       `{"error":{"code":"conflict"}}`,
+			wantError:  "Failed to delete virtual key",
+			noReadback: true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const id = "vk_deleted"
@@ -1029,11 +1104,17 @@ func TestKeyDeleteReconcilesIncompleteConflict(t *testing.T) {
 				methods = append(methods, req.Method)
 				switch req.Method {
 				case http.MethodDelete:
-					w.Header().Set("Content-Length", tc.length)
+					if tc.length != "" {
+						w.Header().Set("Content-Length", tc.length)
+					}
 					w.WriteHeader(http.StatusConflict)
 					_, _ = io.WriteString(w, tc.body)
 				case http.MethodGet:
-					w.WriteHeader(http.StatusNotFound)
+					if tc.view == "" {
+						w.WriteHeader(http.StatusNotFound)
+					} else {
+						_, _ = io.WriteString(w, tc.view)
+					}
 				default:
 					t.Errorf("unexpected method %s", req.Method)
 				}
@@ -1049,9 +1130,64 @@ func TestKeyDeleteReconcilesIncompleteConflict(t *testing.T) {
 			r := virtualKeyResource{managedResource: managedResource{client: newAdminClient(server.URL, "token", server.Client())}}
 			var response resource.DeleteResponse
 			r.Delete(ctx, resource.DeleteRequest{State: state}, &response)
-			assertDiagnostic(t, response.Diagnostics, "")
-			if want := []string{http.MethodDelete, http.MethodGet}; !reflect.DeepEqual(methods, want) {
+			assertDiagnostic(t, response.Diagnostics, tc.wantError)
+			want := []string{http.MethodDelete}
+			if !tc.noReadback {
+				want = append(want, http.MethodGet)
+			}
+			if !reflect.DeepEqual(methods, want) {
 				t.Fatalf("requests = %v, want %v", methods, want)
+			}
+		})
+	}
+}
+
+func TestKeyDeleteRejectsStaleETag(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+	}{
+		{http.StatusPreconditionFailed, ""},
+		{http.StatusConflict, `{"error":{"code":"version_conflict"}}`},
+	} {
+		t.Run(strconv.Itoa(tc.status), func(t *testing.T) {
+			const etag = `"key.1"`
+			requests := 0
+			transport := mutationTestTransport(func(req *http.Request) (*http.Response, error) {
+				requests++
+				if req.Method != http.MethodDelete || req.URL.Path != adminPrefix+"/keys/vk_1" {
+					t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+				}
+				if got := req.Header.Get("If-Match"); got != etag {
+					t.Errorf("If-Match = %q, want %q", got, etag)
+				}
+				return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+			})
+			var r virtualKeyResource
+			r.client = newAdminClient("http://gateway.example", "token", &http.Client{Transport: transport})
+			ctx := context.Background()
+			state := tfsdk.State{Schema: keySchema(t).Schema}
+			model := nullKeyModel("vk_1")
+			if diags := state.Set(ctx, &model); diags.HasError() {
+				t.Fatal(diags)
+			}
+			response := resource.DeleteResponse{State: state}
+			initializePrivate(&response.Private)
+			if diags := response.Private.SetKey(ctx, keyETagState, encodeETag(etag)); diags.HasError() {
+				t.Fatal(diags)
+			}
+
+			r.Delete(ctx, resource.DeleteRequest{State: state, Private: response.Private}, &response)
+
+			assertDiagnostic(t, response.Diagnostics, "Virtual key changed since planning")
+			if got := response.Diagnostics.Errors()[0].Detail(); got != "Refresh and create a new plan before deleting this key." {
+				t.Errorf("unexpected diagnostic detail: %s", got)
+			}
+			if !response.State.Raw.Equal(state.Raw) {
+				t.Error("failed delete changed prior state")
+			}
+			if requests != 1 {
+				t.Errorf("sent %d requests, want 1", requests)
 			}
 		})
 	}
