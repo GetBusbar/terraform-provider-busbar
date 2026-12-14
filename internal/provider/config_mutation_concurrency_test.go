@@ -123,10 +123,16 @@ func TestConfigMutationWaitCancellationDoesNotBlockReads(t *testing.T) {
 		}
 	}
 	firstDone := make(chan struct{})
+	firstReq := resource.UpdateRequest{Plan: firstPlan, State: firstState}
+	initializePrivate(&firstReq.Private)
+	if diags := firstReq.Private.SetKey(ctx, hookETagState, encodeETag(hookGeneration7)); diags.HasError() {
+		t.Fatal(diags)
+	}
 	firstResponse := resource.UpdateResponse{State: firstState}
+	initializePrivate(&firstResponse.Private)
 	go func() {
 		defer close(firstDone)
-		first.Update(ctx, resource.UpdateRequest{Plan: firstPlan, State: firstState}, &firstResponse)
+		first.Update(ctx, firstReq, &firstResponse)
 	}()
 	await(firstRead)
 	waitCtx, cancel := context.WithCancel(ctx)
