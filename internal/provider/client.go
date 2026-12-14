@@ -53,7 +53,7 @@ func newAdminClient(endpoint, token string, httpClient *http.Client) *adminClien
 }
 
 // lockConfigMutation serializes mutations of the gateway's shared config generation.
-// Reads and independent key-row mutations do not take this gate.
+// Config refresh also takes this gate when checking acknowledged transitions.
 func (c *adminClient) lockConfigMutation(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return adminRequestError(err)

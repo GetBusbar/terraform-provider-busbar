@@ -39,9 +39,13 @@ provider "busbar" {
   # client_cert_pem = file("client.crt")
   # client_key_pem  = file("client.key")
   # ca_cert_pem     = file("admin-ca.crt") # trust a private admin server cert
-  # insecure        = false                # skip TLS verify (dev only)
+  # insecure        = false                # see development-only behavior below
 }
 ```
+
+Setting `insecure = true` skips TLS certificate verification and permits plaintext
+`http://` requests to non-loopback hosts, sending the admin bearer token unencrypted.
+Development only. Never use in production.
 
 `endpoint` and `token` fall back to the `BUSBAR_ENDPOINT` and `BUSBAR_ADMIN_TOKEN`
 environment variables, so `provider "busbar" {}` with those set is valid.

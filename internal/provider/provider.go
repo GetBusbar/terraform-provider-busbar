@@ -93,7 +93,7 @@ func (p *busbarProvider) Schema(_ context.Context, _ provider.SchemaRequest, res
 			},
 			"insecure": schema.BoolAttribute{
 				Optional:    true,
-				Description: "Skip TLS certificate verification. Development only; never use against production.",
+				Description: "Setting insecure = true skips TLS certificate verification and permits plaintext http:// requests to non-loopback hosts, sending the admin bearer token unencrypted. Development only. Never use in production.",
 			},
 		},
 	}

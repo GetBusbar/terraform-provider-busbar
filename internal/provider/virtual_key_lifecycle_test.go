@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -347,6 +348,12 @@ func TestKeyCreateDisabled(t *testing.T) {
 			truncated:   true,
 			wantSuccess: true,
 		},
+		"committed disable with truncated conflict receipt": {
+			patchStatus: http.StatusConflict,
+			patchBody:   `{"error":`,
+			truncated:   true,
+			wantSuccess: true,
+		},
 		"committed disable with no response headers": {
 			dropped:     true,
 			wantSuccess: true,
@@ -533,6 +540,27 @@ func TestKeyMutationAppliedReceipts(t *testing.T) {
 				t.Fatalf("mutation reconciled = %t, want %t", ok, tc.wantOK)
 			}
 		})
+	}
+}
+
+func TestKeyPatchDiagnosesPreconditionFailed(t *testing.T) {
+	ctx := context.Background()
+	transport := mutationTestTransport(func(req *http.Request) (*http.Response, error) {
+		if req.Method != http.MethodPatch || req.URL.Path != adminPrefix+"/keys/vk_1" {
+			t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+		}
+		return &http.Response{StatusCode: http.StatusPreconditionFailed, Body: http.NoBody}, nil
+	})
+	var r virtualKeyResource
+	r.client = newAdminClient("http://gateway.example", "token", &http.Client{Transport: transport})
+	enabled := false
+	var diagnostics diag.Diagnostics
+	if _, ok := r.patch(ctx, "vk_1", `"key.1"`, updateKeyReq{Enabled: &enabled}, diagnostics.AddError); ok {
+		t.Fatal("patch unexpectedly succeeded")
+	}
+	assertDiagnostic(t, diagnostics, "Virtual key changed since planning")
+	if detail := diagnostics.Errors()[0].Detail(); !strings.Contains(detail, "Refresh and create a new plan") {
+		t.Fatal(detail)
 	}
 }
 
@@ -914,13 +942,18 @@ func TestKeyMintReconcilesPersistedPendingAction(t *testing.T) {
 			// A replacement with refresh disabled must also resolve the saved
 			// action before Terraform can complete deletion and call Create. If
 			// recovery returned the real ID with a warning, it can be deleted directly.
-			var deleted resource.DeleteResponse
 			deleteState := prior
 			wantLookups := int32(3)
 			if tc.wantWarning != "" {
 				deleteState = read.State
 				wantLookups = 2
 			}
+			if tc.receiptStatus == http.StatusGone {
+				if diags := deleteState.SetAttribute(ctx, path.Root("id"), types.StringValue("pending:"+action.Load().(string))); diags.HasError() {
+					t.Fatal(diags)
+				}
+			}
+			deleted := resource.DeleteResponse{State: deleteState}
 			nextApply.Delete(ctx, resource.DeleteRequest{State: deleteState}, &deleted)
 			wantDeleteError := tc.wantReadError
 			if tc.expectedID != "" {
@@ -928,16 +961,21 @@ func TestKeyMintReconcilesPersistedPendingAction(t *testing.T) {
 			}
 			missingReceipt := tc.receiptStatus == http.StatusNotFound || tc.receiptStatus == http.StatusGone
 			if missingReceipt {
-				wantDeleteError = ""
+				wantDeleteError = "Pending virtual key mint receipt not found"
 			}
 			assertDiagnostic(t, deleted.Diagnostics, wantDeleteError)
-			warnings := deleted.Diagnostics.Warnings()
 			if missingReceipt {
-				if len(warnings) != 1 || warnings[0].Summary() != "Pending virtual key mint receipt not found" ||
-					!strings.Contains(warnings[0].Detail(), "verify that no orphan virtual key exists") {
-					t.Fatalf("expected orphan-key warning, got %v", deleted.Diagnostics)
+				if !deleted.State.Raw.Equal(deleteState.Raw) {
+					t.Fatal("delete discarded unresolved mint state")
 				}
-			} else if len(warnings) != 0 {
+				detail := deleted.Diagnostics.Errors()[0].Detail()
+				for _, guidance := range []string{action.Load().(string), "GET /v1/keys", "terraform import", "terraform state rm"} {
+					if !strings.Contains(detail, guidance) {
+						t.Fatalf("missing recovery guidance %q in %q", guidance, detail)
+					}
+				}
+			}
+			if warnings := deleted.Diagnostics.Warnings(); len(warnings) != 0 {
 				t.Fatalf("unexpected delete warnings: %v", warnings)
 			}
 			if posts.Load() != 2 || deletes.Load() != tc.wantDelete || lookups.Load() != wantLookups {
@@ -1527,10 +1565,10 @@ func TestKeyRevokedAfterPlanning(t *testing.T) {
 
 func TestKeyCreateOnlyReplacementModifiers(t *testing.T) {
 	for _, attribute := range []struct {
-		name, value, changed, unsetName, unsetValue string
+		name, value, changed string
 	}{
-		{"expires_in", "30d", "90d", "issue", "sigv4"},
-		{"issue", "sigv4", "other", "expires_in", "30d"},
+		{"expires_in", "24h", "90d"},
+		{"issue", "sigv4", "other"},
 	} {
 		t.Run(attribute.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -1604,18 +1642,15 @@ func TestKeyCreateOnlyReplacementModifiers(t *testing.T) {
 
 					r.Read(ctx, resource.ReadRequest{State: refreshed.State, Private: refreshed.Private}, &refreshed)
 					assertDiagnostic(t, refreshed.Diagnostics, "")
-					legacy := origin != "create"
-					raw, diags := refreshed.Private.GetKey(ctx, keyImportedCreateOnlyState)
-					if diags.HasError() || (len(raw) != 0) != legacy {
-						t.Fatalf("unexpected provenance after refresh: %q, %v", raw, diags)
-					}
 					unset, value := types.StringNull(), types.StringValue(attribute.value)
-					checkReplacement(refreshed.State, attribute.name, unset, value, !legacy)
+					var actual types.String
+					if diags := refreshed.State.GetAttribute(ctx, attrPath, &actual); diags.HasError() || !actual.IsNull() {
+						t.Fatalf("unconfigured setting = %s, want null: %v", actual, diags)
+					}
+					checkReplacement(refreshed.State, attribute.name, actual, unset, false)
+					checkReplacement(refreshed.State, attribute.name, actual, value, true)
 					checkReplacement(refreshed.State, attribute.name, value, types.StringValue(attribute.changed), true)
 					checkReplacement(refreshed.State, attribute.name, value, unset, true)
-					if !legacy {
-						return
-					}
 
 					plan := tfsdk.Plan{Schema: currentSchema, Raw: refreshed.State.Raw}
 					if diags := plan.SetAttribute(ctx, attrPath, value); diags.HasError() {
@@ -1623,19 +1658,10 @@ func TestKeyCreateOnlyReplacementModifiers(t *testing.T) {
 					}
 					updated := resource.UpdateResponse{State: refreshed.State, Private: refreshed.Private}
 					r.Update(ctx, resource.UpdateRequest{State: refreshed.State, Plan: plan, Private: refreshed.Private}, &updated)
-					assertDiagnostic(t, updated.Diagnostics, "")
-					var adopted types.String
-					if diags := updated.State.GetAttribute(ctx, attrPath, &adopted); diags.HasError() || !adopted.Equal(value) {
-						t.Fatalf("adopted value = %s, want %s: %v", adopted, value, diags)
+					assertDiagnostic(t, updated.Diagnostics, "Mint-only virtual key settings require replacement")
+					if !updated.State.Raw.Equal(refreshed.State.Raw) {
+						t.Fatal("update recorded an unapplied mint-only setting")
 					}
-					if raw, diags := updated.Private.GetKey(ctx, keyImportedCreateOnlyState); diags.HasError() || len(raw) != 0 {
-						t.Fatalf("update retained provenance: %q, %v", raw, diags)
-					}
-					var unrecorded types.String
-					if diags := updated.State.GetAttribute(ctx, path.Root(attribute.unsetName), &unrecorded); diags.HasError() || !unrecorded.IsNull() {
-						t.Fatalf("unconfigured setting = %s, want null: %v", unrecorded, diags)
-					}
-					checkReplacement(updated.State, attribute.unsetName, unrecorded, types.StringValue(attribute.unsetValue), true)
 				})
 			}
 		})

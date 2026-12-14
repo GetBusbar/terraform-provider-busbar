@@ -29,8 +29,9 @@ var (
 
 // configSingletonID is the fixed import id for the one-of-a-kind config resource.
 const (
-	configSingletonID = "config"
-	configETagState   = "config_etag"
+	configSingletonID            = "config"
+	configETagState              = "config_etag"
+	configAppliedGenerationState = "config_applied_generation"
 )
 
 // configResource is a GitOps singleton: it owns the running config document and
@@ -68,10 +69,9 @@ type applyConfigView struct {
 }
 
 // GET /config reports the durable generation alongside the schema version.
-// Older gateways that omit config_generation use version for refresh.
+// Only config_generation and the config-plane ETag identify the durable generation.
 type effectiveConfigView struct {
 	ConfigGeneration *uint64 `json:"config_generation"`
-	Version          *uint64 `json:"version"`
 }
 
 func (r *configResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -83,7 +83,8 @@ func (r *configResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 		Description: "A GitOps singleton that owns the running busbar config and applies it wholesale " +
 			"(POST /api/v1/admin/config/apply). Manage at most ONE of these per gateway. The document " +
 			"is the full JSON config payload busbar boots from ({\"config\": {...}, \"providers\": {...}}); " +
-			"applying it bumps config_version. Full documents are live-only and revert to disk plus overlay on reload or restart; persist changes in config.yaml. The gateway must allow mutations with a writable overlay. Destroying this " +
+			"applying it bumps config_version. Full documents are live-only and revert to disk plus overlay on reload or restart; persist changes in config.yaml. The gateway must allow mutations with a writable overlay. " +
+			"GET /config returns redacted JSON instead of the raw YAML document. Generation-change warnings surface possible out-of-band edits because Terraform cannot diff the live document. Destroying this " +
 			"resource is a no-op on the gateway (there is no unapply); it only drops Terraform's tracking.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
@@ -102,7 +103,7 @@ func (r *configResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 			},
 			"config_version": schema.Int64Attribute{
 				Computed:    true,
-				Description: "Records the gateway's durable config_generation on both apply and refresh. Apply reads it from the response ETag or GET /config, and uses the readback version on older gateways that omit config_generation.",
+				Description: "Records the gateway's durable config_generation on both apply and refresh. The generation comes from the config-plane ETag or config_generation in GET /config.",
 			},
 		},
 	}
@@ -125,13 +126,12 @@ func (r *configResource) apply(ctx context.Context, document, etag string, diags
 	r.client.invalidateHookNames()
 	etag = r.client.resolveConfigETag(etag)
 	if etag == "" {
-		if current, err := r.client.do(ctx, http.MethodGet, "/config", nil); err == nil && current.StatusCode == http.StatusOK {
-			etag = validETag(current.ETag)
-		}
-		if etag == "" {
-			diags.AddError("Cannot establish config ETag before apply", "GET /api/v1/admin/config must succeed and return a strong ETag before the configuration can be applied.")
+		_, currentETag, err := r.readConfig(ctx)
+		if err != nil {
+			diags.AddError("Cannot establish config ETag before apply", err.Error())
 			return types.Int64Null(), "", false
 		}
+		etag = currentETag
 	}
 	httpResp, err := r.client.doJSONIfMatch(ctx, http.MethodPost, "/config/apply", bytes.NewReader(payload), etag)
 	if httpResp.versionConflict() {
@@ -185,21 +185,12 @@ func (r *configResource) apply(ctx context.Context, document, etag string, diags
 	generation, hasGeneration := configETagGeneration(acknowledged)
 	if !hasGeneration {
 		recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-		live, observed, readErr := r.fetchConfig(recovery)
+		version, observed, readErr := r.readConfig(recovery)
 		cancel()
-		if readErr == nil {
-			observed = validETag(observed)
-			if observed != "" {
-				observedGeneration, _ := configETagGeneration(observed)
-				if nextConfigGeneration(etag, observed) && (live.ConfigGeneration == nil || *live.ConfigGeneration == observedGeneration) {
-					generation, hasGeneration = observedGeneration, true
-					acknowledged = observed
-					r.client.recordConfigTransition(etag, observed)
-				}
-			} else if prior, ok := configETagGeneration(etag); ok && live.ConfigGeneration != nil &&
-				*live.ConfigGeneration > prior && *live.ConfigGeneration-prior == 1 {
-				generation, hasGeneration = *live.ConfigGeneration, true
-			}
+		if readErr == nil && nextConfigGeneration(etag, observed) {
+			generation, hasGeneration = uint64(version), true
+			acknowledged = observed
+			r.client.recordConfigTransition(etag, observed)
 		}
 		if !hasGeneration {
 			diags.AddError("Config applied, but durable config_generation could not be confirmed", "The gateway acknowledged the apply. Inspect GET /api/v1/admin/config and refresh Terraform state to confirm the generation before applying again.")
@@ -239,7 +230,11 @@ func (r *configResource) Create(ctx context.Context, req resource.CreateRequest,
 	}
 	next, saved := r.applyPlan(ctx, req.Plan, &resp.State, etag, &resp.Diagnostics)
 	if saved && resp.Private != nil {
-		resp.Diagnostics.Append(resp.Private.SetKey(context.WithoutCancel(ctx), configETagState, encodeETag(next))...)
+		stateCtx := context.WithoutCancel(ctx)
+		resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, configETagState, encodeETag(next))...)
+		if generation, ok := configETagGeneration(next); ok {
+			resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, configAppliedGenerationState, []byte(strconv.FormatUint(generation, 10)))...)
+		}
 	}
 }
 
@@ -274,10 +269,66 @@ func (r *configResource) Read(ctx context.Context, req resource.ReadRequest, res
 	// The apply document is the operator's desired input, which the gateway does
 	// not round-trip (GET /config is a redacted projection), so keep `document`
 	// as-is and refresh only config_version — the observable effect of an apply.
-	version, etag, err := r.readConfig(ctx)
+	view, etag, err := r.fetchConfig(ctx)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to read config", err.Error())
 		return
+	}
+	version, err := resolveConfigGeneration(view, etag)
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid config response", err.Error())
+		return
+	}
+
+	// Use the last observation to report each advance once. The applied
+	// generation remains available when there is no prior observed version.
+	prior := state.ConfigVersion
+	var raw []byte
+	if req.Private != nil {
+		var diags diag.Diagnostics
+		raw, diags = req.Private.GetKey(ctx, configAppliedGenerationState)
+		resp.Diagnostics.Append(diags...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+	}
+	if len(raw) != 0 && (prior.IsNull() || prior.IsUnknown()) {
+		var applied int64
+		if err := json.Unmarshal(raw, &applied); err != nil {
+			resp.Diagnostics.AddError("Invalid stored config generation", "The private config generation must be an integer.")
+			return
+		}
+		prior = types.Int64Value(applied)
+	}
+	if !prior.IsNull() && !prior.IsUnknown() && version > prior.ValueInt64() {
+		var saved []byte
+		if req.Private != nil {
+			var diags diag.Diagnostics
+			saved, diags = req.Private.GetKey(ctx, configETagState)
+			resp.Diagnostics.Append(diags...)
+			if resp.Diagnostics.HasError() {
+				return
+			}
+		}
+		var previousETag string
+		accountedFor := false
+		if json.Unmarshal(saved, &previousETag) == nil && previousETag != "" && previousETag != etag {
+			if err := r.client.lockConfigMutation(ctx); err != nil {
+				resp.Diagnostics.AddError("Config refresh interrupted", err.Error())
+				return
+			}
+			for next := r.client.configTransitions[previousETag].next; next != ""; next = r.client.configTransitions[next].next {
+				if next == etag {
+					accountedFor = true
+					break
+				}
+			}
+			r.client.unlockConfigMutation()
+		}
+		if !accountedFor {
+			resp.Diagnostics.AddWarning("Gateway config generation changed outside busbar_config",
+				fmt.Sprintf("The live generation advanced from %d to %d. GET /config returns redacted JSON, so busbar_config cannot verify whether document drifted. busbar_hook writes also advance the shared gateway generation. Inspect the live config or re-apply if the document changed out of band.", prior.ValueInt64(), version))
+		}
 	}
 	if state.ID.IsNull() {
 		state.ID = types.StringValue(configSingletonID)
@@ -286,6 +337,9 @@ func (r *configResource) Read(ctx context.Context, req resource.ReadRequest, res
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 	if resp.Private != nil {
 		resp.Diagnostics.Append(resp.Private.SetKey(ctx, configETagState, encodeETag(etag))...)
+		if len(raw) == 0 {
+			resp.Diagnostics.Append(resp.Private.SetKey(ctx, configAppliedGenerationState, []byte(strconv.FormatInt(version, 10)))...)
+		}
 	}
 }
 
@@ -294,26 +348,23 @@ func (r *configResource) readConfig(ctx context.Context) (int64, string, error) 
 	if err != nil {
 		return 0, "", err
 	}
-	etagGen, hasETagGen := configETagGeneration(etag)
-	var raw uint64
-	switch {
-	case view.ConfigGeneration != nil:
-		raw = *view.ConfigGeneration
-		if hasETagGen && raw != etagGen {
-			return 0, "", fmt.Errorf("gateway config_generation disagrees with config ETag")
-		}
-	case hasETagGen:
-		raw = etagGen
-	case view.Version != nil && etag == "":
-		raw = *view.Version
-	default:
-		return 0, "", fmt.Errorf("the gateway omitted config_generation")
+	version, err := resolveConfigGeneration(view, etag)
+	return version, etag, err
+}
+
+func resolveConfigGeneration(view effectiveConfigView, etag string) (int64, error) {
+	generation, hasETagGeneration := configETagGeneration(etag)
+	if !hasETagGeneration {
+		return 0, fmt.Errorf("GET /api/v1/admin/config must return config_generation and a strong config-plane ETag carrying the generation. The ETag can supply the generation when config_generation is omitted")
 	}
-	version, ok := signedInt64(raw)
+	if view.ConfigGeneration != nil && *view.ConfigGeneration != generation {
+		return 0, fmt.Errorf("gateway config_generation disagrees with config ETag")
+	}
+	version, ok := signedInt64(generation)
 	if !ok {
-		return 0, "", fmt.Errorf("config_generation exceeds the Terraform integer range")
+		return 0, fmt.Errorf("config_generation exceeds the Terraform integer range")
 	}
-	return version, validETag(etag), nil
+	return version, nil
 }
 
 func (r *configResource) fetchConfig(ctx context.Context) (effectiveConfigView, string, error) {
@@ -342,7 +393,11 @@ func (r *configResource) Update(ctx context.Context, req resource.UpdateRequest,
 	}
 	next, saved := r.applyPlan(ctx, req.Plan, &resp.State, etag, &resp.Diagnostics)
 	if saved && resp.Private != nil {
-		resp.Diagnostics.Append(resp.Private.SetKey(context.WithoutCancel(ctx), configETagState, encodeETag(next))...)
+		stateCtx := context.WithoutCancel(ctx)
+		resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, configETagState, encodeETag(next))...)
+		if generation, ok := configETagGeneration(next); ok {
+			resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, configAppliedGenerationState, []byte(strconv.FormatUint(generation, 10)))...)
+		}
 	}
 }
 

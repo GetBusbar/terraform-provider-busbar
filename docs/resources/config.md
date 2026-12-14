@@ -3,12 +3,12 @@
 page_title: "busbar_config Resource - busbar"
 subcategory: ""
 description: |-
-  A GitOps singleton that owns the running busbar config and applies it wholesale (POST /api/v1/admin/config/apply). Manage at most ONE of these per gateway. The document is the full JSON config payload busbar boots from ({"config": {...}, "providers": {...}}); applying it bumps config_version. Full documents are live-only and revert to disk plus overlay on reload or restart; persist changes in config.yaml. The gateway must allow mutations with a writable overlay. Destroying this resource is a no-op on the gateway (there is no unapply); it only drops Terraform's tracking.
+  A GitOps singleton that owns the running busbar config and applies it wholesale (POST /api/v1/admin/config/apply). Manage at most ONE of these per gateway. The document is the full JSON config payload busbar boots from ({"config": {...}, "providers": {...}}); applying it bumps config_version. Full documents are live-only and revert to disk plus overlay on reload or restart; persist changes in config.yaml. The gateway must allow mutations with a writable overlay. GET /config returns redacted JSON instead of the raw YAML document. Generation-change warnings surface possible out-of-band edits because Terraform cannot diff the live document. Destroying this resource is a no-op on the gateway (there is no unapply); it only drops Terraform's tracking.
 ---
 
 # busbar_config (Resource)
 
-A GitOps singleton that owns the running busbar config and applies it wholesale (POST /api/v1/admin/config/apply). Manage at most ONE of these per gateway. The document is the full JSON config payload busbar boots from ({"config": {...}, "providers": {...}}); applying it bumps config_version. Full documents are live-only and revert to disk plus overlay on reload or restart; persist changes in config.yaml. The gateway must allow mutations with a writable overlay. Destroying this resource is a no-op on the gateway (there is no unapply); it only drops Terraform's tracking.
+A GitOps singleton that owns the running busbar config and applies it wholesale (POST /api/v1/admin/config/apply). Manage at most ONE of these per gateway. The document is the full JSON config payload busbar boots from ({"config": {...}, "providers": {...}}); applying it bumps config_version. Full documents are live-only and revert to disk plus overlay on reload or restart; persist changes in config.yaml. The gateway must allow mutations with a writable overlay. GET /config returns redacted JSON instead of the raw YAML document. Generation-change warnings surface possible out-of-band edits because Terraform cannot diff the live document. Destroying this resource is a no-op on the gateway (there is no unapply); it only drops Terraform's tracking.
 
 ## Example Usage
 
@@ -57,7 +57,7 @@ output "config_version" {
 
 ### Read-Only
 
-- `config_version` (Number) Records the gateway's durable config_generation on both apply and refresh. Apply reads it from the response ETag or GET /config, and uses the readback version on older gateways that omit config_generation.
+- `config_version` (Number) Records the gateway's durable config_generation on both apply and refresh. The generation comes from the config-plane ETag or config_generation in GET /config.
 - `id` (String) Fixed singleton id (always "config").
 
 ## Import

@@ -157,6 +157,19 @@ func TestResponseViewsMatchAdminContract(t *testing.T) {
 	assertNamesInContract(t, "hook view", jsonNames(hookView{}), doc.componentProperties(t, "HookView"))
 	assertNamesInContract(t, "hook transport", jsonNames(hookTransport{}), doc.componentProperties(t, "HookTransportView"))
 	assertNamesInContract(t, "info view", jsonNames(infoResponse{}), doc.componentProperties(t, "InfoView"))
+	var infoSchema struct {
+		Properties map[string]struct {
+			Ref string `json:"$ref"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(doc.Components.Schemas["InfoView"], &infoSchema); err != nil {
+		t.Fatal(err)
+	}
+	cryptoSchema, ok := strings.CutPrefix(infoSchema.Properties["crypto"].Ref, "#/components/schemas/")
+	if !ok {
+		t.Fatal("InfoView.crypto does not reference a component schema")
+	}
+	assertNamesInContract(t, "info crypto", jsonNames(infoResponse{}.Crypto), doc.componentProperties(t, cryptoSchema))
 	assertNamesInContract(t, "config apply view", jsonNames(applyConfigView{}), doc.componentProperties(t, "ConfigApplyView"))
 	assertNamesInContract(t, "effective config view", jsonNames(effectiveConfigView{}), doc.componentProperties(t, "EffectiveConfigView"))
 }
