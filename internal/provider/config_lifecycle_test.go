@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -664,5 +665,72 @@ func TestConfigPartialUpdateClearsSavedETag(t *testing.T) {
 	}
 	if raw, diags := response.Private.GetKey(ctx, configETagState); diags.HasError() || len(raw) != 0 {
 		t.Fatalf("partial update retained an ETag: %s %v", raw, diags)
+	}
+}
+
+func TestConfigAmbiguousAndLostResponsesDirectCorrectRecovery(t *testing.T) {
+	const priorETag = `"dep_1.41"`
+	for _, tc := range []struct {
+		name        string
+		creating    bool
+		dropPost    bool
+		wantSummary string
+		wantStep    string
+		forbidStep  string
+	}{
+		{"update_ambiguous_200", false, false, "Config apply acknowledged but readback could not confirm it", "terraform refresh", "terraform import"},
+		{"create_lost_post", true, true, "Failed to apply config", "terraform import", "terraform refresh"},
+		{"update_lost_post", false, true, "Failed to apply config", "terraform refresh", "terraform import"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			transport := mutationTestTransport(func(req *http.Request) (*http.Response, error) {
+				header := make(http.Header)
+				switch req.Method + " " + req.URL.Path {
+				case "GET " + adminPrefix + "/config":
+					header.Set("ETag", priorETag)
+					return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(strings.NewReader(`{"version":1,"config_generation":41}`))}, nil
+				case "POST " + adminPrefix + "/config/apply":
+					if tc.dropPost {
+						return nil, io.ErrUnexpectedEOF
+					}
+					header.Set("ETag", `"dep_1.41"`)
+					return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+				default:
+					t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+					return &http.Response{StatusCode: http.StatusBadRequest, Header: header, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+				}
+			})
+			r := configResource{managedResource: managedResource{client: newAdminClient("http://gateway.example", "token", &http.Client{Transport: transport})}}
+			plan := configPlan(t, &r)
+			var diagnostics diag.Diagnostics
+			if tc.creating {
+				response := resource.CreateResponse{State: tfsdk.State{Schema: plan.Schema}}
+				initializePrivate(&response.Private)
+				r.Create(ctx, resource.CreateRequest{Plan: plan}, &response)
+				diagnostics = response.Diagnostics
+				if !response.State.Raw.IsNull() {
+					t.Fatal("failed create unexpectedly saved state")
+				}
+			} else {
+				state := tfsdk.State{Schema: plan.Schema}
+				prior := configModel{ID: types.StringValue(configSingletonID), Document: types.StringValue(`{"config":{"previous":true}}`), ConfigVersion: types.Int64Value(41)}
+				if diags := state.Set(ctx, &prior); diags.HasError() {
+					t.Fatal(diags)
+				}
+				response := resource.UpdateResponse{State: state}
+				initializePrivate(&response.Private)
+				if diags := response.Private.SetKey(ctx, configETagState, encodeETag(priorETag)); diags.HasError() {
+					t.Fatal(diags)
+				}
+				r.Update(ctx, resource.UpdateRequest{Plan: plan, State: state, Private: response.Private}, &response)
+				diagnostics = response.Diagnostics
+			}
+			assertDiagnostic(t, diagnostics, tc.wantSummary)
+			detail := diagnostics.Errors()[0].Detail()
+			if !strings.Contains(detail, "GET /api/v1/admin/config") || !strings.Contains(detail, tc.wantStep) || strings.Contains(detail, tc.forbidStep) {
+				t.Fatalf("diagnostic detail = %q, want %q without %q", detail, tc.wantStep, tc.forbidStep)
+			}
+		})
 	}
 }

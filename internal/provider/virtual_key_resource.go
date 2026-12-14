@@ -584,7 +584,9 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 	}
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to read virtual key", err.Error())
-		if recovering && minted == nil && pending.ActionID != "" && missingCredential() {
+		pendingHasCredential := pending.KeyID == id && pending.Token != nil && *pending.Token != "" &&
+			(issue == "" || issuedOfKind(pending.Issued, issue) != nil)
+		if recovering && minted == nil && pending.ActionID != "" && missingCredential() && !pendingHasCredential {
 			if _, _, receiptErr := r.resolveMint(ctx, pending.ActionID); errors.Is(receiptErr, errMintReceiptForbidden) {
 				resp.Diagnostics.AddError("Virtual key receipt permission required", receiptErr.Error())
 			}

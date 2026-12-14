@@ -141,8 +141,12 @@ func (r *configResource) apply(ctx context.Context, document, etag string, creat
 		diags.AddError("Config apply refused by gateway policy", "Operator credentials are controlled by gateway file policy. Change them in config.yaml and reload the gateway configuration.")
 		return types.Int64Null(), "", false
 	}
+	reconcileStep := "run terraform refresh before creating a new plan"
+	if creating {
+		reconcileStep = "import the singleton (terraform import busbar_config.<name> config) if it was applied before creating a new plan"
+	}
 	if httpResp == nil {
-		diags.AddError("Failed to apply config", err.Error())
+		diags.AddError("Failed to apply config", fmt.Sprintf("%s. The gateway may already have applied the configuration before the connection closed. Inspect GET /api/v1/admin/config and %s.", err.Error(), reconcileStep))
 		return types.Int64Null(), "", false
 	}
 	if httpResp.StatusCode != http.StatusOK {
@@ -172,11 +176,7 @@ func (r *configResource) apply(ctx context.Context, document, etag string, creat
 				return types.Int64Value(version), acknowledged, true
 			}
 		}
-		nextStep := "run terraform refresh before creating a new plan"
-		if creating {
-			nextStep = "import the singleton (terraform import busbar_config.<name> config) if it was applied before creating a new plan"
-		}
-		diags.AddError("Config apply acknowledged but readback could not confirm it", fmt.Sprintf("The gateway returned HTTP 200 and may already have applied the configuration. Inspect GET /api/v1/admin/config and %s.", nextStep))
+		diags.AddError("Config apply acknowledged but readback could not confirm it", fmt.Sprintf("The gateway returned HTTP 200 and may already have applied the configuration. Inspect GET /api/v1/admin/config and %s.", reconcileStep))
 		return types.Int64Null(), "", false
 	}
 	if len(view.ReloadToApply) > 0 {
