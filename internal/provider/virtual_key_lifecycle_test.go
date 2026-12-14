@@ -1046,7 +1046,7 @@ func TestKeyDeleteReconcilesIncompleteConflict(t *testing.T) {
 			if diags := state.Set(ctx, &model); diags.HasError() {
 				t.Fatal(diags)
 			}
-			r := virtualKeyResource{client: newAdminClient(server.URL, "token", server.Client())}
+			r := virtualKeyResource{managedResource: managedResource{client: newAdminClient(server.URL, "token", server.Client())}}
 			var response resource.DeleteResponse
 			r.Delete(ctx, resource.DeleteRequest{State: state}, &response)
 			assertDiagnostic(t, response.Diagnostics, "")
