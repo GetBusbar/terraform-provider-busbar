@@ -164,7 +164,24 @@ func TestHookUpdateUnknownSettings(t *testing.T) {
 	}
 }
 
-func TestHookUpdateRecoversTruncatedResponseAndPreservesSettings(t *testing.T) {
+func TestHookUpdateRecoversUnusableResponseAndPreservesSettings(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		contentLength string
+		body          string
+	}{
+		{name: "truncated body", contentLength: "100", body: `{"name":`},
+		{name: "empty body", contentLength: "0"},
+		{name: "incomplete projection", body: `{"name":"observer"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testHookUpdateRecovery(t, tc.contentLength, tc.body)
+		})
+	}
+}
+
+func testHookUpdateRecovery(t *testing.T, contentLength, responseBody string) {
+	t.Helper()
 	const settings = `{"credential":"private"}`
 	version := func(generation int32) string {
 		return fmt.Sprintf(`"dep_0123456789abcdef0123456789abcdef.%d"`, generation)
@@ -203,8 +220,11 @@ func TestHookUpdateRecoversTruncatedResponseAndPreservesSettings(t *testing.T) {
 			current = generation.Add(1)
 			if current == 2 {
 				w.Header().Set("ETag", version(current))
-				w.Header().Set("Content-Length", "100")
-				_, _ = io.WriteString(w, `{"name":`)
+				if contentLength != "" {
+					w.Header().Set("Content-Length", contentLength)
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, responseBody)
 				return
 			}
 		default:

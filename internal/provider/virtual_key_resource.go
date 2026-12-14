@@ -1090,7 +1090,7 @@ func (r *virtualKeyResource) revokeMintedKey(ctx context.Context, id, etag strin
 		if readErr == nil && keyDeleted(view) {
 			return true
 		}
-		if readErr == nil && view != nil && view.Enabled != nil && *view.Enabled && strongETag(view.ETag) {
+		if readErr == nil && !keyDeleted(view) && strongETag(view.ETag) {
 			err = r.deleteKey(cleanup, id, view.ETag)
 		}
 	}

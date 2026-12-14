@@ -57,7 +57,7 @@ output "config_version" {
 
 ### Read-Only
 
-- `config_version` (Number) Records the gateway's durable config_generation on both apply and refresh. The generation comes from the config-plane ETag or config_generation in GET /config.
+- `config_version` (Number) Records the gateway's durable config_generation on both apply and refresh. Proxies must preserve the strong config-plane ETag on GET /api/v1/admin/config, and config_generation in the body must agree with it when present.
 - `id` (String) Fixed singleton id (always "config").
 
 ## Import

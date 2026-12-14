@@ -376,16 +376,16 @@ const disabledKeyView = `{"id":"vk_disabled","name":"key","allowed_pools":[],"gr
 
 func TestKeyCreateDisabled(t *testing.T) {
 	for name, tc := range map[string]struct {
-		incompleteMint  bool
-		patchStatus     int
-		patchBody       string
-		truncated       bool
-		dropped         bool
-		wantReadback    bool
-		staleDelete     bool
-		deleteStatus    int
-		wantStateAbsent bool
-		wantSuccess     bool
+		incompleteMint   bool
+		patchStatus      int
+		patchBody        string
+		truncated        bool
+		dropped          bool
+		wantReadback     bool
+		staleDeleteState string
+		deleteStatus     int
+		wantStateAbsent  bool
+		wantSuccess      bool
 	}{
 		"disable succeeds and retains minted credentials": {
 			patchStatus: http.StatusOK,
@@ -429,12 +429,26 @@ func TestKeyCreateDisabled(t *testing.T) {
 			deleteStatus:    http.StatusNoContent,
 			wantStateAbsent: true,
 		},
-		"version conflict rejects disable": {
-			patchStatus:     http.StatusConflict,
-			patchBody:       `{"error":{"code":"version_conflict"}}`,
-			deleteStatus:    http.StatusNoContent,
-			staleDelete:     true,
-			wantStateAbsent: true,
+		"stale DELETE retries for enabled key": {
+			patchStatus:      http.StatusConflict,
+			patchBody:        `{"error":{"code":"version_conflict"}}`,
+			deleteStatus:     http.StatusNoContent,
+			staleDeleteState: `"state":"active","enabled":true`,
+			wantStateAbsent:  true,
+		},
+		"stale DELETE retries for disabled key": {
+			patchStatus:      http.StatusConflict,
+			patchBody:        `{"error":{"code":"version_conflict"}}`,
+			deleteStatus:     http.StatusNoContent,
+			staleDeleteState: `"state":"active","enabled":false`,
+			wantStateAbsent:  true,
+		},
+		"stale DELETE retries for soft-revoked key": {
+			patchStatus:      http.StatusConflict,
+			patchBody:        `{"error":{"code":"version_conflict"}}`,
+			deleteStatus:     http.StatusNoContent,
+			staleDeleteState: `"state":"revoked","enabled":false`,
+			wantStateAbsent:  true,
 		},
 		"committed disable with no response headers": {
 			dropped:      true,
@@ -505,17 +519,17 @@ func TestKeyCreateDisabled(t *testing.T) {
 						w.WriteHeader(http.StatusServiceUnavailable)
 						return
 					}
-					if !tc.wantReadback && !tc.staleDelete {
+					if !tc.wantReadback && tc.staleDeleteState == "" {
 						t.Error("unexpected readback")
 					}
 					w.Header().Set("ETag", `"key.2"`)
-					if tc.staleDelete {
-						_, _ = io.WriteString(w, strings.Replace(disabledKeyView, `"state":"disabled","enabled":false`, `"state":"active","enabled":true`, 1))
+					if tc.staleDeleteState != "" {
+						_, _ = io.WriteString(w, strings.Replace(disabledKeyView, `"state":"disabled","enabled":false`, tc.staleDeleteState, 1))
 						return
 					}
 					_, _ = io.WriteString(w, disabledKeyView)
 				case http.MethodDelete:
-					if tc.staleDelete {
+					if tc.staleDeleteState != "" {
 						switch r.Header.Get("If-Match") {
 						case `"key.1"`:
 							w.WriteHeader(http.StatusPreconditionFailed)
@@ -549,8 +563,7 @@ func TestKeyCreateDisabled(t *testing.T) {
 				t.Fatal(diagnostics)
 			}
 
-			var r virtualKeyResource
-			r.client = newAdminClient(server.URL, "token", server.Client())
+			r := virtualKeyResource{managedResource: managedResource{client: newAdminClient(server.URL, "token", server.Client())}}
 			response := resource.CreateResponse{State: tfsdk.State{Schema: schemaResp.Schema}}
 			initializePrivate(&response.Private)
 			r.Create(ctx, resource.CreateRequest{Plan: plan}, &response)
@@ -576,7 +589,8 @@ func TestKeyCreateDisabled(t *testing.T) {
 			if !tc.wantSuccess {
 				wantMethods = append(wantMethods, http.MethodDelete+" "+adminPrefix+"/keys/vk_disabled")
 			}
-			if tc.staleDelete {
+			if tc.staleDeleteState != "" {
+				assertDiagnostic(t, response.Diagnostics, "Virtual key revoked after disable failure")
 				wantMethods = append(wantMethods, http.MethodGet+" "+adminPrefix+"/keys/vk_disabled", http.MethodDelete+" "+adminPrefix+"/keys/vk_disabled")
 			}
 			if !reflect.DeepEqual(methods, wantMethods) {
