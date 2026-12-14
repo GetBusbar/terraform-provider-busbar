@@ -381,9 +381,7 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 		applyKeyView(&plan, view, resp.Diagnostics.AddError)
 	} else {
 		plan.ID = types.StringValue(view.ID)
-		if view.Enabled != nil {
-			plan.Enabled = types.BoolPointerValue(view.Enabled)
-		}
+		plan.Enabled = types.BoolPointerValue(view.Enabled)
 		resp.Diagnostics.AddError("Incomplete virtual key create response", mintErr.Error())
 	}
 	plan.Token = optString(view.Token)
@@ -408,10 +406,10 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 	if resp.Private != nil && strongETag(view.ETag) {
 		resp.Diagnostics.Append(resp.Private.SetKey(ctx, keyETagState, encodeETag(view.ETag))...)
 	}
-	if mintErr == nil && disable && (view.Enabled == nil || *view.Enabled) {
+	if disable && (view.Enabled == nil || *view.Enabled) {
 		if resp.Diagnostics.HasError() {
 			if r.revokeMintedKey(ctx, plan.ID.ValueString(), resp.Diagnostics.AddError) {
-				resp.State.RemoveResource(ctx)
+				resp.State.RemoveResource(context.WithoutCancel(ctx))
 			}
 			return
 		}
@@ -424,7 +422,9 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 		}
 		if !ok {
 			if r.revokeMintedKey(ctx, plan.ID.ValueString(), resp.Diagnostics.AddError) {
-				resp.State.RemoveResource(ctx)
+				resp.State.RemoveResource(context.WithoutCancel(ctx))
+			} else {
+				finalizePartialState(&resp.State, &resp.Diagnostics)
 			}
 			return
 		}
@@ -654,17 +654,17 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 			return view, "", nil
 		}
 		readback, err := r.readKey(recovery, view.ID)
-		if err == nil && readback != nil && readback.State != "tombstoned" {
+		if err == nil {
+			if readback == nil || readback.State == "tombstoned" {
+				return nil, "", fmt.Errorf("key %s was minted but is already revoked or missing on the gateway", view.ID)
+			}
 			readback.Token, readback.Issued = view.Token, view.Issued
 			return readback, "", nil
 		}
 		if view.hasKeyMetadata() {
 			return view, "", nil
 		}
-		if err != nil {
-			return view, "", fmt.Errorf("key %s was minted, but metadata readback failed: %w", view.ID, err)
-		}
-		return view, "", fmt.Errorf("key %s was minted, but metadata readback found no live key", view.ID)
+		return view, "", fmt.Errorf("key %s was minted, but metadata readback failed: %w", view.ID, err)
 	}
 	if hasCredential(view) {
 		return finish(view, false)

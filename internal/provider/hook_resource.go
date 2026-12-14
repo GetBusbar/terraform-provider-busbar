@@ -324,12 +324,21 @@ func (r *hookResource) Create(ctx context.Context, req resource.CreateRequest, r
 	}
 	defer r.client.unlockConfigMutation()
 
-	etag, err := r.hookCreateVersion(ctx, body.Name)
+	etag, fromCache, err := r.hookCreateVersion(ctx, body.Name)
 	if err != nil {
 		resp.Diagnostics.AddError("Cannot create hook", err.Error())
 		return
 	}
 	httpResp, postErr := r.client.doIfMatch(ctx, http.MethodPost, hooksPath, body, etag)
+	if fromCache && httpResp.versionConflict() {
+		r.client.invalidateHookNames()
+		etag, _, err = r.hookCreateVersion(ctx, body.Name)
+		if err != nil {
+			resp.Diagnostics.AddError("Cannot create hook", err.Error())
+			return
+		}
+		httpResp, postErr = r.client.doIfMatch(ctx, http.MethodPost, hooksPath, body, etag)
+	}
 	if httpResp == nil {
 		r.client.invalidateHookNames()
 		resp.Diagnostics.AddError("Hook registration could not be confirmed", "The POST response was lost, so ownership cannot be verified without an HTTP 201 acknowledgement. Inspect the gateway and import the hook if this apply created it.")
@@ -425,12 +434,12 @@ func hookIdentityMatches(view hookView, name, module, kind, prompt, user string)
 }
 
 // hookCreateVersion uses a generation-bound snapshot or reads every registry page.
-func (r *hookResource) hookCreateVersion(ctx context.Context, name string) (string, error) {
+func (r *hookResource) hookCreateVersion(ctx context.Context, name string) (string, bool, error) {
 	if version := r.client.hookNamesETag; version != "" {
 		// A stale negative still requires If-Match on POST. Recheck a positive
 		// so an external deletion cannot cause a false duplicate rejection.
 		if _, exists := r.client.hookNames[name]; !exists {
-			return version, nil
+			return version, true, nil
 		}
 		r.client.invalidateHookNames()
 	}
@@ -444,13 +453,13 @@ func (r *hookResource) hookCreateVersion(ctx context.Context, name string) (stri
 		}
 		response, err := r.client.do(ctx, http.MethodGet, endpoint, nil)
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
 		if response.StatusCode == http.StatusForbidden {
-			return "", fmt.Errorf("GET /api/v1/admin/hooks was forbidden; hook creation requires the get_hooks admin verb for the registry preflight")
+			return "", false, fmt.Errorf("GET /api/v1/admin/hooks was forbidden; hook creation requires the get_hooks admin verb for the registry preflight")
 		}
 		if response.StatusCode != http.StatusOK || !strongETag(response.ETag) || (version != "" && version != response.ETag) {
-			return "", fmt.Errorf("could not read the hook registry at a single configuration generation")
+			return "", false, fmt.Errorf("could not read the hook registry at a single configuration generation")
 		}
 		version = response.ETag
 		var page struct {
@@ -460,31 +469,31 @@ func (r *hookResource) hookCreateVersion(ctx context.Context, name string) (stri
 			Next json.RawMessage `json:"next_cursor"`
 		}
 		if err := response.decode(&page); err != nil {
-			return "", err
+			return "", false, err
 		}
 		if page.Items == nil || page.Next == nil {
-			return "", fmt.Errorf("the gateway returned an incomplete hook registry page")
+			return "", false, fmt.Errorf("the gateway returned an incomplete hook registry page")
 		}
 		for _, hook := range page.Items {
 			if hook.Name == "" {
-				return "", fmt.Errorf("the gateway omitted a hook name")
+				return "", false, fmt.Errorf("the gateway omitted a hook name")
 			}
 			names[hook.Name] = struct{}{}
 		}
 		var next *string
 		if err := json.Unmarshal(page.Next, &next); err != nil {
-			return "", fmt.Errorf("the gateway returned an invalid hook registry cursor")
+			return "", false, fmt.Errorf("the gateway returned an invalid hook registry cursor")
 		}
 		if next == nil {
 			r.client.hookNamesETag, r.client.hookNames = version, names
 			if _, exists := names[name]; exists {
-				return "", fmt.Errorf("hook %q already exists; import it before managing it with Terraform", name)
+				return "", false, fmt.Errorf("hook %q already exists; import it before managing it with Terraform", name)
 			}
-			return version, nil
+			return version, false, nil
 		}
 		cursor = *next
 		if cursor == "" || seen[cursor] {
-			return "", fmt.Errorf("the gateway returned an invalid hook registry cursor")
+			return "", false, fmt.Errorf("the gateway returned an invalid hook registry cursor")
 		}
 		seen[cursor] = true
 	}

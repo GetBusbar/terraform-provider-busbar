@@ -72,10 +72,16 @@ func (c *adminClient) unlockConfigMutation() {
 // resolveConfigETag follows only this client's acknowledged mutations.
 // The caller must hold the config mutation lock when accessing the chain.
 func (c *adminClient) resolveConfigETag(etag string) string {
-	for c.configTransitions[etag] != "" {
-		etag = c.configTransitions[etag]
+	current := etag
+	for c.configTransitions[current] != "" {
+		current = c.configTransitions[current]
 	}
-	return etag
+	for etag != current {
+		next := c.configTransitions[etag]
+		c.configTransitions[etag] = current
+		etag = next
+	}
+	return current
 }
 
 func (c *adminClient) recordConfigTransition(before, after string) {
