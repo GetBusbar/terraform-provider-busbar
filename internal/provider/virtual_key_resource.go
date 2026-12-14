@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -583,47 +584,71 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 		return
 	}
 	if err != nil {
-		resp.Diagnostics.AddError("Failed to read virtual key", err.Error())
-		saveRecoveredPending := func(receipt *keyView) {
-			if resp.Private == nil || receipt == nil {
-				return
-			}
-			if receipt.ID != "" && receipt.ID != id {
-				return
-			}
-			if pending.ActionID == "" && strings.HasPrefix(state.ID.ValueString(), pendingMintPrefix) {
-				pending.ActionID = state.ID.ValueString()
-			}
-			pending.KeyID = id
-			if (pending.Token == nil || *pending.Token == "") && receipt.Token != nil && *receipt.Token != "" {
-				pending.Token = receipt.Token
-			}
-			if len(receipt.Issued) > 0 {
-				pending.Issued = receipt.Issued
-			}
-			if saved, marshalErr := json.Marshal(pending); marshalErr == nil {
-				resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, keyPendingMintState, saved)...)
-			}
-		}
-		if minted != nil {
-			saveRecoveredPending(minted)
-			return
-		}
 		pendingIssuedReady := issue == ""
 		if !pendingIssuedReady {
 			if cred := issuedOfKind(pending.Issued, issue); cred != nil && cred.PublicID != "" && cred.Secret != "" {
 				pendingIssuedReady = true
 			}
 		}
+		saveRecoveredPending := func(receipt *keyView) bool {
+			if resp.Private == nil || receipt == nil || (receipt.ID != "" && receipt.ID != id) {
+				return false
+			}
+			changed := false
+			if pending.KeyID != id {
+				pending.KeyID = id
+				changed = true
+			}
+			if (pending.Token == nil || *pending.Token == "") && receipt.Token != nil && *receipt.Token != "" {
+				pending.Token = receipt.Token
+				changed = true
+			}
+			if !pendingIssuedReady && len(receipt.Issued) > 0 && !slices.Equal(pending.Issued, receipt.Issued) {
+				pending.Issued = receipt.Issued
+				changed = true
+			}
+			if !changed {
+				return false
+			}
+			if pending.ActionID == "" && strings.HasPrefix(state.ID.ValueString(), pendingMintPrefix) {
+				pending.ActionID = state.ID.ValueString()
+			}
+			saved, marshalErr := json.Marshal(pending)
+			if marshalErr != nil {
+				return false
+			}
+			diags := resp.Private.SetKey(stateCtx, keyPendingMintState, saved)
+			resp.Diagnostics.Append(diags...)
+			return !diags.HasError()
+		}
+		warnSaved := func() {
+			// Return without an error diagnostic so Terraform Core commits the
+			// updated private state holding the once-only receipt credentials.
+			resp.Diagnostics.AddWarning("Virtual key receipt saved; live refresh pending",
+				fmt.Sprintf("Saved recovered mint credentials for key %s in private state, but live verification failed (%s). Run terraform refresh again once the gateway is reachable to finalize state.", id, err.Error()))
+		}
+		if minted != nil {
+			if saveRecoveredPending(minted) {
+				warnSaved()
+				return
+			}
+			resp.Diagnostics.AddError("Failed to read virtual key", err.Error())
+			return
+		}
 		pendingHasCredential := pending.KeyID == id && pending.Token != nil && *pending.Token != "" && pendingIssuedReady
 		if recovering && pending.ActionID != "" && missingCredential() && !pendingHasCredential {
 			receipt, _, receiptErr := r.resolveMint(ctx, pending.ActionID)
-			if receiptErr == nil && receipt != nil {
-				saveRecoveredPending(receipt)
-			} else if errors.Is(receiptErr, errMintReceiptForbidden) {
+			if receiptErr == nil && receipt != nil && saveRecoveredPending(receipt) {
+				warnSaved()
+				return
+			}
+			resp.Diagnostics.AddError("Failed to read virtual key", err.Error())
+			if errors.Is(receiptErr, errMintReceiptForbidden) {
 				resp.Diagnostics.AddError("Virtual key receipt permission required", receiptErr.Error())
 			}
+			return
 		}
+		resp.Diagnostics.AddError("Failed to read virtual key", err.Error())
 		return
 	}
 	if view.State == "revoked" {
