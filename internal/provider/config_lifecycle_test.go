@@ -471,7 +471,7 @@ func TestConfigCreateRequiresStrongPreflightETag(t *testing.T) {
 				header.Set("ETag", tc.etag)
 				return &http.Response{StatusCode: tc.status, Header: header, Body: io.NopCloser(strings.NewReader("{}"))}, nil
 			})
-			r := configResource{client: newAdminClient("http://gateway.example", "token", &http.Client{Transport: transport})}
+			r := configResource{managedResource: managedResource{client: newAdminClient("http://gateway.example", "token", &http.Client{Transport: transport})}}
 			plan := configPlan(t, &r)
 			response := resource.CreateResponse{State: tfsdk.State{Schema: plan.Schema}}
 			r.Create(ctx, resource.CreateRequest{Plan: plan}, &response)
@@ -506,7 +506,7 @@ func TestConfigPartialUpdateClearsSavedETag(t *testing.T) {
 		}
 		return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})
-	r := configResource{client: newAdminClient("http://gateway.example", "token", &http.Client{Transport: transport})}
+	r := configResource{managedResource: managedResource{client: newAdminClient("http://gateway.example", "token", &http.Client{Transport: transport})}}
 	plan := configPlan(t, &r)
 	state := tfsdk.State{Schema: plan.Schema}
 	prior := configModel{

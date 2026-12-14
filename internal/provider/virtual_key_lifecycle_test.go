@@ -1249,7 +1249,8 @@ func TestKeyMintRetriesCredentialRecoveryOnRefresh(t *testing.T) {
 				}
 				return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(strings.NewReader(body))}, nil
 			})
-			r := virtualKeyResource{client: newAdminClient("http://gateway.example", "token", &http.Client{Transport: transport})}
+			r := virtualKeyResource{}
+			r.client = newAdminClient("http://gateway.example", "token", &http.Client{Transport: transport})
 			keySchema := keySchema(t).Schema
 			plan := tfsdk.Plan{Schema: keySchema}
 			model := unknownKeyPlan()

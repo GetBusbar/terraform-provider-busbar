@@ -469,7 +469,8 @@ func TestHookGlobalConfiguredValueSurvivesEffectiveReadback(t *testing.T) {
 				}
 				return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(strings.NewReader(body))}, nil
 			})
-			r := hookResource{client: newAdminClient("http://gateway.example", "token", &http.Client{Transport: transport})}
+			r := hookResource{}
+			r.client = newAdminClient("http://gateway.example", "token", &http.Client{Transport: transport})
 			state := observerState(t, &r)
 			var model hookModel
 			if diags := state.Get(ctx, &model); diags.HasError() {
