@@ -102,7 +102,7 @@ func (r *configResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 			},
 			"config_version": schema.Int64Attribute{
 				Computed:    true,
-				Description: "Records the gateway's durable config_generation on both apply and refresh. The generation comes from the config-plane ETag or config_generation in GET /config.",
+				Description: "Records the gateway's durable config_generation on both apply and refresh. Proxies must preserve the strong config-plane ETag on GET /api/v1/admin/config, and config_generation in the body must agree with it when present.",
 			},
 		},
 	}

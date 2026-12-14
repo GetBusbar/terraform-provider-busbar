@@ -745,7 +745,29 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 		resp.Diagnostics.AddError("Hook changed since planning", "Refresh and create a new plan before updating this hook.")
 		return
 	}
+	if err == nil && httpResp.StatusCode != http.StatusOK {
+		r.client.invalidateHookNames()
+		resp.Diagnostics.AddError(
+			"busbar rejected the hook update",
+			fmt.Sprintf("PUT /api/v1/admin/hooks/%s returned %d: %s", plan.Name.ValueString(), httpResp.StatusCode, httpResp.errorMessage()),
+		)
+		return
+	}
+
 	var view hookView
+	errorSummary := "Failed to update hook"
+	if err == nil {
+		if err = httpResp.decode(&view); err != nil {
+			errorSummary = "Failed to decode hook update response"
+		} else if err = view.validate(); err != nil {
+			errorSummary = "Incomplete hook response"
+		} else if view.Name != plan.Name.ValueString() {
+			r.client.invalidateHookNames()
+			resp.Diagnostics.AddError("Mismatched hook response", "The gateway must return the requested hook name.")
+			return
+		}
+	}
+
 	stateCtx := ctx
 	if err != nil {
 		var recovered bool
@@ -760,35 +782,12 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 		}
 		if !recovered {
 			r.client.invalidateHookNames()
-			resp.Diagnostics.AddError("Failed to update hook", err.Error())
-			return
-		}
-	} else if httpResp.StatusCode != http.StatusOK {
-		r.client.invalidateHookNames()
-		resp.Diagnostics.AddError(
-			"busbar rejected the hook update",
-			fmt.Sprintf("PUT /api/v1/admin/hooks/%s returned %d: %s", plan.Name.ValueString(), httpResp.StatusCode, httpResp.errorMessage()),
-		)
-		return
-	} else {
-		r.client.advanceHookNames(current.ETag, httpResp.ETag, plan.Name.ValueString())
-		if err := httpResp.decode(&view); err != nil {
-			resp.Diagnostics.AddError("Failed to decode hook update response", err.Error())
-			return
-		}
-		if err := view.validate(); err != nil {
-			resp.Diagnostics.AddError("Incomplete hook response", err.Error())
-			return
-		}
-		if view.Name != plan.Name.ValueString() {
-			resp.Diagnostics.AddError("Mismatched hook response", "The gateway must return the requested hook name.")
+			resp.Diagnostics.AddError(errorSummary, err.Error())
 			return
 		}
 	}
 
-	if err != nil {
-		r.client.advanceHookNames(current.ETag, httpResp.ETag, plan.Name.ValueString())
-	}
+	r.client.advanceHookNames(current.ETag, httpResp.ETag, plan.Name.ValueString())
 	applyHookView(&plan, &view)
 	resp.Diagnostics.Append(resp.State.Set(stateCtx, &plan)...)
 	if resp.Private != nil {
