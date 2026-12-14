@@ -240,7 +240,7 @@ func (r *virtualKeyResource) Schema(_ context.Context, _ resource.SchemaRequest,
 			"expires_in": schema.StringAttribute{
 				Optional: true,
 				Description: "Token lifetime as a duration (7d, 24h, 30m, 3600s). Conflicts with expires_at. Unset with " +
-					"expires_at unset uses the gateway's default lifetime. Mint-only and omitted by GET /v1/keys/{id}. " +
+					"expires_at unset uses the gateway's default lifetime. Mint-only and omitted by GET /api/v1/admin/keys/{id}. " +
 					"Omit after terraform import to adopt the key in place, or set it to replace and mint a new key.",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),
@@ -258,7 +258,7 @@ func (r *virtualKeyResource) Schema(_ context.Context, _ resource.SchemaRequest,
 			"issue": schema.StringAttribute{
 				Optional: true,
 				Description: "Also mint an issued credential of this kind beside the token: the kind an admitted auth plugin " +
-					"declares (sigv4 for AWS-style SigV4 credentials). Mint-only and omitted by GET /v1/keys/{id}. " +
+					"declares (sigv4 for AWS-style SigV4 credentials). Mint-only and omitted by GET /api/v1/admin/keys/{id}. " +
 					"Omit after terraform import to adopt the key in place, or set it to replace and mint a new key.",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),
@@ -980,7 +980,7 @@ func (r *virtualKeyResource) patch(ctx context.Context, id, etag string, body up
 		addError("Failed to update virtual key", err.Error())
 		return nil, false
 	}
-	if response.mutationApplied("key.patch", id) {
+	if response.mutationApplied("key.patch", id) || response.unstructuredConflict() {
 		return reconcile()
 	}
 	if response.StatusCode != http.StatusOK {
@@ -1044,15 +1044,27 @@ func (r *virtualKeyResource) revokeMintedKey(ctx context.Context, id string, add
 
 func (r *virtualKeyResource) deleteKey(ctx context.Context, id string) error {
 	response, err := r.client.do(ctx, http.MethodDelete, virtualKeyPath(id), nil)
-	if err != nil {
-		return err
-	}
-	if response.mutationApplied("key.delete", id) {
-		view, err := r.readKey(ctx, id)
+	reconcile := func() error {
+		recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		view, err := r.readKey(recovery, id)
 		if err == nil && keyAbsent(view) {
 			return nil
 		}
-		return fmt.Errorf("virtual key delete applied but absence could not be confirmed")
+		return fmt.Errorf("virtual key delete outcome could not be confirmed")
+	}
+	if err != nil {
+		if response == nil {
+			return reconcile()
+		}
+		switch response.StatusCode {
+		case http.StatusOK, http.StatusNoContent, http.StatusNotFound, http.StatusConflict:
+			return reconcile()
+		}
+		return err
+	}
+	if response.mutationApplied("key.delete", id) || response.unstructuredConflict() {
+		return reconcile()
 	}
 	if response.StatusCode != http.StatusNoContent && response.StatusCode != http.StatusNotFound {
 		return fmt.Errorf("DELETE /api/v1/admin/keys/%s returned %d: %s", id, response.StatusCode, response.errorMessage())
@@ -1072,7 +1084,7 @@ func (r *virtualKeyResource) Delete(ctx context.Context, req resource.DeleteRequ
 		minted, _, err := r.resolveMint(ctx, action)
 		if errors.Is(err, errMintReceiptNotFound) {
 			resp.Diagnostics.AddError("Pending virtual key mint receipt not found",
-				fmt.Sprintf("The gateway has no receipt for operation %s, so the mint outcome is unknown. Inspect live keys on the Busbar gateway (GET /v1/keys) to determine whether the mint committed. Revoke the minted key or adopt it with terraform import if found. Once you confirm the key is absent, run terraform state rm <resource address> to remove the pending placeholder.", action))
+				fmt.Sprintf("The gateway has no receipt for operation %s, so the mint outcome is unknown. Inspect live keys on the Busbar gateway (GET /api/v1/admin/keys) to determine whether the mint committed. Revoke the minted key or adopt it with terraform import if found. Once you confirm the key is absent, run terraform state rm <resource address> to remove the pending placeholder.", action))
 			return
 		}
 		if err != nil {

@@ -130,17 +130,21 @@ func (c *adminClient) advanceHookNames(before, after, name string) bool {
 }
 
 func nextConfigGeneration(before, after string) bool {
-	parse := func(etag string) (string, uint64, bool) {
-		if !strongETag(etag) {
-			return "", 0, false
-		}
-		deployment, generation, found := strings.Cut(etag[1:len(etag)-1], ".")
-		n, err := strconv.ParseUint(generation, 10, 64)
-		return deployment, n, found && strings.HasPrefix(deployment, "dep_") && err == nil
-	}
-	oldDeployment, oldGeneration, oldOK := parse(before)
-	newDeployment, newGeneration, newOK := parse(after)
+	oldDeployment, oldGeneration, oldOK := parseConfigETag(before)
+	newDeployment, newGeneration, newOK := parseConfigETag(after)
 	return oldOK && newOK && oldDeployment == newDeployment && newGeneration > oldGeneration && newGeneration-oldGeneration == 1
+}
+
+func parseConfigETag(etag string) (string, uint64, bool) {
+	if !strongETag(etag) {
+		return "", 0, false
+	}
+	deployment, value, found := strings.Cut(etag[1:len(etag)-1], ".")
+	generation, err := strconv.ParseUint(value, 10, 64)
+	if !found || !strings.HasPrefix(deployment, "dep_") || err != nil {
+		return "", 0, false
+	}
+	return deployment, generation, true
 }
 
 func validETag(etag string) string {
@@ -251,17 +255,25 @@ func (r *adminResponse) decode(v any) error {
 	return nil
 }
 
+func (r *adminResponse) errorCode() string {
+	var e adminError
+	if json.Unmarshal(r.Body, &e) != nil {
+		return ""
+	}
+	return e.Error.Code
+}
+
 // errorMessage exposes only recognized error codes, never untrusted response text.
 func (r *adminResponse) errorMessage() string {
-	// Error bodies can echo config documents and credentials. Only expose stable codes.
-	var e adminError
-	if json.Unmarshal(r.Body, &e) == nil {
-		switch e.Error.Code {
-		case "not_found", "unauthorized", "method_not_allowed", "forbidden", "invalid_request", "version_conflict", "conflict", "rate_limited", "internal", "unpriced_class", "unavailable", "request_too_large", "idempotency_mismatch", "mutation_applied", "action_in_flight":
-			return e.Error.Code
-		}
+	switch code := r.errorCode(); code {
+	case "not_found", "unauthorized", "method_not_allowed", "forbidden", "invalid_request", "version_conflict", "conflict", "rate_limited", "internal", "unpriced_class", "unavailable", "request_too_large", "idempotency_mismatch", "mutation_applied", "action_in_flight":
+		return code
 	}
 	return "admin request failed (response body omitted)"
+}
+
+func (r *adminResponse) unstructuredConflict() bool {
+	return r.StatusCode == http.StatusConflict && strings.TrimSpace(r.errorCode()) == ""
 }
 
 func (r *adminResponse) versionConflict() bool {

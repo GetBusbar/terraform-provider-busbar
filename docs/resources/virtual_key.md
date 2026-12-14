@@ -41,9 +41,9 @@ output "app_key_token" {
 - `allowed_pools` (List of String) Pools this key may target: a list names those pools, ["*"] is every pool, and an omitted or empty list reaches none (deny by default). Immutable; changing it replaces the key.
 - `enabled` (Boolean) Whether the key resolves. New keys default to true. Omitting enabled on an existing key preserves its current value. Set enabled = true to re-enable a disabled key. Changed in place.
 - `expires_at` (Number) Token expiry in Unix seconds. Set it for an absolute expiry, or read the expiry the gateway chose. Immutable; changing it replaces the key.
-- `expires_in` (String) Token lifetime as a duration (7d, 24h, 30m, 3600s). Conflicts with expires_at. Unset with expires_at unset uses the gateway's default lifetime. Mint-only and omitted by GET /v1/keys/{id}. Omit after terraform import to adopt the key in place, or set it to replace and mint a new key.
+- `expires_in` (String) Token lifetime as a duration (7d, 24h, 30m, 3600s). Conflicts with expires_at. Unset with expires_at unset uses the gateway's default lifetime. Mint-only and omitted by GET /api/v1/admin/keys/{id}. Omit after terraform import to adopt the key in place, or set it to replace and mint a new key.
 - `group` (String) The existing gateway group this key binds to; its budgets and rate limits apply to the key. Unset means no group (authenticated, unlimited). Changed in place.
-- `issue` (String) Also mint an issued credential of this kind beside the token: the kind an admitted auth plugin declares (sigv4 for AWS-style SigV4 credentials). Mint-only and omitted by GET /v1/keys/{id}. Omit after terraform import to adopt the key in place, or set it to replace and mint a new key.
+- `issue` (String) Also mint an issued credential of this kind beside the token: the kind an admitted auth plugin declares (sigv4 for AWS-style SigV4 credentials). Mint-only and omitted by GET /api/v1/admin/keys/{id}. Omit after terraform import to adopt the key in place, or set it to replace and mint a new key.
 - `labels` (Map of String) Mint-time labels echoed onto the key's metric series. Immutable; changing them replaces the key.
 
 ### Read-Only

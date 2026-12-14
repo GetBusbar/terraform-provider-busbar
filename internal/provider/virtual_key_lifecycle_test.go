@@ -333,6 +333,7 @@ func TestKeyCreateDisabled(t *testing.T) {
 		patchBody       string
 		truncated       bool
 		dropped         bool
+		wantReadback    bool
 		deleteStatus    int
 		wantStateAbsent bool
 		wantSuccess     bool
@@ -343,20 +344,46 @@ func TestKeyCreateDisabled(t *testing.T) {
 			wantSuccess: true,
 		},
 		"committed disable with truncated body": {
-			patchStatus: http.StatusOK,
-			patchBody:   `{"id":`,
-			truncated:   true,
-			wantSuccess: true,
+			patchStatus:  http.StatusOK,
+			patchBody:    `{"id":`,
+			truncated:    true,
+			wantReadback: true,
+			wantSuccess:  true,
 		},
 		"committed disable with truncated conflict receipt": {
-			patchStatus: http.StatusConflict,
-			patchBody:   `{"error":`,
-			truncated:   true,
-			wantSuccess: true,
+			patchStatus:  http.StatusConflict,
+			patchBody:    `{"error":`,
+			truncated:    true,
+			wantReadback: true,
+			wantSuccess:  true,
+		},
+		"committed disable with empty conflict body": {
+			patchStatus:  http.StatusConflict,
+			wantReadback: true,
+			wantSuccess:  true,
+		},
+		"committed disable with malformed conflict body": {
+			patchStatus:  http.StatusConflict,
+			patchBody:    `{"error":`,
+			wantReadback: true,
+			wantSuccess:  true,
+		},
+		"structured conflict rejects disable": {
+			patchStatus:     http.StatusConflict,
+			patchBody:       `{"error":{"code":"already_exists"}}`,
+			deleteStatus:    http.StatusNoContent,
+			wantStateAbsent: true,
+		},
+		"version conflict rejects disable": {
+			patchStatus:     http.StatusConflict,
+			patchBody:       `{"error":{"code":"version_conflict"}}`,
+			deleteStatus:    http.StatusNoContent,
+			wantStateAbsent: true,
 		},
 		"committed disable with no response headers": {
-			dropped:     true,
-			wantSuccess: true,
+			dropped:      true,
+			wantReadback: true,
+			wantSuccess:  true,
 		},
 		"patch rejected and delete succeeds": {
 			patchStatus:     http.StatusInternalServerError,
@@ -388,7 +415,6 @@ func TestKeyCreateDisabled(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			var methods []string
-			var disabled atomic.Bool
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				methods = append(methods, r.Method+" "+r.URL.Path)
 				switch r.Method {
@@ -403,7 +429,6 @@ func TestKeyCreateDisabled(t *testing.T) {
 				case http.MethodPatch:
 					assertJSONBody(t, r, `{"enabled":false}`)
 					if tc.dropped {
-						disabled.Store(true)
 						conn, _, err := w.(http.Hijacker).Hijack()
 						if err != nil {
 							t.Error(err)
@@ -414,6 +439,8 @@ func TestKeyCreateDisabled(t *testing.T) {
 					}
 					if tc.truncated {
 						w.Header().Set("Content-Length", strconv.Itoa(len(disabledKeyView)))
+					} else if tc.patchBody == "" {
+						w.Header().Set("Content-Length", "0")
 					}
 					w.WriteHeader(tc.patchStatus)
 					_, _ = io.WriteString(w, tc.patchBody)
@@ -422,7 +449,7 @@ func TestKeyCreateDisabled(t *testing.T) {
 						w.WriteHeader(http.StatusServiceUnavailable)
 						return
 					}
-					if !tc.truncated && !disabled.Load() {
+					if !tc.wantReadback {
 						t.Error("unexpected readback")
 					}
 					w.Header().Set("ETag", `"key.2"`)
@@ -468,7 +495,7 @@ func TestKeyCreateDisabled(t *testing.T) {
 			} else {
 				wantMethods = append(wantMethods, http.MethodPatch+" "+adminPrefix+"/keys/vk_disabled")
 			}
-			if tc.truncated || tc.dropped {
+			if tc.wantReadback {
 				wantMethods = append(wantMethods, http.MethodGet+" "+adminPrefix+"/keys/vk_disabled")
 				if raw, diags := response.Private.GetKey(ctx, keyETagState); diags.HasError() || string(raw) != string(encodeETag(`"key.2"`)) {
 					t.Fatal("disable readback did not save its ETag")
@@ -969,7 +996,7 @@ func TestKeyMintReconcilesPersistedPendingAction(t *testing.T) {
 					t.Fatal("delete discarded unresolved mint state")
 				}
 				detail := deleted.Diagnostics.Errors()[0].Detail()
-				for _, guidance := range []string{action.Load().(string), "GET /v1/keys", "terraform import", "terraform state rm"} {
+				for _, guidance := range []string{action.Load().(string), "GET /api/v1/admin/keys", "terraform import", "terraform state rm"} {
 					if !strings.Contains(detail, guidance) {
 						t.Fatalf("missing recovery guidance %q in %q", guidance, detail)
 					}
@@ -980,6 +1007,51 @@ func TestKeyMintReconcilesPersistedPendingAction(t *testing.T) {
 			}
 			if posts.Load() != 2 || deletes.Load() != tc.wantDelete || lookups.Load() != wantLookups {
 				t.Fatalf("POSTs = %d, DELETEs = %d, operation lookups = %d", posts.Load(), deletes.Load(), lookups.Load())
+			}
+		})
+	}
+}
+
+func TestKeyDeleteReconcilesIncompleteConflict(t *testing.T) {
+	for _, tc := range []struct {
+		name, length, body string
+	}{
+		{"truncated conflict body", "100", `{"error":`},
+		{"empty conflict body", "0", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const id = "vk_deleted"
+			var methods []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.URL.Path != adminPrefix+"/keys/"+id {
+					t.Errorf("unexpected path %s", req.URL.Path)
+				}
+				methods = append(methods, req.Method)
+				switch req.Method {
+				case http.MethodDelete:
+					w.Header().Set("Content-Length", tc.length)
+					w.WriteHeader(http.StatusConflict)
+					_, _ = io.WriteString(w, tc.body)
+				case http.MethodGet:
+					w.WriteHeader(http.StatusNotFound)
+				default:
+					t.Errorf("unexpected method %s", req.Method)
+				}
+			}))
+			defer server.Close()
+
+			ctx := context.Background()
+			model := nullKeyModel(id)
+			state := tfsdk.State{Schema: keySchema(t).Schema}
+			if diags := state.Set(ctx, &model); diags.HasError() {
+				t.Fatal(diags)
+			}
+			r := virtualKeyResource{managedResource: managedResource{client: newAdminClient(server.URL, "token", server.Client())}}
+			var response resource.DeleteResponse
+			r.Delete(ctx, resource.DeleteRequest{State: state}, &response)
+			assertDiagnostic(t, response.Diagnostics, "")
+			if want := []string{http.MethodDelete, http.MethodGet}; !reflect.DeepEqual(methods, want) {
+				t.Fatalf("requests = %v, want %v", methods, want)
 			}
 		})
 	}

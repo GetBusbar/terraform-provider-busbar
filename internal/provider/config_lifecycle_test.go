@@ -398,26 +398,32 @@ func TestConfigReadPrefersConfigGenerationOverSchemaVersion(t *testing.T) {
 	}
 }
 
-func TestConfigReadWarnsOnOutOfBandGenerationAdvance(t *testing.T) {
-	const priorETag = `"dep_1.5"`
+func TestConfigReadWarnsOnOutOfBandChange(t *testing.T) {
+	const priorETag = `"dep_1.42"`
+	const generationWarning = "Gateway config generation changed outside busbar_config"
+	const deploymentWarning = "Gateway deployment changed outside busbar_config"
 	for _, tc := range []struct {
 		name         string
 		prior        types.Int64
 		applied      string
+		deployment   string
 		live         int64
 		hookAdvanced bool
-		wantWarning  bool
+		wantWarning  string
 	}{
-		{"out of band", types.Int64Value(5), "5", 6, false, true},
-		{"unchanged", types.Int64Value(5), "5", 5, false, false},
-		{"known hook write", types.Int64Value(5), "5", 6, true, false},
-		{"external write after hook", types.Int64Value(5), "5", 7, true, true},
-		{"existing state without private baseline", types.Int64Value(5), "", 6, false, true},
-		{"first refresh after import", types.Int64Null(), "", 6, false, false},
+		{"out of band", types.Int64Value(42), "42", "dep_1", 43, false, generationWarning},
+		{"unchanged", types.Int64Value(42), "42", "dep_1", 42, false, ""},
+		{"known hook write", types.Int64Value(42), "42", "dep_1", 43, true, ""},
+		{"external write after hook", types.Int64Value(42), "42", "dep_1", 44, true, generationWarning},
+		{"existing state without private baseline", types.Int64Value(42), "", "dep_1", 43, false, generationWarning},
+		{"first refresh after import", types.Int64Null(), "", "dep_1", 43, false, ""},
+		{"new deployment with lower generation", types.Int64Value(42), "42", "dep_2", 1, false, deploymentWarning},
+		{"new deployment with equal generation", types.Int64Value(42), "42", "dep_2", 42, false, deploymentWarning},
+		{"same deployment with lower generation", types.Int64Value(42), "42", "dep_1", 1, false, generationWarning},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			liveETag := fmt.Sprintf(`"dep_1.%d"`, tc.live)
+			liveETag := fmt.Sprintf(`"%s.%d"`, tc.deployment, tc.live)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				if req.Method != http.MethodGet || req.URL.Path != adminPrefix+"/config" {
 					t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
@@ -430,7 +436,7 @@ func TestConfigReadWarnsOnOutOfBandGenerationAdvance(t *testing.T) {
 			var r configResource
 			r.client = newAdminClient(server.URL, "token", server.Client())
 			if tc.hookAdvanced {
-				r.client.recordHookTransition(priorETag, `"dep_1.6"`, "observer")
+				r.client.recordHookTransition(priorETag, `"dep_1.43"`, "observer")
 			}
 
 			model := configModel{ID: types.StringValue(configSingletonID), Document: types.StringValue(`{"config":{}}`), ConfigVersion: tc.prior}
@@ -451,12 +457,16 @@ func TestConfigReadWarnsOnOutOfBandGenerationAdvance(t *testing.T) {
 			r.Read(ctx, resource.ReadRequest{State: state, Private: response.Private}, &response)
 			assertDiagnostic(t, response.Diagnostics, "")
 			warnings := response.Diagnostics.Warnings()
-			if tc.wantWarning {
-				if len(warnings) != 1 || warnings[0].Summary() != "Gateway config generation changed outside busbar_config" {
-					t.Fatalf("expected generation warning, got %v", warnings)
+			if tc.wantWarning != "" {
+				if len(warnings) != 1 || warnings[0].Summary() != tc.wantWarning {
+					t.Fatalf("expected warning %q, got %v", tc.wantWarning, warnings)
 				}
 				detail := warnings[0].Detail()
-				for _, part := range []string{fmt.Sprintf("from 5 to %d", tc.live), "redacted JSON", "busbar_hook"} {
+				parts := []string{fmt.Sprintf("from 42 to %d", tc.live), "redacted JSON", "busbar_hook"}
+				if tc.wantWarning == deploymentWarning {
+					parts = []string{"dep_1 (generation 42)", fmt.Sprintf("dep_2 (generation %d)", tc.live), "Terraform document"}
+				}
+				for _, part := range parts {
 					if !strings.Contains(detail, part) {
 						t.Fatalf("missing warning detail %q in %q", part, detail)
 					}

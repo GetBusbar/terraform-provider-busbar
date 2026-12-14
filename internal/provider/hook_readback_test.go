@@ -119,6 +119,30 @@ func TestHookReadbackDetectsSettingKeysAndKeepsExactTimeout(t *testing.T) {
 	}
 }
 
+func TestHookReadClearsModuleWithoutPluginTransport(t *testing.T) {
+	ctx := context.Background()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodGet || req.URL.Path != adminPrefix+"/hooks/observer" {
+			t.Errorf("unexpected request: %s %s", req.Method, req.URL.Path)
+		}
+		_, _ = io.WriteString(w, strings.Replace(observerView, `"kind":"plugin","target":"observer"`, `"kind":"none","target":null`, 1))
+	}))
+	defer server.Close()
+
+	r := hookResource{managedResource: managedResource{client: newAdminClient(server.URL, "token", server.Client())}}
+	state := observerState(t, &r)
+	response := resource.ReadResponse{State: state}
+	r.Read(ctx, resource.ReadRequest{State: state}, &response)
+	assertDiagnostic(t, response.Diagnostics, "")
+	var result hookModel
+	if diags := response.State.Get(ctx, &result); diags.HasError() {
+		t.Fatal(diags)
+	}
+	if !result.Module.IsNull() {
+		t.Fatalf("module = %s, want null", result.Module)
+	}
+}
+
 func TestHookReadRequiresCompleteProjection(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
