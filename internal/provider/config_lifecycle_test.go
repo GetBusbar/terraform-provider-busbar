@@ -95,11 +95,11 @@ func TestConfigCreateReconcilesAcknowledgedApply(t *testing.T) {
 		readStatus int
 		wantError  string
 	}{
-		{"malformed", false, hookGeneration8, hookGeneration8, http.StatusOK, ""},
-		{"truncated", true, hookGeneration8, hookGeneration8, http.StatusOK, ""},
-		{"failed_readback", true, hookGeneration8, "", http.StatusServiceUnavailable, "Config apply acknowledged but readback could not confirm it"},
-		{"different_generation", false, hookGeneration8, hookGeneration9, http.StatusOK, "Config apply acknowledged but readback could not confirm it"},
-		{"no_acknowledged_etag", false, "", hookGeneration8, http.StatusOK, "Config apply acknowledged but readback could not confirm it"},
+		{"malformed", false, `"dep_1.42"`, `"dep_1.42"`, http.StatusOK, ""},
+		{"truncated", true, `"dep_1.42"`, `"dep_1.42"`, http.StatusOK, ""},
+		{"failed_readback", true, `"dep_1.42"`, "", http.StatusServiceUnavailable, "Config apply acknowledged but readback could not confirm it"},
+		{"different_generation", false, `"dep_1.41"`, `"dep_1.42"`, http.StatusOK, "Config apply acknowledged but readback could not confirm it"},
+		{"no_acknowledged_etag", false, "", `"dep_1.42"`, http.StatusOK, "Config apply acknowledged but readback could not confirm it"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var posts, reads atomic.Int32
@@ -172,6 +172,11 @@ func TestConfigApplyRejectsGenerationOutsideTerraformRange(t *testing.T) {
 					w.WriteHeader(http.StatusBadRequest)
 					return
 				}
+				if value != "-1" {
+					w.Header().Set("ETag", `"dep_1.`+value+`"`)
+					_, _ = io.WriteString(w, `{"applied":true,"config_version":3}`)
+					return
+				}
 				_, _ = io.WriteString(w, `{"applied":true,"config_version":`+value+`}`)
 			}))
 			defer server.Close()
@@ -189,6 +194,57 @@ func TestConfigApplyRejectsGenerationOutsideTerraformRange(t *testing.T) {
 			assertDiagnostic(t, response.Diagnostics, want)
 			if !response.State.Raw.IsNull() {
 				t.Fatal("invalid apply generation entered Terraform state")
+			}
+		})
+	}
+}
+
+func TestConfigApplyGenerationFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name, etag, readBody string
+		readStatus           int
+		want                 int64
+	}{
+		{"missing ETag", "", `{"version":1,"config_generation":42}`, http.StatusOK, 42},
+		{"weak ETag", `W/"dep_1.99"`, `{"version":1,"config_generation":42}`, http.StatusOK, 42},
+		{"opaque ETag", `"dep_1.legacy"`, `{"version":1,"config_generation":42}`, http.StatusOK, 42},
+		{"legacy GET", "", `{"version":1}`, http.StatusOK, 3},
+		{"unavailable GET", "", `{}`, http.StatusServiceUnavailable, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var posts, reads atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				switch req.Method + " " + req.URL.Path {
+				case "POST " + adminPrefix + "/config/apply":
+					posts.Add(1)
+					if tc.etag != "" {
+						w.Header().Set("ETag", tc.etag)
+					}
+					_, _ = io.WriteString(w, `{"applied":true,"config_version":3}`)
+				case "GET " + adminPrefix + "/config":
+					reads.Add(1)
+					w.WriteHeader(tc.readStatus)
+					_, _ = io.WriteString(w, tc.readBody)
+				default:
+					t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer server.Close()
+
+			var r configResource
+			r.client = newAdminClient(server.URL, "token", server.Client())
+			ctx := context.Background()
+			plan := configPlan(t, &r)
+			response := resource.CreateResponse{State: tfsdk.State{Schema: plan.Schema}}
+			r.Create(ctx, resource.CreateRequest{Plan: plan}, &response)
+			assertDiagnostic(t, response.Diagnostics, "")
+			var model configModel
+			if diags := response.State.Get(ctx, &model); diags.HasError() || !model.ConfigVersion.Equal(types.Int64Value(tc.want)) {
+				t.Fatalf("config_version = %s, want %d: %v", model.ConfigVersion, tc.want, diags)
+			}
+			if posts.Load() != 1 || reads.Load() != 1 {
+				t.Fatalf("got %d applies and %d readbacks", posts.Load(), reads.Load())
 			}
 		})
 	}
@@ -249,6 +305,7 @@ func TestConfigReadPrefersConfigGenerationOverSchemaVersion(t *testing.T) {
 }
 
 func TestConfigApplyThenRefreshPreservesGeneration(t *testing.T) {
+	const appliedETag = `"dep_1.42"`
 	for _, operation := range []string{"create", "update"} {
 		t.Run(operation, func(t *testing.T) {
 			var posts, reads atomic.Int32
@@ -256,14 +313,14 @@ func TestConfigApplyThenRefreshPreservesGeneration(t *testing.T) {
 				switch req.Method + " " + req.URL.Path {
 				case "POST " + adminPrefix + "/config/apply":
 					posts.Add(1)
-					w.Header().Set("ETag", hookGeneration8)
-					_, _ = io.WriteString(w, `{"applied":true,"config_version":42}`)
+					w.Header().Set("ETag", appliedETag)
+					_, _ = io.WriteString(w, `{"applied":true,"config_version":3}`)
 				case "GET " + adminPrefix + "/config":
 					reads.Add(1)
 					if posts.Load() != 1 {
 						t.Error("refresh ran before the apply")
 					}
-					w.Header().Set("ETag", hookGeneration8)
+					w.Header().Set("ETag", appliedETag)
 					_, _ = io.WriteString(w, `{"version":1,"config_generation":42}`)
 				default:
 					t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
@@ -290,7 +347,7 @@ func TestConfigApplyThenRefreshPreservesGeneration(t *testing.T) {
 				}); diags.HasError() {
 					t.Fatal(diags)
 				}
-				if diags := created.Private.SetKey(ctx, configETagState, encodeETag(hookGeneration7)); diags.HasError() {
+				if diags := created.Private.SetKey(ctx, configETagState, encodeETag(`"dep_1.41"`)); diags.HasError() {
 					t.Fatal(diags)
 				}
 				updated := resource.UpdateResponse{State: applied, Private: created.Private}
@@ -307,6 +364,9 @@ func TestConfigApplyThenRefreshPreservesGeneration(t *testing.T) {
 				}
 			}
 			assertGeneration("applied", applied)
+			if raw, diags := created.Private.GetKey(ctx, configETagState); diags.HasError() || string(raw) != string(encodeETag(appliedETag)) {
+				t.Fatalf("apply did not save the acknowledged ETag: %s %v", raw, diags)
+			}
 			refreshed := resource.ReadResponse{State: applied, Private: created.Private}
 			r.Read(ctx, resource.ReadRequest{State: applied, Private: created.Private}, &refreshed)
 			assertDiagnostic(t, refreshed.Diagnostics, "")

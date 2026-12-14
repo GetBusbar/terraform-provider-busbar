@@ -573,8 +573,8 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 		resp.Diagnostics.AddError("Invalid hook configuration", err.Error())
 		return
 	}
-	// PUT replaces the whole definition. Preserve the writable fields outside
-	// Terraform's attribute surface, using the same version for the replacement.
+	// PUT replaces the whole definition. Read the version and values needed
+	// to carry forward fields omitted from the replacement plan.
 	if err := r.client.lockConfigMutation(ctx); err != nil {
 		resp.Diagnostics.AddError("Config mutation interrupted", err.Error())
 		return
@@ -684,6 +684,28 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	} else if plan.Settings.IsNull() || plan.Settings.IsUnknown() {
 		resp.Diagnostics.AddError("Unknown hook settings", "Hook settings must be known before replacing the definition.")
 		return
+	}
+	if cfg.TimeoutMS == nil {
+		cfg.TimeoutMS = existing.TimeoutMS
+	}
+	if cfg.OnError == nil {
+		cfg.OnError = existing.OnError
+	}
+	if cfg.Priority == nil {
+		cfg.Priority = existing.Priority
+	}
+	if cfg.Phase == nil {
+		cfg.Phase = &existing.Phase
+	}
+	if cfg.OnEmpty == nil {
+		// validate already checked that the live value is a string or null.
+		_ = json.Unmarshal(existing.OnEmpty, &cfg.OnEmpty)
+	}
+	if cfg.Global == nil {
+		cfg.Global = existing.Global
+	}
+	if cfg.Default == nil {
+		cfg.Default = existing.Default
 	}
 	cfg.Groups = &existing.Groups
 	cfg.Signals = &existing.Signals

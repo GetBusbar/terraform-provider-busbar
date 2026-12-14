@@ -596,7 +596,7 @@ func TestKeyMintRecoversAppliedReceipt(t *testing.T) {
 }
 
 func TestKeyMintVerifiesRecoveredKeyBeforeReturningCredentials(t *testing.T) {
-	for _, source := range []string{"receipt", "replay"} {
+	for _, source := range []string{"receipt", "replay", "replay with expired receipt"} {
 		for name, status := range map[string]int{
 			"missing":     http.StatusNotFound,
 			"tombstoned":  http.StatusOK,
@@ -604,6 +604,9 @@ func TestKeyMintVerifiesRecoveredKeyBeforeReturningCredentials(t *testing.T) {
 			"revoked":     http.StatusOK,
 			"unavailable": http.StatusServiceUnavailable,
 		} {
+			if source == "replay with expired receipt" && name != "unavailable" {
+				continue
+			}
 			t.Run(source+"/"+name, func(t *testing.T) {
 				const live = `{"id":"vk_gone","name":"key","allowed_pools":null,"group":null,"labels":{},"expires_at":null,"enabled":true,"state":"active","created_at":10}`
 				const historical = `{"id":"vk_gone","name":"key","allowed_pools":null,"group":null,"labels":{},"expires_at":null,"enabled":true,"state":"active","created_at":9,"token":"signed","issued":[{"kind":"sigv4","public_id":"public","secret":"secret"}]}`
@@ -637,10 +640,13 @@ func TestKeyMintVerifiesRecoveredKeyBeforeReturningCredentials(t *testing.T) {
 						if request != original.Load().(mintRequest) {
 							t.Error("replay changed the mint action or request body")
 						}
-						if post == 3 && reads.Load() != 2 {
-							t.Error("refresh replayed the mint before verifying live state")
+						if post > 2 {
+							t.Error("refresh must never POST /keys")
+							w.WriteHeader(http.StatusCreated)
+							_, _ = io.WriteString(w, `{"id":"vk_orphan","token":"unexpected"}`)
+							return
 						}
-						if source == "replay" {
+						if source != "receipt" {
 							w.WriteHeader(http.StatusCreated)
 							_, _ = io.WriteString(w, historical)
 							return
@@ -648,10 +654,23 @@ func TestKeyMintVerifiesRecoveredKeyBeforeReturningCredentials(t *testing.T) {
 						w.WriteHeader(http.StatusServiceUnavailable)
 					case req.Method == http.MethodGet && strings.HasPrefix(req.URL.Path, adminPrefix+"/operations/"):
 						receipts.Add(1)
+						if reads.Load() >= 2 {
+							switch req.Header.Get("Authorization") {
+							case "Bearer new-principal":
+								w.WriteHeader(http.StatusForbidden)
+							case "Bearer token":
+								// Simulate a refresh beyond the receipt retention window.
+								w.WriteHeader(http.StatusNotFound)
+							default:
+								t.Error("unexpected refresh principal")
+								w.WriteHeader(http.StatusUnauthorized)
+							}
+							return
+						}
 						action := strings.TrimPrefix(req.URL.Path, adminPrefix+"/operations/")
 						_, _ = io.WriteString(w, `{"idempotency_key":"`+action+`","state":"applied","status":201,"response":`+historical+`}`)
 					case req.Method == http.MethodGet && req.URL.Path == adminPrefix+"/keys/vk_gone":
-						if reads.Add(1) == 2 && source == "replay" && name == "unavailable" {
+						if reads.Add(1) >= 2 && name == "unavailable" {
 							w.Header().Set("ETag", `"key.2"`)
 							_, _ = io.WriteString(w, live)
 							return
@@ -726,25 +745,46 @@ func TestKeyMintVerifiesRecoveredKeyBeforeReturningCredentials(t *testing.T) {
 				var pending pendingKeyMint
 				request := original.Load().(mintRequest)
 				if err := json.Unmarshal(saved, &pending); err != nil || pending.ActionID != request.action ||
-					string(pending.RequestBody) != request.body || pending.KeyID != "vk_gone" || pending.DisableOnRecovery {
-					t.Fatal("transient verification failure did not preserve the mint identity and original request")
+					pending.KeyID != "vk_gone" || pending.DisableOnRecovery || strings.Contains(string(saved), "request_body") {
+					t.Fatal("transient verification failure did not preserve only the mint identity")
 				}
-				if source != "replay" {
-					return
+				// Older provider versions stored the body and used it to replay
+				// the mint. It must be ignored even if it is still in Private.
+				legacy, err := json.Marshal(struct {
+					pendingKeyMint
+					RequestBody []byte `json:"request_body"`
+				}{pending, []byte(request.body)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if diags := response.Private.SetKey(ctx, keyPendingMintState, legacy); diags.HasError() {
+					t.Fatal(diags)
+				}
+				if source == "replay" {
+					r.client = newAdminClient(server.URL, "new-principal", server.Client())
 				}
 				refreshed := resource.ReadResponse{State: response.State, Private: response.Private}
 				r.Read(ctx, resource.ReadRequest{State: response.State, Private: response.Private}, &refreshed)
 				assertDiagnostic(t, refreshed.Diagnostics, "")
+				warnings := refreshed.Diagnostics.Warnings()
+				if len(warnings) != 1 || warnings[0].Summary() != "Recovered virtual key credential unavailable" {
+					t.Fatalf("expected a missing credential warning: %v", refreshed.Diagnostics)
+				}
 				if diags := refreshed.State.Get(ctx, &model); diags.HasError() || model.ID.ValueString() != "vk_gone" ||
-					model.CreatedAt.ValueInt64() != 10 || model.Token.ValueString() != "signed" ||
-					model.IssuedPublicID.ValueString() != "public" || model.IssuedSecret.ValueString() != "secret" {
-					t.Fatalf("refresh did not restore live metadata and replayed credentials: %v", diags)
+					model.CreatedAt.ValueInt64() != 10 || !model.Token.IsNull() ||
+					!model.IssuedPublicID.IsNull() || !model.IssuedSecret.IsNull() {
+					t.Fatalf("refresh did not restore live metadata with missing credentials: %v", diags)
 				}
 				if saved, diags := refreshed.Private.GetKey(ctx, keyPendingMintState); diags.HasError() || len(saved) != 0 {
 					t.Fatal("refresh retained a completed pending mint")
 				}
-				if posts.Load() != 3 || receipts.Load() != 0 || reads.Load() != 2 {
-					t.Fatal("refresh did not verify the known key ID and replay its original mint")
+				if posts.Load() != 2 || receipts.Load() != wantReceipts+1 || reads.Load() != 2 {
+					t.Fatal("refresh must verify the known key ID and only look up the receipt")
+				}
+				next := resource.ReadResponse{State: refreshed.State, Private: refreshed.Private}
+				r.Read(ctx, resource.ReadRequest{State: refreshed.State, Private: refreshed.Private}, &next)
+				if len(next.Diagnostics) != 0 || posts.Load() != 2 || receipts.Load() != wantReceipts+1 || reads.Load() != 3 {
+					t.Fatalf("normal refresh repeated mint recovery: %v", next.Diagnostics)
 				}
 			})
 		}
@@ -1011,11 +1051,6 @@ func TestKeyMintDisablesRecoveredPendingKey(t *testing.T) {
 					if id != action.Load() {
 						t.Error("replay changed the action ID")
 					}
-					if tc.readFails && reads.Load() > 1 {
-						w.WriteHeader(http.StatusCreated)
-						_, _ = io.WriteString(w, `{"id":"vk_disabled","token":"signed"}`)
-						return
-					}
 					w.WriteHeader(http.StatusServiceUnavailable)
 				case "GET " + adminPrefix + "/keys/vk_disabled":
 					if reads.Add(1) == 1 && tc.readFails {
@@ -1137,18 +1172,18 @@ func TestKeyMintDisablesRecoveredPendingKey(t *testing.T) {
 				var retry pendingKeyMint
 				if saved, diags := read.Private.GetKey(ctx, keyPendingMintState); diags.HasError() ||
 					json.Unmarshal(saved, &retry) != nil || !retry.DisableOnRecovery ||
-					retry.ActionID != pending.ActionID || string(retry.RequestBody) != string(pending.RequestBody) ||
+					retry.ActionID != pending.ActionID ||
 					(tc.readFails && retry.KeyID != "vk_disabled") {
 					t.Fatalf("failed cleanup lost the retry marker: %s %v", saved, diags)
 				}
 				read = refresh(read.State)
 				assertDiagnostic(t, read.Diagnostics, "")
 				assertDisabled(read.State)
-				wantPosts := int32(2)
+				wantReceipts := int32(2)
 				if tc.readFails {
-					wantPosts++
+					wantReceipts++
 				}
-				if receipts.Load() != 2 || reads.Load() != 2 || patches.Load() != wantPatches+1 || deletes.Load() != 1 || posts.Load() != wantPosts {
+				if receipts.Load() != wantReceipts || reads.Load() != 2 || patches.Load() != wantPatches+1 || deletes.Load() != 1 || posts.Load() != 2 {
 					t.Fatal("refresh did not retry the disable directly by key ID")
 				}
 			}

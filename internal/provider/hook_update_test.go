@@ -144,6 +144,96 @@ func TestHookUpdateReadBeforeReplace(t *testing.T) {
 	}
 }
 
+func TestHookUpdatePreservesOmittedOptions(t *testing.T) {
+	const live = `{"name":"observer","kind":"gate","transport":{"kind":"plugin","target":"observer"},"prompt":"no","user":"no","timeout_ms":2500,"on_error":"reject","priority":7,"phase":["request"],"on_empty":"first","global":true,"default":true,"groups":[],"signals":[],"settings_keys":[],"fires_at":[],"attachments":[]}`
+	for _, name := range []string{"unknown", "null", "explicit overrides"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			var calls []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				calls = append(calls, req.Method)
+				if req.URL.Path != adminPrefix+"/hooks/observer" {
+					t.Errorf("unexpected path %q", req.URL.Path)
+				}
+				switch req.Method {
+				case http.MethodGet:
+					w.Header().Set("ETag", hookGeneration7)
+					_, _ = io.WriteString(w, live)
+				case http.MethodPut:
+					if req.Header.Get("If-Match") != hookGeneration7 {
+						t.Error("replacement did not use the live ETag")
+					}
+					options := `"timeout_ms":2500,"on_error":"reject","priority":7,"phase":["request"],"on_empty":"first","global":true,"default":true`
+					if name == "explicit overrides" {
+						options = `"timeout_ms":2500,"on_error":"nothing","priority":0,"phase":["request"],"on_empty":"first","global":false,"default":true`
+					}
+					assertJSONBody(t, req, `{"config":{"kind":"gate","module":"replacement","prompt":"no","user":"no","groups":[],"signals":[],`+options+`}}`)
+					w.Header().Set("ETag", hookGeneration8)
+					_, _ = io.WriteString(w, `{"name":"observer","kind":"gate","transport":{"kind":"plugin","target":"replacement"},"prompt":"no","user":"no","groups":[],"signals":[],"settings_keys":[],"fires_at":[],"attachments":[],`+options+`}`)
+				default:
+					t.Errorf("unexpected method %s", req.Method)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer server.Close()
+
+			var r hookResource
+			r.client = newAdminClient(server.URL, "token", server.Client())
+			var schemaResponse resource.SchemaResponse
+			r.Schema(ctx, resource.SchemaRequest{}, &schemaResponse)
+			var view hookView
+			if err := json.Unmarshal([]byte(live), &view); err != nil {
+				t.Fatal(err)
+			}
+			prior := nullHookModel("observer")
+			applyHookView(&prior, &view)
+			state := tfsdk.State{Schema: schemaResponse.Schema}
+			if diags := state.Set(ctx, &prior); diags.HasError() {
+				t.Fatal(diags)
+			}
+			model := nullHookModel("observer")
+			model.Kind, model.Module = prior.Kind, types.StringValue("replacement")
+			config := tfsdk.Plan{Schema: schemaResponse.Schema}
+			if name == "explicit overrides" {
+				model.Global = types.BoolValue(false)
+				model.Priority = types.Int64Value(0)
+				model.OnError = types.StringValue("nothing")
+			}
+			if diags := config.Set(ctx, &model); diags.HasError() {
+				t.Fatal(diags)
+			}
+			if name != "null" {
+				model.TimeoutMS = types.NumberUnknown()
+				model.Phase = types.ListUnknown(types.StringType)
+				model.OnEmpty = types.StringUnknown()
+				model.Default = types.BoolUnknown()
+				if name == "unknown" {
+					model.OnError = types.StringUnknown()
+					model.Priority = types.Int64Unknown()
+					model.Global = types.BoolUnknown()
+				}
+			}
+			plan := tfsdk.Plan{Schema: schemaResponse.Schema}
+			if diags := plan.Set(ctx, &model); diags.HasError() {
+				t.Fatal(diags)
+			}
+			response := resource.UpdateResponse{State: state}
+			initializePrivate(&response.Private)
+			if diags := response.Private.SetKey(ctx, hookETagState, encodeETag(hookGeneration7)); diags.HasError() {
+				t.Fatal(diags)
+			}
+			r.Update(ctx, resource.UpdateRequest{
+				Config: tfsdk.Config{Raw: config.Raw, Schema: config.Schema},
+				Plan:   plan, State: state, Private: response.Private,
+			}, &response)
+			assertDiagnostic(t, response.Diagnostics, "")
+			if !reflect.DeepEqual(calls, []string{http.MethodGet, http.MethodPut}) {
+				t.Fatalf("unexpected requests: %v", calls)
+			}
+		})
+	}
+}
+
 func TestHookGrantPlanModifiers(t *testing.T) {
 	ctx := context.Background()
 	var schemaResponse resource.SchemaResponse
