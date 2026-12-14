@@ -579,62 +579,101 @@ func TestKeyMintRecoversAppliedReceipt(t *testing.T) {
 	}
 }
 
-func TestKeyMintRejectsReceiptForGoneKey(t *testing.T) {
-	for name, status := range map[string]int{
-		"missing":    http.StatusNotFound,
-		"tombstoned": http.StatusOK,
-	} {
-		t.Run(name, func(t *testing.T) {
-			var posts, receipts, reads atomic.Int32
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-				switch {
-				case req.Method == http.MethodPost && req.URL.Path == adminPrefix+"/keys":
-					if posts.Add(1) == 1 {
-						conn, _, err := w.(http.Hijacker).Hijack()
-						if err != nil {
-							t.Error(err)
+func TestKeyMintVerifiesRecoveredKeyBeforeReturningCredentials(t *testing.T) {
+	for _, source := range []string{"receipt", "replay"} {
+		for name, status := range map[string]int{
+			"missing":     http.StatusNotFound,
+			"tombstoned":  http.StatusOK,
+			"live":        http.StatusOK,
+			"revoked":     http.StatusOK,
+			"unavailable": http.StatusServiceUnavailable,
+		} {
+			t.Run(source+"/"+name, func(t *testing.T) {
+				const live = `{"id":"vk_gone","name":"key","allowed_pools":null,"group":null,"labels":{},"expires_at":null,"enabled":true,"state":"active","created_at":10}`
+				const historical = `{"id":"vk_gone","name":"key","allowed_pools":null,"group":null,"labels":{},"expires_at":null,"enabled":true,"state":"active","created_at":9,"token":"signed","issued":[{"kind":"sigv4","public_id":"public","secret":"secret"}]}`
+				var posts, receipts, reads atomic.Int32
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+					switch {
+					case req.Method == http.MethodPost && req.URL.Path == adminPrefix+"/keys":
+						if posts.Add(1) == 1 {
+							conn, _, err := w.(http.Hijacker).Hijack()
+							if err != nil {
+								t.Error(err)
+								return
+							}
+							_ = conn.Close()
 							return
 						}
-						_ = conn.Close()
-						return
+						if source == "replay" {
+							w.WriteHeader(http.StatusCreated)
+							_, _ = io.WriteString(w, historical)
+							return
+						}
+						w.WriteHeader(http.StatusServiceUnavailable)
+					case req.Method == http.MethodGet && strings.HasPrefix(req.URL.Path, adminPrefix+"/operations/"):
+						receipts.Add(1)
+						action := strings.TrimPrefix(req.URL.Path, adminPrefix+"/operations/")
+						_, _ = io.WriteString(w, `{"idempotency_key":"`+action+`","state":"applied","status":201,"response":`+historical+`}`)
+					case req.Method == http.MethodGet && req.URL.Path == adminPrefix+"/keys/vk_gone":
+						reads.Add(1)
+						w.WriteHeader(status)
+						if status == http.StatusOK {
+							if name == "live" {
+								_, _ = io.WriteString(w, live)
+							} else if name == "revoked" {
+								_, _ = io.WriteString(w, strings.Replace(strings.Replace(live, `"active"`, `"revoked"`, 1), `"enabled":true`, `"enabled":false`, 1))
+							} else {
+								_, _ = io.WriteString(w, `{"id":"vk_gone","state":"tombstoned"}`)
+							}
+						}
+					default:
+						t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+						w.WriteHeader(http.StatusBadRequest)
 					}
-					w.WriteHeader(http.StatusServiceUnavailable)
-				case req.Method == http.MethodGet && strings.HasPrefix(req.URL.Path, adminPrefix+"/operations/"):
-					receipts.Add(1)
-					action := strings.TrimPrefix(req.URL.Path, adminPrefix+"/operations/")
-					_, _ = io.WriteString(w, `{"idempotency_key":"`+action+`","state":"applied","status":201,"response":{"id":"vk_gone","name":"key","allowed_pools":null,"group":null,"labels":{},"expires_at":null,"enabled":true,"state":"active","created_at":10,"token":"signed"}}`)
-				case req.Method == http.MethodGet && req.URL.Path == adminPrefix+"/keys/vk_gone":
-					reads.Add(1)
-					w.WriteHeader(status)
-					if status == http.StatusOK {
-						_, _ = io.WriteString(w, `{"id":"vk_gone","state":"tombstoned"}`)
-					}
-				default:
-					t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
-					w.WriteHeader(http.StatusBadRequest)
-				}
-			}))
-			defer server.Close()
+				}))
+				defer server.Close()
 
-			ctx := context.Background()
-			plan := tfsdk.Plan{Schema: keySchema(t).Schema}
-			model := unknownKeyPlan()
-			if diags := plan.Set(ctx, &model); diags.HasError() {
-				t.Fatal(diags)
-			}
-			var r virtualKeyResource
-			r.client = newAdminClient(server.URL, "token", server.Client())
-			response := resource.CreateResponse{State: tfsdk.State{Schema: plan.Schema}}
-			r.Create(ctx, resource.CreateRequest{Plan: plan}, &response)
-			assertDiagnostic(t, response.Diagnostics, "Failed to create virtual key")
-			if !strings.Contains(response.Diagnostics.Errors()[0].Detail(), "already revoked or missing on the gateway") {
-				t.Fatalf("create did not report the confirmed disappearance: %v", response.Diagnostics)
-			}
-			if !response.State.Raw.IsNull() || posts.Load() != 2 || receipts.Load() != 1 || reads.Load() != 1 {
-				t.Fatalf("expected absent state after receipt readback, got %v (POSTs %d, receipts %d, reads %d)",
-					response.State.Raw, posts.Load(), receipts.Load(), reads.Load())
-			}
-		})
+				ctx := context.Background()
+				plan := tfsdk.Plan{Schema: keySchema(t).Schema}
+				model := unknownKeyPlan()
+				model.Issue = types.StringValue("sigv4")
+				if diags := plan.Set(ctx, &model); diags.HasError() {
+					t.Fatal(diags)
+				}
+				var r virtualKeyResource
+				r.client = newAdminClient(server.URL, "token", server.Client())
+				response := resource.CreateResponse{State: tfsdk.State{Schema: plan.Schema}}
+				r.Create(ctx, resource.CreateRequest{Plan: plan}, &response)
+				if name == "live" {
+					assertDiagnostic(t, response.Diagnostics, "")
+					if diags := response.State.Get(ctx, &model); diags.HasError() || model.ID.ValueString() != "vk_gone" ||
+						model.CreatedAt.ValueInt64() != 10 || model.Token.ValueString() != "signed" ||
+						model.IssuedPublicID.ValueString() != "public" || model.IssuedSecret.ValueString() != "secret" {
+						t.Fatalf("verified recovery must use live metadata and keep the minted credentials: %v", diags)
+					}
+				} else if status == http.StatusServiceUnavailable {
+					if !response.Diagnostics.HasError() {
+						t.Fatal("create must fail when live verification is unavailable")
+					}
+					if diags := response.State.Get(ctx, &model); diags.HasError() || model.ID.ValueString() != "vk_gone" ||
+						!model.Token.IsNull() || !model.IssuedPublicID.IsNull() || !model.IssuedSecret.IsNull() {
+						t.Fatalf("unverified recovery must retain only identity and omit credentials: %v", diags)
+					}
+				} else {
+					assertDiagnostic(t, response.Diagnostics, "Failed to create virtual key")
+					if !strings.Contains(response.Diagnostics.Errors()[0].Detail(), "already revoked or missing on the gateway") || !response.State.Raw.IsNull() {
+						t.Fatalf("expected absent state and a disappearance diagnostic: %v", response.Diagnostics)
+					}
+				}
+				wantReceipts := int32(0)
+				if source == "receipt" {
+					wantReceipts = 1
+				}
+				if posts.Load() != 2 || receipts.Load() != wantReceipts || reads.Load() != 1 {
+					t.Fatalf("unexpected request counts (POSTs %d, receipts %d, reads %d)", posts.Load(), receipts.Load(), reads.Load())
+				}
+			})
+		}
 	}
 }
 
@@ -857,6 +896,166 @@ func TestKeyMintReconcilesIncompleteMetadata(t *testing.T) {
 			raw, diags := response.Private.GetKey(ctx, keyETagState)
 			if diags.HasError() || string(raw) != string(encodeETag(`"key.2"`)) {
 				t.Fatalf("mint did not retain readback ETag: %s %v", raw, diags)
+			}
+		})
+	}
+}
+
+func TestKeyMintDisablesRecoveredPendingKey(t *testing.T) {
+	const active = `{"id":"vk_disabled","name":"key","allowed_pools":[],"group":null,"labels":{},"state":"active","enabled":true,"created_at":10,"expires_at":99}`
+	for _, tc := range []struct {
+		name         string
+		patchStatus  int
+		deleteStatus int
+		immediate    bool
+	}{
+		{name: "disable succeeds", patchStatus: http.StatusOK},
+		{name: "disable fails and revocation succeeds", patchStatus: http.StatusConflict, deleteStatus: http.StatusNoContent},
+		{name: "both fail and next refresh retries by ID", patchStatus: http.StatusConflict, deleteStatus: http.StatusServiceUnavailable},
+		{name: "create recovery disables immediately", patchStatus: http.StatusOK, immediate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var posts, receipts, reads, patches, deletes atomic.Int32
+			var action atomic.Value
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				switch req.Method + " " + req.URL.Path {
+				case "POST " + adminPrefix + "/keys":
+					id := req.Header.Get("Idempotency-Key")
+					if posts.Add(1) == 1 {
+						action.Store(id)
+						conn, _, err := w.(http.Hijacker).Hijack()
+						if err != nil {
+							t.Error(err)
+							return
+						}
+						_ = conn.Close()
+						return
+					}
+					if id != action.Load() {
+						t.Error("replay changed the action ID")
+					}
+					w.WriteHeader(http.StatusServiceUnavailable)
+				case "GET " + adminPrefix + "/keys/vk_disabled":
+					reads.Add(1)
+					w.Header().Set("ETag", `"key.1"`)
+					_, _ = io.WriteString(w, active)
+				case "PATCH " + adminPrefix + "/keys/vk_disabled":
+					assertJSONBody(t, req, `{"enabled":false}`)
+					if got := req.Header.Get("If-Match"); got != `"key.1"` {
+						t.Errorf("If-Match = %q", got)
+					}
+					if patches.Add(1) == 1 && tc.patchStatus != http.StatusOK {
+						w.WriteHeader(tc.patchStatus)
+						return
+					}
+					w.Header().Set("ETag", `"key.2"`)
+					_, _ = io.WriteString(w, disabledKeyView)
+				case "DELETE " + adminPrefix + "/keys/vk_disabled":
+					deletes.Add(1)
+					if tc.deleteStatus == 0 {
+						t.Error("unexpected revoke")
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					w.WriteHeader(tc.deleteStatus)
+				default:
+					id, _ := action.Load().(string)
+					if id == "" || req.Method != http.MethodGet || req.URL.Path != adminPrefix+"/operations/"+id {
+						t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					if receipts.Add(1) == 1 && !tc.immediate {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					_, _ = io.WriteString(w, `{"idempotency_key":"`+id+`","state":"applied","status":201,"response":{"id":"vk_disabled","token":"signed"}}`)
+				}
+			}))
+			defer server.Close()
+
+			ctx := context.Background()
+			plan := tfsdk.Plan{Schema: keySchema(t).Schema}
+			model := unknownKeyPlan()
+			model.Enabled = types.BoolValue(false)
+			if diags := plan.Set(ctx, &model); diags.HasError() {
+				t.Fatal(diags)
+			}
+			var r virtualKeyResource
+			r.client = newAdminClient(server.URL, "token", server.Client())
+			created := resource.CreateResponse{State: tfsdk.State{Schema: plan.Schema}}
+			initializePrivate(&created.Private)
+			r.Create(ctx, resource.CreateRequest{Plan: plan}, &created)
+			assertDisabled := func(state tfsdk.State) {
+				t.Helper()
+				var got virtualKeyModel
+				if diags := state.Get(ctx, &got); diags.HasError() || got.ID.ValueString() != "vk_disabled" ||
+					!got.Enabled.Equal(types.BoolValue(false)) || got.State.ValueString() != "disabled" || got.Token.ValueString() != "signed" {
+					t.Fatalf("expected the recovered key and token in disabled state: %v", diags)
+				}
+				etag, diags := created.Private.GetKey(ctx, keyETagState)
+				if diags.HasError() || string(etag) != string(encodeETag(`"key.2"`)) {
+					t.Fatalf("disabled key ETag = %s: %v", etag, diags)
+				}
+			}
+			if posts.Load() != 2 || receipts.Load() != 1 {
+				t.Fatalf("create sent %d POSTs and %d receipt lookups", posts.Load(), receipts.Load())
+			}
+			if tc.immediate {
+				assertDiagnostic(t, created.Diagnostics, "")
+				assertDisabled(created.State)
+				if patches.Load() != 1 || reads.Load() != 1 || deletes.Load() != 0 {
+					t.Fatal("create did not verify and disable the recovered key")
+				}
+				return
+			}
+			assertDiagnostic(t, created.Diagnostics, "Failed to create virtual key")
+			pendingRaw, diags := created.Private.GetKey(ctx, keyPendingMintState)
+			var pending pendingKeyMint
+			if diags.HasError() || json.Unmarshal(pendingRaw, &pending) != nil ||
+				!pending.DisableOnRecovery || pending.ActionID != action.Load() {
+				t.Fatalf("create did not save the pending action and disable requirement: %s %v", pendingRaw, diags)
+			}
+			refresh := func(state tfsdk.State) resource.ReadResponse {
+				response := resource.ReadResponse{State: state, Private: created.Private}
+				r.Read(ctx, resource.ReadRequest{State: state, Private: created.Private}, &response)
+				return response
+			}
+			read := refresh(created.State)
+			wantDeletes := int32(0)
+			if tc.deleteStatus != 0 {
+				wantDeletes = 1
+			}
+			if reads.Load() != 1 || receipts.Load() != 2 || patches.Load() != 1 || deletes.Load() != wantDeletes {
+				t.Fatalf("refresh sent %d reads, %d total receipt lookups, %d patches, and %d deletes",
+					reads.Load(), receipts.Load(), patches.Load(), deletes.Load())
+			}
+			switch tc.deleteStatus {
+			case 0:
+				assertDiagnostic(t, read.Diagnostics, "")
+				assertDisabled(read.State)
+			case http.StatusNoContent:
+				assertDiagnostic(t, read.Diagnostics, "Virtual key revoked after disable failure")
+				if !read.State.Raw.IsNull() {
+					t.Fatal("revoked key survived refresh")
+				}
+			default:
+				assertDiagnostic(t, read.Diagnostics, "Failed to revoke virtual key after disable failure")
+				if diags := read.State.Get(ctx, &model); diags.HasError() || model.ID.ValueString() != "vk_disabled" {
+					t.Fatalf("failed cleanup lost the resolved key ID: %v", diags)
+				}
+				if saved, diags := read.Private.GetKey(ctx, keyPendingMintState); diags.HasError() || string(saved) != string(pendingRaw) {
+					t.Fatalf("failed cleanup lost the retry marker: %s %v", saved, diags)
+				}
+				read = refresh(read.State)
+				assertDiagnostic(t, read.Diagnostics, "")
+				assertDisabled(read.State)
+				if receipts.Load() != 2 || reads.Load() != 2 || patches.Load() != 2 || deletes.Load() != 1 {
+					t.Fatal("refresh did not retry the disable directly by key ID")
+				}
+			}
+			if saved, diags := read.Private.GetKey(ctx, keyPendingMintState); diags.HasError() || len(saved) != 0 {
+				t.Fatalf("completed cleanup retained the pending action: %s %v", saved, diags)
 			}
 		})
 	}

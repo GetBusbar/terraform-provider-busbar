@@ -57,7 +57,7 @@ output "config_version" {
 
 ### Read-Only
 
-- `config_version` (Number) The monotonic config version after the last apply. Process-local; resets to 0 on gateway restart.
+- `config_version` (Number) The gateway's monotonic config generation. Apply returns it as config_version. Refresh reads config_generation and falls back to version only when older gateways omit config_generation.
 - `id` (String) Fixed singleton id (always "config").
 
 ## Import

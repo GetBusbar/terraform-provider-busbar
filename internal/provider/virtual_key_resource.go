@@ -25,10 +25,16 @@ import (
 )
 
 const (
-	virtualKeysPath   = "/keys"
-	keyETagState      = "key_etag"
-	pendingMintPrefix = "terraform-mint-"
+	virtualKeysPath     = "/keys"
+	keyETagState        = "key_etag"
+	keyPendingMintState = "key_pending_mint"
+	pendingMintPrefix   = "terraform-mint-"
 )
+
+type pendingKeyMint struct {
+	ActionID          string `json:"action_id,omitempty"`
+	DisableOnRecovery bool   `json:"disable_on_recovery"`
+}
 
 func virtualKeyPath(id string) string {
 	return virtualKeysPath + "/" + url.PathEscape(id)
@@ -360,21 +366,25 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 		body.Issue = []string{issue}
 	}
 
+	// A key is minted enabled; preserve an explicit disable across recovery.
+	disable := !plan.Enabled.IsNull() && !plan.Enabled.IsUnknown() && !plan.Enabled.ValueBool()
+	stateCtx := context.WithoutCancel(ctx)
 	view, pending, mintErr := r.mint(ctx, body)
 	if view == nil {
 		if pending != "" {
 			// A non-null state survives a failed create. The pending ID is
 			// recognizable even when the next apply skips refresh.
 			plan.ID = types.StringValue(pending)
-			resp.Diagnostics.Append(resp.State.Set(context.WithoutCancel(ctx), &plan)...)
+			if resp.Private != nil {
+				saved, _ := json.Marshal(pendingKeyMint{ActionID: pending, DisableOnRecovery: disable})
+				resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, keyPendingMintState, saved)...)
+			}
+			resp.Diagnostics.Append(resp.State.Set(stateCtx, &plan)...)
 			finalizePartialState(&resp.State, &resp.Diagnostics)
 		}
 		resp.Diagnostics.AddError("Failed to create virtual key", mintErr.Error())
 		return
 	}
-
-	// A key is minted enabled; a configured enabled = false is applied after the mint.
-	disable := !plan.Enabled.IsNull() && !plan.Enabled.IsUnknown() && !plan.Enabled.ValueBool()
 
 	// Fold the metadata into state, then stamp the once-shown credentials.
 	if mintErr == nil {
@@ -384,6 +394,7 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 		plan.Enabled = types.BoolPointerValue(view.Enabled)
 		resp.Diagnostics.AddError("Incomplete virtual key create response", mintErr.Error())
 	}
+	canDisable := !resp.Diagnostics.HasError() && view.Enabled != nil
 	plan.Token = optString(view.Token)
 	plan.IssuedPublicID = types.StringNull()
 	plan.IssuedSecret = types.StringNull()
@@ -407,31 +418,34 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 		resp.Diagnostics.Append(resp.Private.SetKey(ctx, keyETagState, encodeETag(view.ETag))...)
 	}
 	if disable && (view.Enabled == nil || *view.Enabled) {
-		if resp.Diagnostics.HasError() {
-			if r.revokeMintedKey(ctx, plan.ID.ValueString(), resp.Diagnostics.AddError) {
-				resp.State.RemoveResource(context.WithoutCancel(ctx))
-			}
-			return
-		}
-		disabled := false
-		etag := r.keyUpdateVersion(ctx, plan, view.ETag, resp.Diagnostics.AddError)
 		var updated *keyView
-		ok := false
-		if etag != "" {
-			updated, ok = r.patch(ctx, plan.ID.ValueString(), etag, updateKeyReq{Enabled: &disabled}, resp.Diagnostics.AddError)
+		var revoked bool
+		if !canDisable {
+			revoked = r.revokeMintedKey(ctx, plan.ID.ValueString(), resp.Diagnostics.AddError)
+		} else {
+			updated, revoked = r.disableMintedKey(ctx, plan, view.ETag, resp.Diagnostics.AddError)
 		}
-		if !ok {
-			if r.revokeMintedKey(ctx, plan.ID.ValueString(), resp.Diagnostics.AddError) {
-				resp.State.RemoveResource(context.WithoutCancel(ctx))
-			} else {
+		switch {
+		case revoked:
+			if !canDisable {
+				resp.Diagnostics.AddError("Virtual key revoked after disable failure", fmt.Sprintf("Key %s was revoked because the requested disable could not be confirmed.", plan.ID.ValueString()))
+			}
+			resp.State.RemoveResource(stateCtx)
+		case updated == nil:
+			if resp.Private != nil {
+				saved, _ := json.Marshal(pendingKeyMint{DisableOnRecovery: true})
+				resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, keyPendingMintState, saved)...)
+			}
+			finalizePartialState(&resp.State, &resp.Diagnostics)
+		default:
+			applyKeyView(&plan, updated, resp.Diagnostics.AddError)
+			resp.Diagnostics.Append(resp.State.Set(stateCtx, &plan)...)
+			if resp.Diagnostics.HasError() {
 				finalizePartialState(&resp.State, &resp.Diagnostics)
 			}
-			return
-		}
-		applyKeyView(&plan, updated, resp.Diagnostics.AddError)
-		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
-		if resp.Private != nil {
-			resp.Diagnostics.Append(resp.Private.SetKey(ctx, keyETagState, encodeETag(updated.ETag))...)
+			if resp.Private != nil {
+				resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, keyETagState, encodeETag(updated.ETag))...)
+			}
 		}
 	}
 }
@@ -443,11 +457,41 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 		return
 	}
 
+	stateCtx := context.WithoutCancel(ctx)
+	raw, diags := req.Private.GetKey(ctx, keyPendingMintState)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	var pending pendingKeyMint
+	if len(raw) != 0 && json.Unmarshal(raw, &pending) != nil {
+		resp.Diagnostics.AddError("Invalid pending virtual key mint", "The saved mint recovery metadata could not be decoded.")
+		return
+	}
 	id := state.ID.ValueString()
+	if len(raw) == 0 && strings.HasPrefix(id, pendingMintPrefix) &&
+		state.Enabled.Equal(types.BoolValue(false)) {
+		// Older pending states kept the configured value only in the resource state.
+		pending = pendingKeyMint{ActionID: id, DisableOnRecovery: true}
+		if resp.Private != nil {
+			raw, _ = json.Marshal(pending)
+			resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, keyPendingMintState, raw)...)
+		}
+	}
+	clearPending := func() {
+		if len(raw) != 0 && resp.Private != nil {
+			resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, keyPendingMintState, nil)...)
+		}
+	}
+
 	var minted *keyView
 	var credential *issuedCredential
 	var credentialErr error
 	if strings.HasPrefix(id, pendingMintPrefix) {
+		if pending.ActionID != "" && pending.ActionID != id {
+			resp.Diagnostics.AddError("Invalid pending virtual key mint", "The saved action does not match the pending key ID.")
+			return
+		}
 		var err error
 		minted, err = r.resolveMint(ctx, id)
 		if err != nil {
@@ -455,7 +499,8 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 			return
 		}
 		if minted == nil {
-			resp.State.RemoveResource(ctx)
+			clearPending()
+			resp.State.RemoveResource(stateCtx)
 			return
 		}
 		id = minted.ID
@@ -463,14 +508,21 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 	}
 	view, err := r.readKey(ctx, id)
 	if err != nil {
+		if pending.DisableOnRecovery {
+			state.ID = types.StringValue(id)
+			resp.Diagnostics.Append(resp.State.Set(stateCtx, &state)...)
+			resp.Diagnostics.AddError("Pending virtual key disable", fmt.Sprintf("Could not verify key %s before disabling it: %s", id, err))
+			return
+		}
 		if credentialErr == nil {
 			resp.Diagnostics.AddError("Failed to read virtual key", err.Error())
 			return
 		}
 		resp.Diagnostics.AddWarning("Recovered virtual key metadata unavailable", err.Error())
 	}
-	if err == nil && (view == nil || view.State == "tombstoned") {
-		resp.State.RemoveResource(ctx)
+	if err == nil && (view == nil || view.State == "tombstoned" || (minted != nil && view.State == "revoked")) {
+		clearPending()
+		resp.State.RemoveResource(stateCtx)
 		return
 	}
 
@@ -495,13 +547,28 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 			}
 		}
 	}
-	if resp.Diagnostics.HasError() {
+	if resp.Diagnostics.HasError() && !pending.DisableOnRecovery {
 		return
 	}
-	stateCtx := context.WithoutCancel(ctx)
+
+	if pending.DisableOnRecovery && view != nil && view.Enabled != nil && *view.Enabled {
+		updated, revoked := r.disableMintedKey(ctx, state, view.ETag, resp.Diagnostics.AddError)
+		if revoked {
+			clearPending()
+			resp.State.RemoveResource(stateCtx)
+			return
+		}
+		if updated != nil {
+			view = updated
+			applyKeyView(&state, view, resp.Diagnostics.AddError)
+		}
+	}
 	resp.Diagnostics.Append(resp.State.Set(stateCtx, &state)...)
 	if resp.Private != nil && view != nil {
 		resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, keyETagState, encodeETag(view.ETag))...)
+	}
+	if !resp.Diagnostics.HasError() {
+		clearPending()
 	}
 	if credentialErr != nil {
 		finalizePartialState(&resp.State, &resp.Diagnostics)
@@ -649,20 +716,20 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 
 	recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
-	finish := func(view *keyView, fromReceipt bool) (*keyView, string, error) {
-		if !fromReceipt && view.hasKeyMetadata() {
+	finish := func(view *keyView, verifyLive bool) (*keyView, string, error) {
+		if !verifyLive && view.hasKeyMetadata() {
 			return view, "", nil
 		}
 		readback, err := r.readKey(recovery, view.ID)
 		if err == nil {
-			if readback == nil || readback.State == "tombstoned" {
+			if readback == nil || readback.State == "tombstoned" || readback.State == "revoked" {
 				return nil, "", fmt.Errorf("key %s was minted but is already revoked or missing on the gateway", view.ID)
 			}
 			readback.Token, readback.Issued = view.Token, view.Issued
 			return readback, "", nil
 		}
-		if view.hasKeyMetadata() {
-			return view, "", nil
+		if verifyLive {
+			view.Token, view.Issued = nil, nil
 		}
 		return view, "", fmt.Errorf("key %s was minted, but metadata readback failed: %w", view.ID, err)
 	}
@@ -671,12 +738,14 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 	}
 
 	// If a success already identified the key, retain it even if recovery fails.
+	replayed := false
 	if ctx.Err() == nil {
 		replay, _, _ := post(recovery)
 		if replay != nil && (view == nil || replay.ID == view.ID) {
+			replayed = true
 			preserveCredential(replay, view)
 			if hasCredential(replay) {
-				return finish(replay, false)
+				return finish(replay, true)
 			}
 			if view != nil && view.hasKeyMetadata() && !replay.hasKeyMetadata() {
 				view.Token, view.Issued = replay.Token, replay.Issued
@@ -700,7 +769,7 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 		}
 	}
 	if view != nil {
-		return finish(view, false)
+		return finish(view, replayed)
 	}
 	return nil, action, lookupErr
 }
@@ -852,6 +921,22 @@ func keyPatchMatches(view *keyView, body updateKeyReq) bool {
 	return view != nil && view.State != "tombstoned" && view.Enabled != nil &&
 		(body.Enabled == nil || *view.Enabled == *body.Enabled) &&
 		(body.Group == nil || (view.groupPresent && optString(view.Group).Equal(optString(*body.Group))))
+}
+
+func (r *virtualKeyResource) disableMintedKey(ctx context.Context, state virtualKeyModel, version string, addError func(string, string)) (*keyView, bool) {
+	id := state.ID.ValueString()
+	etag := r.keyUpdateVersion(ctx, state, version, addError)
+	if etag != "" {
+		disabled := false
+		if updated, ok := r.patch(ctx, id, etag, updateKeyReq{Enabled: &disabled}, addError); ok {
+			return updated, false
+		}
+	}
+	if r.revokeMintedKey(ctx, id, addError) {
+		addError("Virtual key revoked after disable failure", fmt.Sprintf("Key %s was revoked because the requested disable could not be confirmed.", id))
+		return nil, true
+	}
+	return nil, false
 }
 
 func (r *virtualKeyResource) revokeMintedKey(ctx context.Context, id string, addError func(string, string)) bool {
