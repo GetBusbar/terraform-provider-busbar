@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -148,7 +149,11 @@ func TestHookPhaseRequestsAndReadback(t *testing.T) {
 						}
 						configJSON := tc.configJSON
 						if method == http.MethodPut {
-							configJSON = configJSON[:len(configJSON)-1] + `,"prompt":"ro","user":"ro","groups":["team-a","team-b"],"signals":["candidate_latency_p95_ms","candidate_route_cost"]}`
+							preserved := `,"timeout_ms":0,"on_error":"reject","priority":0,"global":false,"default":false,"prompt":"ro","user":"ro","groups":["team-a","team-b"],"signals":["candidate_latency_p95_ms","candidate_route_cost"]`
+							if !strings.Contains(configJSON, `"phase"`) {
+								preserved += `,"phase":[]`
+							}
+							configJSON = configJSON[:len(configJSON)-1] + preserved + `}`
 							if got := req.Header.Get("If-Match"); got != `"dep_0123456789abcdef0123456789abcdef.7"` {
 								t.Errorf("If-Match = %q, want exact prior ETag", got)
 							}
