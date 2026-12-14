@@ -1282,8 +1282,8 @@ func TestKeyMintRetriesCredentialRecoveryOnRefresh(t *testing.T) {
 				}
 				var pending pendingKeyMint
 				if err := json.Unmarshal(raw, &pending); err != nil || pending.ActionID == "" ||
-					pending.ActionID != action || pending.KeyID != "vk_1" || pending.DisableOnRecovery != tc.disable {
-					t.Fatalf("pending recovery identity was lost: %v", err)
+					pending.ActionID != action || pending.KeyID != "vk_1" || pending.DisableOnRecovery {
+					t.Fatalf("pending recovery identity was lost: %v (pending=%+v)", err, pending)
 				}
 			}
 			assertPending(true)
