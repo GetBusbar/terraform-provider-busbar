@@ -239,7 +239,7 @@ func (r *virtualKeyResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				Description: "Token lifetime as a duration (7d, 24h, 30m, 3600s). Conflicts with expires_at. Unset with " +
 					"expires_at unset uses the gateway's default lifetime. Immutable; changing it replaces the key.",
 				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.RequiresReplace(),
+					replaceKnownKeySetting(),
 				},
 			},
 			"expires_at": schema.Int64Attribute{
@@ -256,7 +256,7 @@ func (r *virtualKeyResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				Description: "Also mint an issued credential of this kind beside the token: the kind an admitted auth plugin " +
 					"declares (sigv4 for AWS-style SigV4 credentials). Returned once at creation. Immutable; changing it replaces the key.",
 				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.RequiresReplace(),
+					replaceKnownKeySetting(),
 				},
 			},
 			"enabled": schema.BoolAttribute{
@@ -475,6 +475,16 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 	}
 }
 
+func replaceKnownKeySetting() planmodifier.String {
+	return stringplanmodifier.RequiresReplaceIf(
+		func(_ context.Context, req planmodifier.StringRequest, resp *stringplanmodifier.RequiresReplaceIfFuncResponse) {
+			resp.RequiresReplace = !req.StateValue.IsNull()
+		},
+		"Changing a previously recorded value requires replacement.",
+		"Changing a previously recorded value requires replacement.",
+	)
+}
+
 func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
 	var state virtualKeyModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
@@ -537,31 +547,13 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 	}
 	view, err := r.readKey(ctx, id)
 	recovering := minted != nil || len(raw) != 0
-	if view != nil && (view.State == "tombstoned" || (recovering && view.State == "revoked")) ||
-		(err == nil && view == nil) {
+	if err == nil && keyAbsent(view) {
 		clearPending()
 		resp.State.RemoveResource(stateCtx)
 		return
 	}
 	if err != nil {
-		if pending.DisableOnRecovery {
-			resp.Diagnostics.AddError("Pending virtual key disable", fmt.Sprintf("Could not verify key %s before disabling it: %s", id, err))
-			if r.revokeMintedKey(ctx, id, resp.Diagnostics.AddError) {
-				clearPending()
-				resp.State.RemoveResource(stateCtx)
-				resp.Diagnostics.AddError("Virtual key revoked after disable failure", fmt.Sprintf("Key %s was revoked because it could not be verified before disabling it.", id))
-			} else {
-				state.ID = types.StringValue(id)
-				resp.Diagnostics.Append(resp.State.Set(stateCtx, &state)...)
-				if resp.Private != nil {
-					pending.KeyID = id
-					saved, _ := json.Marshal(pending)
-					resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, keyPendingMintState, saved)...)
-				}
-			}
-		} else {
-			resp.Diagnostics.AddError("Failed to read virtual key", err.Error())
-		}
+		resp.Diagnostics.AddError("Failed to read virtual key", err.Error())
 		return
 	}
 	issue := state.Issue.ValueString()
@@ -600,21 +592,14 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 	if resp.Diagnostics.HasError() && len(raw) == 0 && !pending.DisableOnRecovery {
 		return
 	}
-	if pending.DisableOnRecovery && view.Enabled != nil && *view.Enabled {
-		updated, revoked := r.disableMintedKey(ctx, state, view.ETag, resp.Diagnostics.AddError)
-		if revoked {
-			clearPending()
-			resp.State.RemoveResource(stateCtx)
-			return
-		}
-		if updated != nil {
-			view = updated
-			applyKeyView(&state, view, resp.Diagnostics.AddError)
-		}
-	}
 	resp.Diagnostics.Append(resp.State.Set(stateCtx, &state)...)
 	if resp.Private != nil {
 		resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, keyETagState, encodeETag(view.ETag))...)
+	}
+	if !resp.Diagnostics.HasError() && pending.DisableOnRecovery && state.Enabled.Equal(types.BoolValue(true)) {
+		pending.DisableOnRecovery = false
+		resp.Diagnostics.AddWarning("Recovered virtual key is still enabled",
+			fmt.Sprintf("Key %s is still enabled on the gateway. The next terraform apply will disable it in place, or terraform destroy will revoke it.", id))
 	}
 	if recovering && missingCredential() {
 		finalizePartialState(&resp.State, &resp.Diagnostics)
@@ -688,7 +673,7 @@ func (r *virtualKeyResource) Update(ctx context.Context, req resource.UpdateRequ
 			resp.Diagnostics.AddError("Failed to re-read virtual key after update", err.Error())
 			return
 		}
-		if view == nil || view.State == "tombstoned" {
+		if keyAbsent(view) {
 			resp.Diagnostics.AddError("Virtual key no longer exists", "Refresh and create a new plan before applying.")
 			return
 		}
@@ -790,8 +775,7 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 			attempts = 2
 		}
 		readback, err := r.readKeyWithRetry(recovery, view.ID, attempts)
-		if readback != nil && (readback.State == "tombstoned" || readback.State == "revoked") ||
-			(err == nil && readback == nil) {
+		if err == nil && keyAbsent(readback) {
 			return nil, pendingKeyMint{}, fmt.Errorf("key %s was minted but is already revoked or missing on the gateway", view.ID)
 		}
 		if err == nil {
@@ -928,7 +912,7 @@ func (r *virtualKeyResource) readKeyWithRetry(ctx context.Context, id string, at
 	if view.ID == "" || view.ID != id {
 		return nil, fmt.Errorf("the gateway omitted or returned a different key ID")
 	}
-	if view.State != "tombstoned" && !view.hasKeyMetadata() {
+	if !keyAbsent(&view) && !view.hasKeyMetadata() {
 		return &view, fmt.Errorf("the gateway returned incomplete key metadata: name, state, enabled, created_at, allowed_pools, group, labels, and expires_at are required")
 	}
 	view.ETag = keyETag(response, &view)
@@ -944,7 +928,7 @@ func (r *virtualKeyResource) keyUpdateVersion(ctx context.Context, baseline virt
 		addError("Failed to read key version before update", err.Error())
 		return ""
 	}
-	if view == nil || !strongETag(view.ETag) || view.State == "tombstoned" {
+	if keyAbsent(view) || !strongETag(view.ETag) {
 		addError("No usable key version before update", "Refresh and create a new plan before updating this key.")
 		return ""
 	}
@@ -973,7 +957,7 @@ func (r *virtualKeyResource) patch(ctx context.Context, id, etag string, body up
 		recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
 		view, err := r.readKey(recovery, id)
-		if err != nil || !keyPatchMatches(view, body) || view.State == "revoked" {
+		if err != nil || !keyPatchMatches(view, body) {
 			if response == nil {
 				addError("Virtual key update outcome could not be confirmed", "Refresh the key before applying another update.")
 			} else {
@@ -1009,7 +993,7 @@ func (r *virtualKeyResource) patch(ctx context.Context, id, etag string, body up
 		addError("Mismatched virtual key update response", "The gateway must return the requested key ID.")
 		return nil, false
 	}
-	if view.State != "tombstoned" && !view.hasKeyMetadata() {
+	if !keyAbsent(view) && !view.hasKeyMetadata() {
 		return reconcile()
 	}
 	if !keyPatchMatches(view, body) {
@@ -1020,8 +1004,12 @@ func (r *virtualKeyResource) patch(ctx context.Context, id, etag string, body up
 	return view, true
 }
 
+func keyAbsent(view *keyView) bool {
+	return view == nil || view.State == "tombstoned" || view.State == "revoked"
+}
+
 func keyPatchMatches(view *keyView, body updateKeyReq) bool {
-	return view != nil && view.State != "tombstoned" && view.Enabled != nil &&
+	return !keyAbsent(view) && view.Enabled != nil &&
 		(body.Enabled == nil || *view.Enabled == *body.Enabled) &&
 		(body.Group == nil || (view.groupPresent && optString(view.Group).Equal(optString(*body.Group))))
 }
@@ -1059,7 +1047,7 @@ func (r *virtualKeyResource) deleteKey(ctx context.Context, id string) error {
 	}
 	if response.mutationApplied("key.delete", id) {
 		view, err := r.readKey(ctx, id)
-		if err == nil && (view == nil || view.State == "tombstoned") {
+		if err == nil && keyAbsent(view) {
 			return nil
 		}
 		return fmt.Errorf("virtual key delete applied but absence could not be confirmed")

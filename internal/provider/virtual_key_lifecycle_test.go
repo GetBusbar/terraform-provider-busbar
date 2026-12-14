@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
@@ -505,6 +506,7 @@ func TestKeyMutationAppliedReceipts(t *testing.T) {
 		{"unconfirmed patch", `{"id":"vk_1","name":"key","allowed_pools":null,"group":null,"labels":{},"expires_at":null,"created_at":10,"enabled":true,"state":"active"}`, "key.patch", false},
 		{"wrong key patch", `{"id":"vk_2","name":"key","allowed_pools":null,"group":null,"labels":{},"expires_at":null,"created_at":10,"enabled":false,"state":"disabled"}`, "key.patch", false},
 		{"confirmed delete", `{"id":"vk_1","state":"tombstoned"}`, "key.delete", true},
+		{"confirmed revoked delete", `{"id":"vk_1","state":"revoked"}`, "key.delete", true},
 		{"unconfirmed delete", `{"id":"vk_1","enabled":false,"state":"disabled"}`, "key.delete", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1008,21 +1010,16 @@ func TestKeyMintReconcilesIncompleteMetadata(t *testing.T) {
 	}
 }
 
-func TestKeyMintDisablesRecoveredPendingKey(t *testing.T) {
+func TestKeyPendingDisableRecoveryLifecycle(t *testing.T) {
 	const active = `{"id":"vk_disabled","name":"key","allowed_pools":[],"group":null,"labels":{},"state":"active","enabled":true,"created_at":10,"expires_at":99}`
 	for _, tc := range []struct {
-		name         string
-		patchStatus  int
-		deleteStatus int
-		readFails    bool
-		immediate    bool
+		name      string
+		readFails bool
+		immediate bool
 	}{
-		{name: "disable succeeds", patchStatus: http.StatusOK},
-		{name: "disable fails and revocation succeeds", patchStatus: http.StatusConflict, deleteStatus: http.StatusNoContent},
-		{name: "both fail and next refresh retries by ID", patchStatus: http.StatusConflict, deleteStatus: http.StatusServiceUnavailable},
-		{name: "verification fails and revocation succeeds", readFails: true, deleteStatus: http.StatusNoContent},
-		{name: "verification and revocation fail and next refresh retries by ID", readFails: true, patchStatus: http.StatusOK, deleteStatus: http.StatusServiceUnavailable},
-		{name: "create recovery disables immediately", patchStatus: http.StatusOK, immediate: true},
+		{name: "refresh exposes drift for update"},
+		{name: "failed refresh preserves pending state", readFails: true},
+		{name: "create recovery disables immediately", immediate: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var posts, receipts, reads, patches, deletes atomic.Int32
@@ -1057,20 +1054,13 @@ func TestKeyMintDisablesRecoveredPendingKey(t *testing.T) {
 					if got := req.Header.Get("If-Match"); got != `"key.1"` {
 						t.Errorf("If-Match = %q", got)
 					}
-					if patches.Add(1) == 1 && tc.patchStatus != http.StatusOK {
-						w.WriteHeader(tc.patchStatus)
-						return
-					}
+					patches.Add(1)
 					w.Header().Set("ETag", `"key.2"`)
 					_, _ = io.WriteString(w, disabledKeyView)
 				case "DELETE " + adminPrefix + "/keys/vk_disabled":
 					deletes.Add(1)
-					if tc.deleteStatus == 0 {
-						t.Error("unexpected revoke")
-						w.WriteHeader(http.StatusBadRequest)
-						return
-					}
-					w.WriteHeader(tc.deleteStatus)
+					t.Error("unexpected revoke")
+					w.WriteHeader(http.StatusBadRequest)
 				default:
 					id, _ := action.Load().(string)
 					if id == "" || req.Method != http.MethodGet || req.URL.Path != adminPrefix+"/operations/"+id {
@@ -1082,7 +1072,7 @@ func TestKeyMintDisablesRecoveredPendingKey(t *testing.T) {
 						w.WriteHeader(http.StatusServiceUnavailable)
 						return
 					}
-					_, _ = io.WriteString(w, `{"idempotency_key":"`+id+`","state":"applied","status":201,"response":{"id":"vk_disabled","token":"signed"}}`)
+					_, _ = io.WriteString(w, `{"idempotency_key":"`+id+`","state":"applied","status":201,"response":{"id":"vk_disabled","token":"signed","issued":[{"kind":"sigv4","public_id":"public","secret":"secret"}]}}`)
 				}
 			}))
 			defer server.Close()
@@ -1091,6 +1081,7 @@ func TestKeyMintDisablesRecoveredPendingKey(t *testing.T) {
 			plan := tfsdk.Plan{Schema: keySchema(t).Schema}
 			model := unknownKeyPlan()
 			model.Enabled = types.BoolValue(false)
+			model.Issue = types.StringValue("sigv4")
 			if diags := plan.Set(ctx, &model); diags.HasError() {
 				t.Fatal(diags)
 			}
@@ -1103,7 +1094,8 @@ func TestKeyMintDisablesRecoveredPendingKey(t *testing.T) {
 				t.Helper()
 				var got virtualKeyModel
 				if diags := state.Get(ctx, &got); diags.HasError() || got.ID.ValueString() != "vk_disabled" ||
-					!got.Enabled.Equal(types.BoolValue(false)) || got.State.ValueString() != "disabled" || got.Token.ValueString() != "signed" {
+					!got.Enabled.Equal(types.BoolValue(false)) || got.State.ValueString() != "disabled" || got.Token.ValueString() != "signed" ||
+					got.IssuedPublicID.ValueString() != "public" || got.IssuedSecret.ValueString() != "secret" {
 					t.Fatalf("expected the recovered key and token in disabled state: %v", diags)
 				}
 				etag, diags := created.Private.GetKey(ctx, keyETagState)
@@ -1135,53 +1127,50 @@ func TestKeyMintDisablesRecoveredPendingKey(t *testing.T) {
 				return response
 			}
 			read := refresh(created.State)
-			wantDeletes := int32(0)
-			if tc.deleteStatus != 0 {
-				wantDeletes = 1
-			}
-			wantPatches := int32(1)
-			if tc.readFails {
-				wantPatches = 0
-				assertDiagnostic(t, read.Diagnostics, "Pending virtual key disable")
-			}
-			if reads.Load() != 1 || receipts.Load() != 2 || patches.Load() != wantPatches || deletes.Load() != wantDeletes {
+			if reads.Load() != 1 || receipts.Load() != 2 || patches.Load() != 0 || deletes.Load() != 0 {
 				t.Fatalf("refresh sent %d reads, %d total receipt lookups, %d patches, and %d deletes",
 					reads.Load(), receipts.Load(), patches.Load(), deletes.Load())
 			}
-			switch tc.deleteStatus {
-			case 0:
-				assertDiagnostic(t, read.Diagnostics, "")
-				assertDisabled(read.State)
-			case http.StatusNoContent:
-				assertDiagnostic(t, read.Diagnostics, "Virtual key revoked after disable failure")
-				if !read.State.Raw.IsNull() {
-					t.Fatal("revoked key survived refresh")
-				}
-			default:
-				assertDiagnostic(t, read.Diagnostics, "Failed to revoke virtual key after disable failure")
-				if diags := read.State.Get(ctx, &model); diags.HasError() || model.ID.ValueString() != "vk_disabled" {
-					t.Fatalf("failed cleanup lost the resolved key ID: %v", diags)
-				}
-				var retry pendingKeyMint
-				if saved, diags := read.Private.GetKey(ctx, keyPendingMintState); diags.HasError() ||
-					json.Unmarshal(saved, &retry) != nil || !retry.DisableOnRecovery ||
-					retry.ActionID != pending.ActionID ||
-					(tc.readFails && retry.KeyID != "vk_disabled") {
-					t.Fatalf("failed cleanup lost the retry marker: %s %v", saved, diags)
+			if tc.readFails {
+				assertDiagnostic(t, read.Diagnostics, "Failed to read virtual key")
+				saved, diags := read.Private.GetKey(ctx, keyPendingMintState)
+				if diags.HasError() || string(saved) != string(pendingRaw) || !read.State.Raw.Equal(created.State.Raw) {
+					t.Fatalf("failed refresh changed pending mint state: %v", diags)
 				}
 				read = refresh(read.State)
-				assertDiagnostic(t, read.Diagnostics, "")
-				assertDisabled(read.State)
-				wantReceipts := int32(2)
-				if tc.readFails {
-					wantReceipts++
-				}
-				if receipts.Load() != wantReceipts || reads.Load() != 2 || patches.Load() != wantPatches+1 || deletes.Load() != 1 || posts.Load() != 2 {
-					t.Fatal("refresh did not retry the disable directly by key ID")
+				if reads.Load() != 2 || receipts.Load() != 3 || patches.Load() != 0 || deletes.Load() != 0 {
+					t.Fatal("retried refresh did not verify the key without mutating it")
 				}
 			}
+			assertDiagnostic(t, read.Diagnostics, "")
+			warnings := read.Diagnostics.Warnings()
+			if len(warnings) != 1 || warnings[0].Summary() != "Recovered virtual key is still enabled" ||
+				!strings.Contains(warnings[0].Detail(), "terraform apply") || !strings.Contains(warnings[0].Detail(), "terraform destroy") {
+				t.Fatalf("missing actionable warning about recovered enabled key: %v", warnings)
+			}
+			if diags := read.State.Get(ctx, &model); diags.HasError() || model.ID.ValueString() != "vk_disabled" ||
+				!model.Enabled.Equal(types.BoolValue(true)) || model.State.ValueString() != "active" ||
+				model.Token.ValueString() != "signed" ||
+				model.IssuedPublicID.ValueString() != "public" || model.IssuedSecret.ValueString() != "secret" {
+				t.Fatalf("refresh did not project the live key and recovered token: %v", diags)
+			}
+			if etag, diags := read.Private.GetKey(ctx, keyETagState); diags.HasError() || string(etag) != string(encodeETag(`"key.1"`)) {
+				t.Fatalf("refreshed key ETag = %s: %v", etag, diags)
+			}
 			if saved, diags := read.Private.GetKey(ctx, keyPendingMintState); diags.HasError() || len(saved) != 0 {
-				t.Fatalf("completed cleanup retained the pending action: %s %v", saved, diags)
+				t.Fatalf("completed recovery retained the pending action: %s %v", saved, diags)
+			}
+
+			model.Enabled = types.BoolValue(false)
+			if diags := plan.Set(ctx, &model); diags.HasError() {
+				t.Fatal(diags)
+			}
+			updated := resource.UpdateResponse{State: read.State, Private: read.Private}
+			r.Update(ctx, resource.UpdateRequest{Plan: plan, State: read.State, Private: read.Private}, &updated)
+			assertDiagnostic(t, updated.Diagnostics, "")
+			assertDisabled(updated.State)
+			if patches.Load() != 1 || deletes.Load() != 0 || posts.Load() != 2 {
+				t.Fatal("apply did not disable the existing key in place")
 			}
 		})
 	}
@@ -1189,11 +1178,13 @@ func TestKeyMintDisablesRecoveredPendingKey(t *testing.T) {
 
 func TestKeyMintRetriesCredentialRecoveryOnRefresh(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		terminal int
-		disable  bool
+		name            string
+		terminal        int
+		disable         bool
+		deferredDisable bool
 	}{
 		{name: "recovers after transient failure"},
+		{name: "refresh clears disable intent while credential recovery stays pending", deferredDisable: true},
 		{name: "expired receipt clears pending", terminal: http.StatusNotFound},
 		{name: "gone receipt clears pending", terminal: http.StatusGone},
 		{name: "forbidden receipt clears pending", terminal: http.StatusForbidden},
@@ -1287,18 +1278,25 @@ func TestKeyMintRetriesCredentialRecoveryOnRefresh(t *testing.T) {
 				}
 			}
 			assertPending(true)
-			refresh := func(state tfsdk.State, wantWarning string) tfsdk.State {
+			if tc.deferredDisable {
+				raw, _ := json.Marshal(pendingKeyMint{ActionID: action, KeyID: "vk_1", DisableOnRecovery: true})
+				if diags := created.Private.SetKey(ctx, keyPendingMintState, raw); diags.HasError() {
+					t.Fatal(diags)
+				}
+			}
+			refresh := func(state tfsdk.State, wantWarnings ...string) tfsdk.State {
 				t.Helper()
 				response := resource.ReadResponse{State: state, Private: created.Private}
 				r.Read(ctx, resource.ReadRequest{State: state, Private: created.Private}, &response)
 				assertDiagnostic(t, response.Diagnostics, "")
 				warnings := response.Diagnostics.Warnings()
-				if wantWarning == "" {
-					if len(warnings) != 0 {
-						t.Fatalf("unexpected warnings: %v", warnings)
+				if len(warnings) != len(wantWarnings) {
+					t.Fatalf("expected warnings %v, got %v", wantWarnings, warnings)
+				}
+				for i, want := range wantWarnings {
+					if warnings[i].Summary() != want {
+						t.Fatalf("expected warning %q, got %v", want, warnings[i])
 					}
-				} else if len(warnings) != 1 || warnings[0].Summary() != wantWarning {
-					t.Fatalf("expected %q warning, got %v", wantWarning, warnings)
 				}
 				if diags := response.State.Get(ctx, &model); diags.HasError() || model.ID.ValueString() != "vk_1" {
 					t.Fatalf("refresh lost the verified key: %v", diags)
@@ -1312,18 +1310,29 @@ func TestKeyMintRetriesCredentialRecoveryOnRefresh(t *testing.T) {
 					t.Fatal("expired receipt unexpectedly provided credentials or was looked up again")
 				}
 			} else {
-				state := refresh(created.State, "Virtual key receipt temporarily unavailable")
+				wantWarnings := []string{"Virtual key receipt temporarily unavailable"}
+				if tc.deferredDisable {
+					wantWarnings = []string{"Recovered virtual key is still enabled", "Virtual key receipt temporarily unavailable"}
+				}
+				state := refresh(created.State, wantWarnings...)
+				if tc.deferredDisable && !model.Enabled.Equal(types.BoolValue(true)) {
+					t.Fatal("refresh did not record the enabled key while credentials were pending")
+				}
 				assertPending(true)
 				if !model.Token.IsNull() || lookups != 2 {
 					t.Fatal("first refresh did not leave credential recovery pending")
 				}
-				refresh(state, "")
+				refresh(state)
 				assertPending(false)
 				if model.Token.ValueString() != "signed" || lookups != 3 {
 					t.Fatal("second refresh did not recover the token")
 				}
 			}
-			if posts != 2 || (tc.disable && patches != 1) {
+			wantPatches := 0
+			if tc.disable {
+				wantPatches = 1
+			}
+			if posts != 2 || patches != wantPatches {
 				t.Fatalf("refresh sent additional mutations: POSTs=%d, PATCHes=%d", posts, patches)
 			}
 		})
@@ -1402,4 +1411,126 @@ func TestKeyCollectionReplacementModifiers(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestKeyRevokedAfterPlanning(t *testing.T) {
+	const revoked = `{"id":"vk_1","name":"key","enabled":false,"state":"revoked","created_at":10,"allowed_pools":null,"group":null,"expires_at":null,"labels":{}}`
+	for _, operation := range []string{"refresh", "state-only update", "legacy update", "conditional update"} {
+		t.Run(operation, func(t *testing.T) {
+			requests := 0
+			transport := mutationTestTransport(func(req *http.Request) (*http.Response, error) {
+				requests++
+				wantMethod := http.MethodGet
+				if operation == "conditional update" {
+					wantMethod = http.MethodPatch
+					if got := req.Header.Get("If-Match"); got != `"key.1"` {
+						t.Errorf("If-Match = %q, want key version from state", got)
+					}
+				}
+				if req.Method != wantMethod || req.URL.Path != adminPrefix+"/keys/vk_1" {
+					t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Etag": {`"key.2"`}},
+					Body:       io.NopCloser(strings.NewReader(revoked)),
+				}, nil
+			})
+			var r virtualKeyResource
+			r.client = newAdminClient("http://gateway.example", "token", &http.Client{Transport: transport})
+			ctx := context.Background()
+			prior := tfsdk.State{Schema: keySchema(t).Schema}
+			model := nullKeyModel("vk_1")
+			model.Enabled = types.BoolValue(true)
+			model.State = types.StringValue("active")
+			if diags := prior.Set(ctx, &model); diags.HasError() {
+				t.Fatal(diags)
+			}
+			if operation == "refresh" {
+				response := resource.ReadResponse{State: prior}
+				r.Read(ctx, resource.ReadRequest{State: prior}, &response)
+				assertDiagnostic(t, response.Diagnostics, "")
+				if !response.State.Raw.IsNull() {
+					t.Fatal("refresh retained a revoked key")
+				}
+			} else {
+				wantError := "Virtual key no longer exists"
+				if operation != "state-only update" {
+					model.Enabled = types.BoolValue(false)
+					wantError = "No usable key version before update"
+				}
+				plan := tfsdk.Plan{Schema: prior.Schema}
+				if diags := plan.Set(ctx, &model); diags.HasError() {
+					t.Fatal(diags)
+				}
+				response := resource.UpdateResponse{State: prior}
+				initializePrivate(&response.Private)
+				if operation == "conditional update" {
+					if diags := response.Private.SetKey(ctx, keyETagState, encodeETag(`"key.1"`)); diags.HasError() {
+						t.Fatal(diags)
+					}
+					wantError = "Virtual key update did not match the request"
+				}
+				r.Update(ctx, resource.UpdateRequest{State: prior, Plan: plan, Private: response.Private}, &response)
+				assertDiagnostic(t, response.Diagnostics, wantError)
+				if !response.State.Raw.Equal(prior.Raw) {
+					t.Fatal("failed update wrote revoked key metadata to state")
+				}
+			}
+			if requests != 1 {
+				t.Fatalf("sent %d requests, want 1", requests)
+			}
+		})
+	}
+}
+
+func TestKeyCreateOnlyReplacementModifiers(t *testing.T) {
+	ctx := context.Background()
+	keySchema := keySchema(t).Schema
+	for _, attribute := range []struct {
+		name, original, changed string
+	}{
+		{"expires_in", "90d", "30d"},
+		{"issue", "sigv4", "other"},
+	} {
+		t.Run(attribute.name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name          string
+				before, after types.String
+				replace       bool
+			}{
+				{"set after import", types.StringNull(), types.StringValue(attribute.original), false},
+				{"change known value", types.StringValue(attribute.original), types.StringValue(attribute.changed), true},
+				{"remove known value", types.StringValue(attribute.original), types.StringNull(), true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					state := tfsdk.State{Schema: keySchema}
+					model := nullKeyModel("vk_1")
+					if diags := state.Set(ctx, &model); diags.HasError() {
+						t.Fatal(diags)
+					}
+					if diags := state.SetAttribute(ctx, path.Root(attribute.name), tc.before); diags.HasError() {
+						t.Fatal(diags)
+					}
+					plan := tfsdk.Plan{Schema: keySchema, Raw: state.Raw}
+					if diags := plan.SetAttribute(ctx, path.Root(attribute.name), tc.after); diags.HasError() {
+						t.Fatal(diags)
+					}
+					req := planmodifier.StringRequest{State: state, Plan: plan, StateValue: tc.before, PlanValue: tc.after}
+					var replaced bool
+					for _, modifier := range keySchema.Attributes[attribute.name].(schema.StringAttribute).PlanModifiers {
+						var resp planmodifier.StringResponse
+						modifier.PlanModifyString(ctx, req, &resp)
+						if resp.Diagnostics.HasError() {
+							t.Fatal(resp.Diagnostics)
+						}
+						replaced = replaced || resp.RequiresReplace
+					}
+					if replaced != tc.replace {
+						t.Fatalf("requires replacement = %t, want %t", replaced, tc.replace)
+					}
+				})
+			}
+		})
+	}
 }

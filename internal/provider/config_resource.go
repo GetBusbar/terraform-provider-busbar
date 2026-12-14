@@ -179,12 +179,14 @@ func (r *configResource) apply(ctx context.Context, document, etag string, diags
 	if len(view.ReloadToApply) > 0 {
 		diags.AddWarning("Gateway restart required", "The configuration was applied, but affected plane sections require a gateway restart before they can serve traffic. Persist the configuration in config.yaml before restarting, because full config applies are live-only.")
 	}
+	if !nextConfigGeneration(etag, acknowledged) {
+		acknowledged = ""
+	}
 	generation, hasGeneration := configETagGeneration(acknowledged)
 	if !hasGeneration {
 		recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		live, observed, readErr := r.fetchConfig(recovery)
 		cancel()
-		acknowledged = ""
 		if readErr == nil {
 			if observed != "" {
 				observedGeneration, _ := configETagGeneration(observed)

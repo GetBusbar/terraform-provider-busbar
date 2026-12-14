@@ -3,12 +3,14 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -547,5 +549,67 @@ func TestHookCreateReusesGenerationBoundNameIndex(t *testing.T) {
 	create("third", "")
 	if pages.Load() != 6 || posts.Load() != 5 || r.client.hookNamesETag != generation12 {
 		t.Fatal("create did not reuse the refreshed index")
+	}
+}
+
+func TestHookRegistryScanBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		wantReads int
+		wantError string
+	}{
+		{"endless cursors", maxHookRegistryPages, fmt.Sprintf("hook registry scan exceeded %d pages", maxHookRegistryPages)},
+		{"too many names", 2, fmt.Sprintf("hook registry scan exceeded %d hooks", maxHookRegistryNames)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reads int
+			var deadline time.Time
+			items := ""
+			if tc.name == "too many names" {
+				items = strings.Repeat(`{"name":"registered"},`, maxHookRegistryNames/2) + `{"name":"last"}`
+			}
+			transport := mutationTestTransport(func(req *http.Request) (*http.Response, error) {
+				if req.Method != http.MethodGet || req.URL.Path != adminPrefix+"/hooks" || reads >= tc.wantReads {
+					t.Fatalf("unexpected request %d: %s %s", reads+1, req.Method, req.URL)
+				}
+				got, ok := req.Context().Deadline()
+				if reads == 0 {
+					deadline = got
+				}
+				if !ok || !got.Equal(deadline) || got.After(time.Now().Add(hookRegistryScanTimeout)) {
+					t.Errorf("request has deadline %v, want shared scan deadline %v within %v", got, deadline, hookRegistryScanTimeout)
+				}
+				reads++
+				pageItems := items
+				if tc.name == "endless cursors" {
+					pageItems = fmt.Sprintf(`{"name":"hook-%d"}`, reads)
+				}
+				body := fmt.Sprintf(`{"items":[%s],"next_cursor":"page-%d"}`, pageItems, reads)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Etag": {hookGeneration7}},
+					Body:       io.NopCloser(strings.NewReader(body)),
+				}, nil
+			})
+			var r hookResource
+			r.client = newAdminClient("http://gateway.example", "token", &http.Client{Transport: transport})
+			planned := observerState(t, &r)
+			response := resource.CreateResponse{State: tfsdk.State{Schema: planned.Schema}}
+			plan := tfsdk.Plan{Schema: planned.Schema, Raw: planned.Raw}
+			r.Create(context.Background(), resource.CreateRequest{Plan: plan}, &response)
+			assertDiagnostic(t, response.Diagnostics, "Cannot create hook")
+			if !strings.Contains(response.Diagnostics.Errors()[0].Detail(), tc.wantError) || reads != tc.wantReads {
+				t.Fatalf("scan made %d reads and returned %v", reads, response.Diagnostics)
+			}
+			if r.client.hookNamesETag != "" || r.client.hookNames != nil {
+				t.Fatal("scan cached an incomplete registry")
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if err := r.client.lockConfigMutation(ctx); err != nil {
+				t.Fatalf("failed scan held the mutation lock: %v", err)
+			}
+			r.client.unlockConfigMutation()
+		})
 	}
 }

@@ -20,9 +20,12 @@ import (
 )
 
 const (
-	hooksPath             = "/hooks"
-	hookETagState         = "hook_etag"
-	hookSettingsETagState = "hook_settings_etag"
+	maxHookRegistryPages    = 1000
+	maxHookRegistryNames    = 100000
+	hookRegistryScanTimeout = 30 * time.Second
+	hooksPath               = "/hooks"
+	hookETagState           = "hook_etag"
+	hookSettingsETagState   = "hook_settings_etag"
 )
 
 func hookPath(name string) string {
@@ -445,17 +448,26 @@ func (r *hookResource) hookCreateVersion(ctx context.Context, name string) (stri
 		}
 		r.client.invalidateHookNames()
 	}
+	scanCtx, cancel := context.WithTimeout(ctx, hookRegistryScanTimeout)
+	defer cancel()
 	var version, cursor string
+	var count int
 	names := make(map[string]struct{})
 	seen := make(map[string]bool)
-	for {
+	for pageNumber := 1; ; pageNumber++ {
+		if pageNumber > maxHookRegistryPages {
+			return "", false, fmt.Errorf("hook registry scan exceeded %d pages; check the gateway pagination before retrying", maxHookRegistryPages)
+		}
+		if err := scanCtx.Err(); err != nil {
+			return "", false, fmt.Errorf("hook registry scan interrupted: %w", err)
+		}
 		endpoint := hooksPath
 		if cursor != "" {
 			endpoint += "?cursor=" + url.QueryEscape(cursor)
 		}
-		response, err := r.client.do(ctx, http.MethodGet, endpoint, nil)
+		response, err := r.client.do(scanCtx, http.MethodGet, endpoint, nil)
 		if err != nil {
-			return "", false, err
+			return "", false, fmt.Errorf("could not read the hook registry: %w", err)
 		}
 		if response.StatusCode == http.StatusForbidden {
 			return "", false, fmt.Errorf("GET /api/v1/admin/hooks was forbidden; hook creation requires the get_hooks admin verb for the registry preflight")
@@ -475,6 +487,10 @@ func (r *hookResource) hookCreateVersion(ctx context.Context, name string) (stri
 		}
 		if page.Items == nil || page.Next == nil {
 			return "", false, fmt.Errorf("the gateway returned an incomplete hook registry page")
+		}
+		count += len(page.Items)
+		if count > maxHookRegistryNames {
+			return "", false, fmt.Errorf("hook registry scan exceeded %d hooks; check the gateway pagination before retrying", maxHookRegistryNames)
 		}
 		for _, hook := range page.Items {
 			if hook.Name == "" {

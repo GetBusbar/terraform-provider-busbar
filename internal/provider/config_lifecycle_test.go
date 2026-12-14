@@ -178,6 +178,10 @@ func TestConfigApplyRejectsGenerationOutsideTerraformRange(t *testing.T) {
 		t.Run(value, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				if req.Method == http.MethodGet && req.URL.Path == adminPrefix+"/config" {
+					if value != "-1" {
+						w.Header().Set("ETag", `"dep_1.9223372036854775807"`)
+						return
+					}
 					w.Header().Set("ETag", `"dep_1.41"`)
 					return
 				}
@@ -222,6 +226,10 @@ func TestConfigApplyGenerationFallback(t *testing.T) {
 		wantReads                      int32
 	}{
 		{"strong ETag", `"dep_1.42"`, "", `{"version":1,"config_generation":99}`, http.StatusOK, types.Int64Value(42), "", 1},
+		{"wrong deployment acknowledgment", `"dep_2.42"`, `"dep_2.42"`, `{"config_generation":42}`, http.StatusOK, types.Int64Null(), "Config applied, but durable config_generation could not be confirmed", 2},
+		{"wrong deployment acknowledgment with correlated readback", `"dep_2.42"`, `"dep_1.42"`, `{"config_generation":42}`, http.StatusOK, types.Int64Value(42), "", 2},
+		{"unchanged acknowledgment", `"dep_1.41"`, "", `{"config_generation":42}`, http.StatusOK, types.Int64Value(42), "", 2},
+		{"skipped acknowledgment generation", `"dep_1.99"`, `"dep_1.99"`, `{"config_generation":99}`, http.StatusOK, types.Int64Null(), "Config applied, but durable config_generation could not be confirmed", 2},
 		{"missing ETag", "", "", `{"version":1,"config_generation":42}`, http.StatusOK, types.Int64Value(42), "", 2},
 		{"weak ETag", `W/"dep_1.99"`, "", `{"version":1,"config_generation":42}`, http.StatusOK, types.Int64Value(42), "", 2},
 		{"opaque ETag", `"dep_1.legacy"`, "", `{"version":1,"config_generation":42}`, http.StatusOK, types.Int64Value(42), "", 2},
@@ -496,6 +504,7 @@ func TestConfigPartialUpdateClearsSavedETag(t *testing.T) {
 			if req.Header.Get("If-Match") != priorETag {
 				t.Errorf("If-Match = %q, want %q", req.Header.Get("If-Match"), priorETag)
 			}
+			header.Set("ETag", `"dep_2.42"`)
 			body = `{"applied":true}`
 		case "GET " + adminPrefix + "/config":
 			reads++
