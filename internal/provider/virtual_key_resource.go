@@ -98,35 +98,62 @@ type updateKeyReq struct {
 // keyView is the GET/PATCH metadata response (busbar KeyView) plus the
 // create-only members of the POST response (busbar CreatedKeyView).
 type keyView struct {
-	ID           string             `json:"id"`
-	ETag         string             `json:"etag"`
-	Name         string             `json:"name"`
-	State        string             `json:"state"`
-	AllowedPools []string           `json:"allowed_pools"`
-	Group        *string            `json:"group"`
-	Labels       map[string]string  `json:"labels"`
-	Enabled      *bool              `json:"enabled"`
-	CreatedAt    uint64             `json:"created_at"`
-	ExpiresAt    *uint64            `json:"expires_at"`
-	Token        *string            `json:"token"`  // create only
-	Issued       []issuedCredential `json:"issued"` // create only, when issue was named
-	groupPresent bool
+	ID               string             `json:"id"`
+	ETag             string             `json:"etag"`
+	Name             string             `json:"name"`
+	State            string             `json:"state"`
+	AllowedPools     []string           `json:"allowed_pools"`
+	Group            *string            `json:"group"`
+	Labels           map[string]string  `json:"labels"`
+	Enabled          *bool              `json:"enabled"`
+	CreatedAt        uint64             `json:"created_at"`
+	ExpiresAt        *uint64            `json:"expires_at"`
+	Token            *string            `json:"token"`  // create only
+	Issued           []issuedCredential `json:"issued"` // create only, when issue was named
+	groupPresent     bool
+	poolsPresent     bool
+	expiryPresent    bool
+	createdAtPresent bool
 }
 
 func (v *keyView) UnmarshalJSON(raw []byte) error {
 	type metadata keyView
 	wire := struct {
 		*metadata
-		Group json.RawMessage `json:"group"`
+		Group        json.RawMessage `json:"group"`
+		AllowedPools json.RawMessage `json:"allowed_pools"`
+		ExpiresAt    json.RawMessage `json:"expires_at"`
+		CreatedAt    *uint64         `json:"created_at"`
 	}{metadata: (*metadata)(v)}
 	if err := json.Unmarshal(raw, &wire); err != nil {
 		return err
 	}
 	v.groupPresent = wire.Group != nil
+	v.poolsPresent = wire.AllowedPools != nil
+	v.expiryPresent = wire.ExpiresAt != nil
+	v.createdAtPresent = wire.CreatedAt != nil
+	if v.createdAtPresent {
+		v.CreatedAt = *wire.CreatedAt
+	}
 	if v.groupPresent {
-		return json.Unmarshal(wire.Group, &v.Group)
+		if err := json.Unmarshal(wire.Group, &v.Group); err != nil {
+			return err
+		}
+	}
+	if v.poolsPresent {
+		if err := json.Unmarshal(wire.AllowedPools, &v.AllowedPools); err != nil {
+			return err
+		}
+	}
+	if v.expiryPresent {
+		return json.Unmarshal(wire.ExpiresAt, &v.ExpiresAt)
 	}
 	return nil
+}
+
+func (v *keyView) hasKeyMetadata() bool {
+	return v.Name != "" && v.State != "" && v.Enabled != nil && v.createdAtPresent &&
+		v.poolsPresent && v.groupPresent && v.Labels != nil && v.expiryPresent
 }
 
 // issuedCredential is one CreatedKeyView.issued entry.
@@ -366,7 +393,10 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 		resp.Diagnostics.AddError("Incomplete virtual key create response", "The gateway omitted the key enabled flag.")
 	}
 	// Keep the returned ID even on an incomplete response so Terraform can clean up the minted key.
-	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	resp.Diagnostics.Append(resp.State.Set(context.WithoutCancel(ctx), &plan)...)
+	if resp.Diagnostics.HasError() {
+		finalizePartialState(&resp.State, &resp.Diagnostics)
+	}
 	if resp.Private != nil && strongETag(view.ETag) {
 		resp.Diagnostics.Append(resp.Private.SetKey(ctx, keyETagState, encodeETag(view.ETag))...)
 	}
@@ -407,6 +437,8 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 
 	id := state.ID.ValueString()
 	var minted *keyView
+	var credential *issuedCredential
+	var credentialErr error
 	if strings.HasPrefix(id, pendingMintPrefix) {
 		var err error
 		minted, err = r.resolveMint(ctx, id)
@@ -419,30 +451,47 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 			return
 		}
 		id = minted.ID
+		credential, credentialErr = minted.mintedCredential(state.Issue.ValueString())
 	}
 	view, err := r.readKey(ctx, id)
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to read virtual key", err.Error())
-		return
+		if credentialErr == nil {
+			return
+		}
 	}
-	if view == nil || view.State == "tombstoned" {
+	if err == nil && (view == nil || view.State == "tombstoned") {
 		resp.State.RemoveResource(ctx)
 		return
 	}
 
-	applyKeyView(&state, view, resp.Diagnostics.AddError)
+	if view != nil {
+		applyKeyView(&state, view, resp.Diagnostics.AddError)
+	}
 	if minted != nil {
+		state.ID = types.StringValue(id)
 		state.Token = optString(minted.Token)
-		if credential, _ := minted.mintedCredential(state.Issue.ValueString()); credential != nil {
-			state.IssuedPublicID = types.StringValue(credential.PublicID)
-			state.IssuedSecret = types.StringValue(credential.Secret)
+		state.IssuedPublicID = types.StringNull()
+		state.IssuedSecret = types.StringNull()
+		if credential != nil {
+			if credential.PublicID != "" {
+				state.IssuedPublicID = types.StringValue(credential.PublicID)
+			}
+			if credential.Secret != "" {
+				state.IssuedSecret = types.StringValue(credential.Secret)
+			}
 		}
 	}
-	if resp.Diagnostics.HasError() {
+	if resp.Diagnostics.HasError() && credentialErr == nil {
 		return
 	}
-	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
-	if resp.Private != nil {
+	resp.Diagnostics.Append(resp.State.Set(context.WithoutCancel(ctx), &state)...)
+	if credentialErr != nil {
+		finalizePartialState(&resp.State, &resp.Diagnostics)
+		resp.Diagnostics.AddError("Recovered virtual key credential unavailable",
+			fmt.Sprintf("The gateway created the virtual key (id=%s), but its once-only credential is no longer available from the durable receipt. Revoke or replace the key using terraform destroy or terraform apply -replace=<resource address>.", id))
+	}
+	if resp.Private != nil && view != nil {
 		resp.Diagnostics.Append(resp.Private.SetKey(ctx, keyETagState, encodeETag(view.ETag))...)
 	}
 }
@@ -646,8 +695,8 @@ func (r *virtualKeyResource) readKey(ctx context.Context, id string) (*keyView, 
 	if view.ID == "" || view.ID != id {
 		return nil, fmt.Errorf("the gateway omitted or returned a different key ID")
 	}
-	if view.Enabled == nil && view.State != "tombstoned" {
-		return nil, fmt.Errorf("the gateway omitted the key enabled flag")
+	if view.State != "tombstoned" && !view.hasKeyMetadata() {
+		return nil, fmt.Errorf("the gateway returned incomplete key metadata: name, state, enabled, created_at, allowed_pools, group, labels, and expires_at are required")
 	}
 	view.ETag = keyETag(response, &view)
 	return &view, nil
@@ -662,7 +711,7 @@ func (r *virtualKeyResource) keyUpdateVersion(ctx context.Context, baseline virt
 		addError("Failed to read key version before update", err.Error())
 		return ""
 	}
-	if view == nil || !strongETag(view.ETag) || !view.groupPresent || view.State == "tombstoned" {
+	if view == nil || !strongETag(view.ETag) || view.State == "tombstoned" {
 		addError("No usable key version before update", "Refresh and create a new plan before updating this key.")
 		return ""
 	}
@@ -687,18 +736,25 @@ func (r *virtualKeyResource) keyUpdateVersion(ctx context.Context, baseline virt
 
 func (r *virtualKeyResource) patch(ctx context.Context, id, etag string, body updateKeyReq, addError func(string, string)) (*keyView, bool) {
 	response, err := r.client.doIfMatch(ctx, http.MethodPatch, virtualKeyPath(id), body, etag)
-	if err != nil {
-		addError("Failed to update virtual key", err.Error())
-		return nil, false
-	}
-	var view *keyView
-	if response.mutationApplied("key.patch", id) {
-		view, err = r.readKey(ctx, id)
+	reconcile := func() (*keyView, bool) {
+		recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		view, err := r.readKey(recovery, id)
 		if err != nil || !keyPatchMatches(view, body) {
 			addError("Virtual key update applied but could not be confirmed", "Refresh the key before applying another update.")
 			return nil, false
 		}
 		return view, true
+	}
+	if err != nil {
+		if response != nil && response.StatusCode == http.StatusOK {
+			return reconcile()
+		}
+		addError("Failed to update virtual key", err.Error())
+		return nil, false
+	}
+	if response.mutationApplied("key.patch", id) {
+		return reconcile()
 	}
 	if response.StatusCode != http.StatusOK {
 		if response.errorMessage() == "version_conflict" {
@@ -708,14 +764,16 @@ func (r *virtualKeyResource) patch(ctx context.Context, id, etag string, body up
 		}
 		return nil, false
 	}
-	view = &keyView{}
+	view := &keyView{}
 	if err := response.decode(view); err != nil {
-		addError("Failed to decode virtual key update response", err.Error())
-		return nil, false
+		return reconcile()
 	}
 	if view.ID == "" || view.ID != id {
 		addError("Mismatched virtual key update response", "The gateway must return the requested key ID.")
 		return nil, false
+	}
+	if view.State != "tombstoned" && !view.hasKeyMetadata() {
+		return reconcile()
 	}
 	if !keyPatchMatches(view, body) {
 		addError("Virtual key update did not match the request", "Refresh the key before applying another update.")
@@ -815,9 +873,9 @@ func applyKeyView(m *virtualKeyModel, v *keyView, addError func(string, string))
 	createdAt, ok := signedInt64(v.CreatedAt)
 	if !ok {
 		addError("Invalid virtual key response", "created_at exceeds the Terraform integer range.")
-		return
+	} else {
+		m.CreatedAt = types.Int64Value(createdAt)
 	}
-	m.CreatedAt = types.Int64Value(createdAt)
 	m.ExpiresAt = types.Int64Null()
 	if v.ExpiresAt != nil {
 		expiresAt, ok := signedInt64(*v.ExpiresAt)

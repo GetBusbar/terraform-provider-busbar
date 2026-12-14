@@ -27,9 +27,18 @@ func configPlan(t *testing.T, r *configResource) tfsdk.Plan {
 	return plan
 }
 
-func TestConfigUpdateRejectsStalePlan(t *testing.T) {
-	for _, status := range []int{http.StatusConflict, http.StatusPreconditionFailed} {
-		t.Run(http.StatusText(status), func(t *testing.T) {
+func TestConfigUpdateDiagnosesConflicts(t *testing.T) {
+	for _, tc := range []struct {
+		status  int
+		code    string
+		summary string
+		refresh bool
+	}{
+		{http.StatusConflict, "version_conflict", "Config changed since planning", true},
+		{http.StatusPreconditionFailed, "", "Config changed since planning", true},
+		{http.StatusConflict, "conflict", "Config apply refused by gateway policy", false},
+	} {
+		t.Run(http.StatusText(tc.status)+"/"+tc.code, func(t *testing.T) {
 			ctx := context.Background()
 			var posts, writes atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -41,8 +50,8 @@ func TestConfigUpdateRejectsStalePlan(t *testing.T) {
 				posts.Add(1)
 				switch got := req.Header.Get("If-Match"); got {
 				case hookGeneration7:
-					w.WriteHeader(status)
-					_, _ = io.WriteString(w, `{"error":{"code":"version_conflict"}}`)
+					w.WriteHeader(tc.status)
+					_, _ = io.WriteString(w, `{"error":{"code":"`+tc.code+`","message":"private-gateway-detail"}}`)
 				default:
 					t.Errorf("If-Match = %q, want saved %q", got, hookGeneration7)
 					writes.Add(1)
@@ -67,10 +76,11 @@ func TestConfigUpdateRejectsStalePlan(t *testing.T) {
 			}
 			response := resource.UpdateResponse{State: prior, Private: request.Private}
 			r.Update(ctx, request, &response)
-			assertDiagnostic(t, response.Diagnostics, "Config changed since planning")
+			assertDiagnostic(t, response.Diagnostics, tc.summary)
+			detail := response.Diagnostics.Errors()[0].Detail()
 			if posts.Load() != 1 || writes.Load() != 0 || !response.State.Raw.Equal(prior.Raw) ||
-				!strings.Contains(response.Diagnostics.Errors()[0].Detail(), "Refresh and create a new plan") {
-				t.Fatalf("stale plan was not rejected cleanly: %v", response.Diagnostics)
+				strings.Contains(detail, "Refresh and create a new plan") != tc.refresh || strings.Contains(detail, "private-gateway-detail") {
+				t.Fatalf("config conflict was not handled cleanly: %v", response.Diagnostics)
 			}
 		})
 	}

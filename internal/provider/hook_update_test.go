@@ -20,14 +20,17 @@ import (
 
 func TestHookUpdateReadBeforeReplace(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		getStatus int
-		getBody   string
-		etag      string
-		settings  types.String
-		putStatus int
-		wantPut   bool
-		wantError bool
+		name       string
+		getStatus  int
+		getBody    string
+		etag       string
+		settings   types.String
+		putStatus  int
+		wantPut    bool
+		wantError  bool
+		savedETag  string
+		advanced   bool
+		diagnostic string
 	}{
 		{name: "get_failure", getStatus: 503, getBody: `{}`, settings: types.StringValue(`{}`), wantError: true},
 		{name: "malformed_get", getStatus: 200, getBody: `{`, settings: types.StringValue(`{}`), wantError: true},
@@ -35,6 +38,8 @@ func TestHookUpdateReadBeforeReplace(t *testing.T) {
 		{name: "missing_signals", getStatus: 200, getBody: `{"name":"observer","groups":[],"settings_keys":[]}`, settings: types.StringValue(`{}`), wantError: true},
 		{name: "missing_settings_keys", getStatus: 200, getBody: `{"name":"observer","groups":[],"signals":[]}`, settings: types.StringValue(`{}`), wantError: true},
 		{name: "stale_version_no_retry", getStatus: 200, etag: `"dep_0123456789abcdef0123456789abcdef.7"`, settings: types.StringValue(`{}`), putStatus: 409, wantPut: true, wantError: true},
+		{name: "external_edit_before_get", getStatus: 200, etag: hookGeneration8, savedETag: hookGeneration7, settings: types.StringValue(`{}`), wantError: true, diagnostic: "Hook changed since planning"},
+		{name: "same_client_advance", getStatus: 200, etag: hookGeneration8, savedETag: hookGeneration7, advanced: true, settings: types.StringValue(`{}`), wantPut: true},
 		{name: "import_null_settings", getStatus: 200, etag: hookGeneration7, getBody: `{"prompt":"no","user":"no","priority":0,"on_error":"reject","on_empty":null,"timeout_ms":0,"default":false,"global":false,"phase":[],"fires_at":[],"attachments":[],"name":"observer","kind":"tap","transport":{"kind":"plugin","target":"observer"},"groups":[],"signals":[],"settings_keys":["credential"]}`, settings: types.StringNull(), wantError: true},
 		{name: "import_unknown_settings", getStatus: 200, etag: hookGeneration7, getBody: `{"prompt":"no","user":"no","priority":0,"on_error":"reject","on_empty":null,"timeout_ms":0,"default":false,"global":false,"phase":[],"fires_at":[],"attachments":[],"name":"observer","kind":"tap","transport":{"kind":"plugin","target":"observer"},"groups":[],"signals":[],"settings_keys":["credential"]}`, settings: types.StringUnknown(), wantError: true},
 		{name: "explicit_empty_settings_clears", getStatus: 200, etag: `"dep_0123456789abcdef0123456789abcdef.7"`, getBody: `{"prompt":"no","user":"no","priority":0,"on_error":"reject","on_empty":null,"timeout_ms":0,"default":false,"global":false,"phase":[],"fires_at":[],"attachments":[],"name":"observer","kind":"tap","transport":{"kind":"plugin","target":"observer"},"groups":[],"signals":[],"settings_keys":["credential"]}`, settings: types.StringValue(`{}`), putStatus: 200, wantPut: true},
@@ -98,6 +103,9 @@ func TestHookUpdateReadBeforeReplace(t *testing.T) {
 			defer server.Close()
 			var r hookResource
 			r.client = newAdminClient(server.URL, "token", server.Client())
+			if tc.advanced {
+				r.client.recordConfigTransition(tc.savedETag, tc.etag)
+			}
 			var schemaResponse resource.SchemaResponse
 			r.Schema(ctx, resource.SchemaRequest{}, &schemaResponse)
 			model := hookModel{Name: types.StringValue("observer"), Kind: types.StringValue("tap"), Module: types.StringValue("observer"), Phase: hookPhaseValue(), Settings: tc.settings}
@@ -110,9 +118,20 @@ func TestHookUpdateReadBeforeReplace(t *testing.T) {
 				t.Fatal(diagnostics)
 			}
 			response := resource.UpdateResponse{State: state}
-			r.Update(ctx, resource.UpdateRequest{Plan: plan, State: state}, &response)
+			initializePrivate(&response.Private)
+			saved := tc.savedETag
+			if saved == "" {
+				saved = hookGeneration7
+			}
+			if diags := response.Private.SetKey(ctx, hookETagState, encodeETag(saved)); diags.HasError() {
+				t.Fatal(diags)
+			}
+			r.Update(ctx, resource.UpdateRequest{Plan: plan, State: state, Private: response.Private}, &response)
 			if response.Diagnostics.HasError() != tc.wantError {
 				t.Fatalf("diagnostics = %v, want error %t", response.Diagnostics, tc.wantError)
+			}
+			if tc.diagnostic != "" {
+				assertDiagnostic(t, response.Diagnostics, tc.diagnostic)
 			}
 			wantCalls := []string{http.MethodGet}
 			if tc.wantPut {

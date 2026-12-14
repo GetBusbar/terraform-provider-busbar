@@ -42,8 +42,11 @@ resource "busbar_virtual_key" "test" {
 					// The signed token is captured once at create.
 					resource.TestCheckResourceAttrSet("busbar_virtual_key.test", "token"),
 					func(state *terraform.State) error {
-						key := state.RootModule().Resources[address].Primary
-						id, token = key.Attributes["id"], key.Attributes["token"]
+						rs, ok := state.RootModule().Resources[address]
+						if !ok || rs == nil || rs.Primary == nil {
+							return fmt.Errorf("missing primary state for %s", address)
+						}
+						id, token = rs.Primary.Attributes["id"], rs.Primary.Attributes["token"]
 						return nil
 					},
 				),
@@ -63,8 +66,11 @@ resource "busbar_virtual_key" "test" {
 					resource.TestCheckResourceAttr("busbar_virtual_key.test", "enabled", "false"),
 					resource.TestCheckResourceAttr("busbar_virtual_key.test", "state", "disabled"),
 					func(state *terraform.State) error {
-						key := state.RootModule().Resources[address].Primary
-						if key.Attributes["id"] != id || key.Attributes["token"] != token {
+						rs, ok := state.RootModule().Resources[address]
+						if !ok || rs == nil || rs.Primary == nil {
+							return fmt.Errorf("missing primary state for %s", address)
+						}
+						if rs.Primary.Attributes["id"] != id || rs.Primary.Attributes["token"] != token {
 							return fmt.Errorf("disabling the virtual key changed its identity or token")
 						}
 						return nil

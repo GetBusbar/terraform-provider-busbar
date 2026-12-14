@@ -189,11 +189,13 @@ func TestHookDeleteGuardsSavedPlanAndLegacyState(t *testing.T) {
 		live       string
 		view       string
 		deleteCode int
+		errorCode  string
 		wantError  string
 	}{
-		{"saved_precondition_failed", true, hookGeneration8, observerView, http.StatusPreconditionFailed, "Hook changed since planning"},
-		{"saved_version_conflict", true, hookGeneration8, observerView, http.StatusConflict, "Hook changed since planning"},
-		{"legacy_without_etag", false, hookGeneration8, observerView, 0, "Missing or invalid stored hook ETag"},
+		{"saved_precondition_failed", true, hookGeneration8, observerView, http.StatusPreconditionFailed, "", "Hook changed since planning"},
+		{"saved_version_conflict", true, hookGeneration8, observerView, http.StatusConflict, "version_conflict", "Hook changed since planning"},
+		{"base_defined", true, hookGeneration7, observerView, http.StatusConflict, "conflict", "Hook deletion refused by gateway policy"},
+		{"legacy_without_etag", false, hookGeneration8, observerView, 0, "", "Missing or invalid stored hook ETag"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -225,6 +227,9 @@ func TestHookDeleteGuardsSavedPlanAndLegacyState(t *testing.T) {
 						return
 					}
 					w.WriteHeader(tc.deleteCode)
+					if tc.errorCode != "" {
+						_, _ = io.WriteString(w, `{"error":{"code":"`+tc.errorCode+`","message":"private-gateway-detail"}}`)
+					}
 				default:
 					t.Errorf("unexpected method %s", req.Method)
 				}
@@ -245,6 +250,12 @@ func TestHookDeleteGuardsSavedPlanAndLegacyState(t *testing.T) {
 			var response resource.DeleteResponse
 			r.Delete(ctx, request, &response)
 			assertDiagnostic(t, response.Diagnostics, tc.wantError)
+			if tc.errorCode == "conflict" {
+				detail := response.Diagnostics.Errors()[0].Detail()
+				if !strings.Contains(detail, "config.yaml") || strings.Contains(detail, "Refresh") || strings.Contains(detail, "private-gateway-detail") {
+					t.Fatal("policy refusal diagnostic did not provide sanitized guidance")
+				}
+			}
 			wantGets, wantDeletes := int32(0), int32(0)
 			if tc.saved {
 				wantGets = 1
@@ -295,6 +306,7 @@ func TestHookDeleteAdvancesOnlyThroughVerifiedGenerations(t *testing.T) {
 				case http.MethodDelete:
 					if req.Header.Get("If-Match") != etags[generation.Load()] {
 						w.WriteHeader(http.StatusConflict)
+						_, _ = io.WriteString(w, `{"error":{"code":"version_conflict"}}`)
 						return
 					}
 					deleted.Add(1)

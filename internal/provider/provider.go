@@ -17,6 +17,7 @@ import (
 	"unicode"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/provider/schema"
@@ -144,23 +145,33 @@ func (p *busbarProvider) Configure(ctx context.Context, req provider.ConfigureRe
 		return
 	}
 
-	parsed, err := url.Parse(endpoint)
-	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || strings.Contains(endpoint, "#") {
-		resp.Diagnostics.AddAttributeError(path.Root("endpoint"), "Invalid busbar endpoint", "Use an absolute HTTP or HTTPS URL without credentials, query, or fragment.")
-		return
-	}
-	if parsed.Scheme == "http" && !cfg.Insecure.ValueBool() && !isLoopbackHost(parsed.Hostname()) {
-		resp.Diagnostics.AddAttributeError(path.Root("endpoint"), "Insecure busbar endpoint", "Plaintext http:// endpoints are allowed only for loopback hosts unless insecure = true is set.")
-		return
-	}
 	if strings.TrimSpace(token) == "" || strings.IndexFunc(token, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }) >= 0 {
 		resp.Diagnostics.AddAttributeError(path.Root("token"), "Invalid busbar token", "The admin token must not be empty or contain control or whitespace characters.")
 		return
 	}
+	httpClient := buildEndpointHTTPClient(endpoint, cfg, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	data := &providerData{Admin: newAdminClient(endpoint, token, httpClient)}
+	resp.DataSourceData = data
+	resp.ResourceData = data
+}
+
+func buildEndpointHTTPClient(endpoint string, cfg busbarProviderModel, diagnostics *diag.Diagnostics) *http.Client {
+	parsed, err := url.Parse(endpoint)
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || strings.Contains(endpoint, "#") {
+		diagnostics.AddAttributeError(path.Root("endpoint"), "Invalid busbar endpoint", "Use an absolute HTTP or HTTPS URL without credentials, query, or fragment.")
+		return nil
+	}
+	if parsed.Scheme == "http" && !cfg.Insecure.ValueBool() && !isLoopbackHost(parsed.Hostname()) {
+		diagnostics.AddAttributeError(path.Root("endpoint"), "Insecure busbar endpoint", "Plaintext http:// endpoints are allowed only for loopback hosts unless insecure = true is set.")
+		return nil
+	}
 	httpClient, err := buildHTTPClient(cfg)
 	if err != nil {
-		resp.Diagnostics.AddError("Invalid TLS configuration", err.Error())
-		return
+		diagnostics.AddError("Invalid TLS configuration", err.Error())
+		return nil
 	}
 
 	if parsed.Scheme == "http" && isLoopbackHost(parsed.Hostname()) {
@@ -177,9 +188,7 @@ func (p *busbarProvider) Configure(ctx context.Context, req provider.ConfigureRe
 		transport.DialContext = dialLoopback
 		httpClient.Transport = transport
 	}
-	data := &providerData{Admin: newAdminClient(endpoint, token, httpClient)}
-	resp.DataSourceData = data
-	resp.ResourceData = data
+	return httpClient
 }
 
 func (p *busbarProvider) DataSources(_ context.Context) []func() datasource.DataSource {
