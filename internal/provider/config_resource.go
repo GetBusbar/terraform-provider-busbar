@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -207,12 +206,8 @@ func (r *configResource) apply(ctx context.Context, document, etag string, diags
 }
 
 func configETagGeneration(etag string) (uint64, bool) {
-	if !strongETag(etag) {
-		return 0, false
-	}
-	deployment, value, found := strings.Cut(etag[1:len(etag)-1], ".")
-	generation, err := strconv.ParseUint(value, 10, 64)
-	return generation, found && strings.HasPrefix(deployment, "dep_") && err == nil
+	_, generation, ok := parseConfigETag(etag)
+	return generation, ok
 }
 
 func (r *configResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -280,13 +275,15 @@ func (r *configResource) Read(ctx context.Context, req resource.ReadRequest, res
 		return
 	}
 
-	// Use the last observation to report each advance once. The applied
+	// Use the last observation to report each change once. The applied
 	// generation remains available when there is no prior observed version.
 	prior := state.ConfigVersion
-	var raw []byte
+	var raw, saved []byte
 	if req.Private != nil {
 		var diags diag.Diagnostics
 		raw, diags = req.Private.GetKey(ctx, configAppliedGenerationState)
+		resp.Diagnostics.Append(diags...)
+		saved, diags = req.Private.GetKey(ctx, configETagState)
 		resp.Diagnostics.Append(diags...)
 		if resp.Diagnostics.HasError() {
 			return
@@ -300,19 +297,17 @@ func (r *configResource) Read(ctx context.Context, req resource.ReadRequest, res
 		}
 		prior = types.Int64Value(applied)
 	}
-	if !prior.IsNull() && !prior.IsUnknown() && version > prior.ValueInt64() {
-		var saved []byte
-		if req.Private != nil {
-			var diags diag.Diagnostics
-			saved, diags = req.Private.GetKey(ctx, configETagState)
-			resp.Diagnostics.Append(diags...)
-			if resp.Diagnostics.HasError() {
-				return
-			}
-		}
-		var previousETag string
+	var previousETag string
+	_ = json.Unmarshal(saved, &previousETag)
+	previousDeployment, previousGeneration, _ := parseConfigETag(previousETag)
+	liveDeployment, _, _ := parseConfigETag(etag)
+	deploymentChanged := previousDeployment != "" && liveDeployment != "" && previousDeployment != liveDeployment
+	if deploymentChanged {
+		resp.Diagnostics.AddWarning("Gateway deployment changed outside busbar_config",
+			fmt.Sprintf("The gateway moved from deployment %s (generation %d) to %s (generation %d). GET /config returns redacted JSON, so the live document may differ from the Terraform document.", previousDeployment, previousGeneration, liveDeployment, version))
+	} else if !prior.IsNull() && !prior.IsUnknown() && version != prior.ValueInt64() {
 		accountedFor := false
-		if json.Unmarshal(saved, &previousETag) == nil && previousETag != "" && previousETag != etag {
+		if version > prior.ValueInt64() && previousDeployment != "" && previousDeployment == liveDeployment && previousETag != etag {
 			if err := r.client.lockConfigMutation(ctx); err != nil {
 				resp.Diagnostics.AddError("Config refresh interrupted", err.Error())
 				return
@@ -327,7 +322,7 @@ func (r *configResource) Read(ctx context.Context, req resource.ReadRequest, res
 		}
 		if !accountedFor {
 			resp.Diagnostics.AddWarning("Gateway config generation changed outside busbar_config",
-				fmt.Sprintf("The live generation advanced from %d to %d. GET /config returns redacted JSON, so busbar_config cannot verify whether document drifted. busbar_hook writes also advance the shared gateway generation. Inspect the live config or re-apply if the document changed out of band.", prior.ValueInt64(), version))
+				fmt.Sprintf("The live generation moved from %d to %d. GET /config returns redacted JSON, so busbar_config cannot verify whether document drifted. busbar_hook writes also advance the shared gateway generation. Inspect the live config or re-apply if the document changed out of band.", prior.ValueInt64(), version))
 		}
 	}
 	if state.ID.IsNull() {

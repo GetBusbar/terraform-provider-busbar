@@ -885,12 +885,15 @@ func applyHookView(m *hookModel, v *hookView) {
 		m.Socket = types.StringNull()
 		m.Webhook = types.StringNull()
 	case "socket":
+		m.Module = types.StringNull()
 		m.Socket = optString(target)
 		m.Webhook = types.StringNull()
 	case "webhook":
+		m.Module = types.StringNull()
 		m.Webhook = optString(target)
 		m.Socket = types.StringNull()
 	default:
+		m.Module = types.StringNull()
 		m.Socket = types.StringNull()
 		m.Webhook = types.StringNull()
 	}
