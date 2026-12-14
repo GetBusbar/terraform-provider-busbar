@@ -23,6 +23,10 @@ func TestConfigApplyRestartWarning(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.Method == http.MethodGet && req.URL.Path == adminPrefix+"/config" {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
 				if req.Method != http.MethodPost || req.URL.Path != "/api/v1/admin/config/apply" {
 					t.Errorf("unexpected request: %s %s", req.Method, req.URL.Path)
 				}
@@ -35,8 +39,8 @@ func TestConfigApplyRestartWarning(t *testing.T) {
 			r.client = newAdminClient(server.URL, "token", server.Client())
 			var diagnostics diag.Diagnostics
 			version, _, ok := r.apply(context.Background(), `{"config":{}}`, "", &diagnostics)
-			if !ok || diagnostics.HasError() || version != 42 {
-				t.Fatalf("apply should succeed and retain version 42: ok=%v version=%d diagnostics=%v", ok, version, diagnostics)
+			if !ok || diagnostics.HasError() || version.ValueInt64() != 42 {
+				t.Fatalf("apply should succeed and retain version 42: ok=%v version=%v diagnostics=%v", ok, version, diagnostics)
 			}
 			warnings := diagnostics.Warnings()
 			if len(warnings) != tc.warnings {

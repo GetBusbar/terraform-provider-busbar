@@ -167,7 +167,7 @@ func TestConfigMutationWaitCancellationDoesNotBlockReads(t *testing.T) {
 	go func() {
 		defer close(configDone)
 		var diagnostics diag.Diagnostics
-		if version, _, ok := config.apply(configWait, `{"config":{}}`, hookGeneration7, &diagnostics); !ok || version != 9 {
+		if version, _, ok := config.apply(configWait, `{"config":{}}`, hookGeneration7, &diagnostics); !ok || version.ValueInt64() != 9 {
 			t.Errorf("config apply failed: %v", diagnostics)
 		}
 	}()

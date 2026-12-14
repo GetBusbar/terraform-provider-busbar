@@ -63,7 +63,6 @@ type configModel struct {
 // applyConfigView is the POST /config/apply response (busbar ConfigApplyView).
 type applyConfigView struct {
 	Applied       *bool    `json:"applied"`
-	ConfigVersion *uint64  `json:"config_version"`
 	Note          string   `json:"note"`
 	ReloadToApply []string `json:"reload_to_apply"`
 }
@@ -103,45 +102,50 @@ func (r *configResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 			},
 			"config_version": schema.Int64Attribute{
 				Computed:    true,
-				Description: "Records the gateway's durable config_generation on both apply and refresh. Apply reads it from the response ETag or GET /config, falling back to the apply response's config_version on older gateways. Refresh falls back to version when config_generation is absent.",
+				Description: "Records the gateway's durable config_generation on both apply and refresh. Apply reads it from the response ETag or GET /config, and uses the readback version on older gateways that omit config_generation.",
 			},
 		},
 	}
 }
 
-// apply POSTs the document and returns the durable generation and acknowledged ETag.
-func (r *configResource) apply(ctx context.Context, document, etag string, diags *diag.Diagnostics) (int64, string, bool) {
+// apply returns whether to save state. An acknowledged apply can have an unknown generation.
+func (r *configResource) apply(ctx context.Context, document, etag string, diags *diag.Diagnostics) (types.Int64, string, bool) {
 	payload, err := json.Marshal(json.RawMessage(document))
 	if err != nil {
 		diags.AddError("Invalid config document", "document must be valid JSON")
-		return 0, "", false
+		return types.Int64Null(), "", false
 	}
 
 	if err := r.client.lockConfigMutation(ctx); err != nil {
 		diags.AddError("Config mutation interrupted", err.Error())
-		return 0, "", false
+		return types.Int64Null(), "", false
 	}
 	defer r.client.unlockConfigMutation()
 
 	r.client.invalidateHookNames()
 	etag = r.client.resolveConfigETag(etag)
+	if etag == "" {
+		if current, err := r.client.do(ctx, http.MethodGet, "/config", nil); err == nil && current.StatusCode == http.StatusOK {
+			etag = validETag(current.ETag)
+		}
+	}
 	httpResp, err := r.client.doJSONIfMatch(ctx, http.MethodPost, "/config/apply", bytes.NewReader(payload), etag)
 	if httpResp.versionConflict() {
 		diags.AddError("Config changed since planning", "Refresh and create a new plan before applying the configuration.")
-		return 0, "", false
+		return types.Int64Null(), "", false
 	}
 	if httpResp != nil && httpResp.StatusCode == http.StatusConflict && httpResp.errorMessage() == "conflict" {
 		diags.AddError("Config apply refused by gateway policy", "Operator credentials are controlled by gateway file policy. Change them in config.yaml and reload the gateway configuration.")
-		return 0, "", false
+		return types.Int64Null(), "", false
 	}
 	if httpResp == nil {
 		diags.AddError("Failed to apply config", err.Error())
-		return 0, "", false
+		return types.Int64Null(), "", false
 	}
 	if httpResp.StatusCode != http.StatusOK {
 		diags.AddError("busbar rejected the config apply",
 			fmt.Sprintf("POST /api/v1/admin/config/apply returned %d: %s", httpResp.StatusCode, httpResp.errorMessage()))
-		return 0, "", false
+		return types.Int64Null(), "", false
 	}
 
 	acknowledged := validETag(httpResp.ETag)
@@ -152,7 +156,7 @@ func (r *configResource) apply(ctx context.Context, document, etag string, diags
 	}
 	if err == nil && view.Applied != nil && !*view.Applied {
 		diags.AddError("Config was not applied", "The gateway did not acknowledge applying the configuration.")
-		return 0, "", false
+		return types.Int64Null(), "", false
 	}
 	r.client.recordConfigTransition(etag, acknowledged)
 	if err != nil || view.Applied == nil {
@@ -162,11 +166,11 @@ func (r *configResource) apply(ctx context.Context, document, etag string, diags
 			version, observed, readErr := r.readConfig(recovery)
 			if readErr == nil && observed == acknowledged {
 				diags.AddWarning("Recovered config apply", "Gateway readback confirmed the applied configuration after an incomplete response. Check the affected gateway planes for any pending restart.")
-				return version, acknowledged, true
+				return types.Int64Value(version), acknowledged, true
 			}
 		}
 		diags.AddError("Config apply acknowledged but readback could not confirm it", "The gateway returned HTTP 200 and may already have applied the configuration. Inspect GET /api/v1/admin/config and run terraform refresh before creating a new plan.")
-		return 0, "", false
+		return types.Int64Null(), "", false
 	}
 	if len(view.ReloadToApply) > 0 {
 		diags.AddWarning("Gateway restart required", "The configuration was applied, but affected plane sections require a gateway restart before they can serve traffic. Persist the configuration in config.yaml before restarting, because full config applies are live-only.")
@@ -174,24 +178,28 @@ func (r *configResource) apply(ctx context.Context, document, etag string, diags
 	generation, hasGeneration := configETagGeneration(acknowledged)
 	if !hasGeneration {
 		recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-		live, _, readErr := r.fetchConfig(recovery)
+		live, observed, readErr := r.fetchConfig(recovery)
 		cancel()
 		switch {
 		case readErr == nil && live.ConfigGeneration != nil:
 			generation = *live.ConfigGeneration
-		case view.ConfigVersion != nil:
-			generation = *view.ConfigVersion
+		case readErr == nil && live.Version != nil:
+			generation = *live.Version
 		default:
-			diags.AddError("Config apply acknowledged but readback could not confirm it", "The gateway did not report a configuration generation. Inspect GET /api/v1/admin/config and run terraform refresh before creating a new plan.")
-			return 0, "", false
+			diags.AddError("Config applied, but durable config_generation could not be confirmed", "The gateway acknowledged the apply. Inspect GET /api/v1/admin/config and refresh Terraform state to confirm the generation before applying again.")
+			return types.Int64Null(), "", true
+		}
+		if observed != "" {
+			acknowledged = observed
 		}
 	}
+
 	version, ok := signedInt64(generation)
 	if !ok {
 		diags.AddError("Invalid config apply generation", "The generation returned by the gateway exceeds the Terraform integer range.")
-		return 0, "", false
+		return types.Int64Null(), "", false
 	}
-	return version, acknowledged, true
+	return types.Int64Value(version), acknowledged, true
 }
 
 func configETagGeneration(etag string) (uint64, bool) {
@@ -234,8 +242,11 @@ func (r *configResource) applyPlan(ctx context.Context, plan tfsdk.Plan, state *
 		return ""
 	}
 	model.ID = types.StringValue(configSingletonID)
-	model.ConfigVersion = types.Int64Value(version)
+	model.ConfigVersion = version
 	diags.Append(state.Set(context.WithoutCancel(ctx), &model)...)
+	if version.IsNull() {
+		finalizePartialState(state, diags)
+	}
 	return next
 }
 
