@@ -408,7 +408,15 @@ fn boot_requires_archive_and_checks_live_module() {
         )
         .unwrap();
         fs::write(f.root.join("health.json"), &health).unwrap();
+        let signing_key = f.state.join("signing.key");
+        fs::write(&signing_key, "previous key").unwrap();
+        fs::set_permissions(&signing_key, fs::Permissions::from_mode(0o644)).unwrap();
         let result = f.gateway("boot");
+        assert_eq!(
+            fs::metadata(&signing_key).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read_to_string(signing_key).unwrap(), "test-key\n");
         let pid = fs::read_to_string(&pid_file).unwrap().trim().to_string();
         {
             assert_eq!(
@@ -431,7 +439,7 @@ fn boot_requires_archive_and_checks_live_module() {
     }
     let env = fs::read_to_string(f.root.join("env")).unwrap();
     let lines: Vec<&str> = env.lines().collect();
-    assert_eq!(lines.len(), 3);
+    assert_eq!(lines.len(), 4);
     let (name, token) = lines[0].split_once('=').unwrap();
     assert_eq!(name, "BUSBAR_ADMIN_TOKEN");
     assert_eq!(token.len(), 64);
@@ -440,6 +448,7 @@ fn boot_requires_archive_and_checks_live_module() {
         format!("BUSBAR_TEST_CONFIG_FILE={}/config.yaml", f.state.display())
     );
     assert_eq!(lines[2], "BUSBAR_TEST_HOOK_MODULE=tfacc-gate");
+    assert_eq!(lines[3], "BUSBAR_ENDPOINT=http://127.0.0.1:8081");
     let config = fs::read_to_string(f.state.join("config.yaml")).unwrap();
     assert!(!config.contains("allow_unsigned"));
     let compact = strip_whitespace(&config);

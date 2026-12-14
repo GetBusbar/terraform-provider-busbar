@@ -80,7 +80,14 @@ case "$mode" in
     ;;
   boot)
     test -s "$state_dir/plugins/$module.tar.gz"
-    "$gateway" --generate-signing-key > "$state_dir/signing.key"
+    (
+      umask 077
+      signing_tmp=$(mktemp "$state_dir/.signing.key.XXXXXX")
+      trap 'rm -f -- "$signing_tmp"' EXIT
+      "$gateway" --generate-signing-key > "$signing_tmp"
+      chmod 600 "$signing_tmp"
+      mv -f -- "$signing_tmp" "$state_dir/signing.key"
+    )
     # JSON is also YAML; the config acceptance test reuses this exact boot
     # document so applying it cannot erase plugin loading or admin identity.
     jq -n '{anthropic: {protocol: "anthropic", base_url: "https://api.anthropic.com"}}' \
@@ -169,7 +176,8 @@ case "$mode" in
       chmod 600 "$env_file"
       printf '%s\n' "BUSBAR_ADMIN_TOKEN=$admin_token" \
         "BUSBAR_TEST_CONFIG_FILE=$state_dir/config.yaml" \
-        "BUSBAR_TEST_HOOK_MODULE=$module" >> "$env_file"
+        "BUSBAR_TEST_HOOK_MODULE=$module" \
+        "BUSBAR_ENDPOINT=http://127.0.0.1:8081" >> "$env_file"
     )
     trap - EXIT INT TERM HUP
     ;;
