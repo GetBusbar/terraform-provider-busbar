@@ -763,7 +763,7 @@ func TestKeyMintVerifiesRecoveredKeyBeforeReturningCredentials(t *testing.T) {
 			t.Run(source+"/"+name, func(t *testing.T) {
 				const live = `{"id":"vk_gone","name":"key","allowed_pools":null,"group":null,"labels":{},"expires_at":null,"enabled":true,"state":"active","created_at":10}`
 				const historical = `{"id":"vk_gone","name":"key","allowed_pools":null,"group":null,"labels":{},"expires_at":null,"enabled":true,"state":"active","created_at":9,"token":"signed","issued":[{"kind":"sigv4","public_id":"public","secret":"secret"}]}`
-				var posts, receipts, reads atomic.Int32
+				var posts, receipts, reads, probes, deletes atomic.Int32
 				var original atomic.Value
 				type mintRequest struct{ action, body string }
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -814,6 +814,20 @@ func TestKeyMintVerifiesRecoveredKeyBeforeReturningCredentials(t *testing.T) {
 						}
 						action := strings.TrimPrefix(req.URL.Path, adminPrefix+"/operations/")
 						_, _ = io.WriteString(w, `{"idempotency_key":"`+action+`","state":"applied","status":201,"response":`+historical+`}`)
+					case req.Method == http.MethodGet && req.URL.Path == adminPrefix+"/keys":
+						probes.Add(1)
+						if req.URL.RawQuery != "limit=1" {
+							t.Errorf("unexpected governance probe query %q", req.URL.RawQuery)
+						}
+						_, _ = io.WriteString(w, `{"items":[]}`)
+					case req.Method == http.MethodDelete && req.URL.Path == adminPrefix+"/keys/vk_gone" && name == "revoked":
+						deletes.Add(1)
+						if got := req.Header.Get("If-Match"); got != `"key.3"` {
+							t.Errorf("DELETE If-Match = %q, want live revoked ETag", got)
+							w.WriteHeader(http.StatusPreconditionFailed)
+							return
+						}
+						w.WriteHeader(http.StatusNoContent)
 					case req.Method == http.MethodGet && req.URL.Path == adminPrefix+"/keys/vk_gone":
 						read := reads.Add(1)
 						outcome := name
@@ -838,6 +852,7 @@ func TestKeyMintVerifiesRecoveredKeyBeforeReturningCredentials(t *testing.T) {
 							w.Header().Set("ETag", `"key.2"`)
 							_, _ = io.WriteString(w, live)
 						case "revoked", "tombstoned":
+							w.Header().Set("ETag", `"key.3"`)
 							_, _ = io.WriteString(w, `{"id":"vk_gone","state":"`+outcome+`"}`)
 						}
 					default:
@@ -851,6 +866,9 @@ func TestKeyMintVerifiesRecoveredKeyBeforeReturningCredentials(t *testing.T) {
 				plan := tfsdk.Plan{Schema: keySchema(t).Schema}
 				model := unknownKeyPlan()
 				model.Issue = types.StringValue("sigv4")
+				if name == "revoked" && source == "receipt" {
+					model.Enabled = types.BoolValue(false)
+				}
 				if diags := plan.Set(ctx, &model); diags.HasError() {
 					t.Fatal(diags)
 				}
@@ -866,6 +884,25 @@ func TestKeyMintVerifiesRecoveredKeyBeforeReturningCredentials(t *testing.T) {
 						model.IssuedPublicID.ValueString() != "public" || model.IssuedSecret.ValueString() != "secret" {
 						t.Fatalf("verified recovery must use live metadata and keep the minted credentials: %v", diags)
 					}
+				} else if name == "revoked" {
+					assertDiagnostic(t, response.Diagnostics, "Recovered virtual key is soft-revoked")
+					if diags := response.State.Get(ctx, &model); diags.HasError() || model.ID.ValueString() != "vk_gone" ||
+						model.State.ValueString() != "revoked" || !model.Enabled.Equal(types.BoolValue(false)) ||
+						!model.Token.IsNull() || !model.IssuedPublicID.IsNull() || !model.IssuedSecret.IsNull() {
+						t.Fatalf("create did not retain the revoked key without credentials: %v", diags)
+					}
+					if raw, diags := response.Private.GetKey(ctx, keyETagState); diags.HasError() || string(raw) != string(encodeETag(`"key.3"`)) {
+						t.Fatalf("create saved ETag %s, diagnostics %v", raw, diags)
+					}
+					if deletes.Load() != 0 {
+						t.Fatal("create attempted to delete the recovered revoked key")
+					}
+					var deleted resource.DeleteResponse
+					r.Delete(ctx, resource.DeleteRequest{State: response.State, Private: response.Private}, &deleted)
+					assertDiagnostic(t, deleted.Diagnostics, "")
+					if deletes.Load() != 1 {
+						t.Fatalf("destroy sent %d DELETE requests, want 1", deletes.Load())
+					}
 				} else if status == http.StatusServiceUnavailable {
 					if !response.Diagnostics.HasError() {
 						t.Fatal("create must fail when live verification is unavailable")
@@ -876,7 +913,7 @@ func TestKeyMintVerifiesRecoveredKeyBeforeReturningCredentials(t *testing.T) {
 					}
 				} else {
 					assertDiagnostic(t, response.Diagnostics, "Failed to create virtual key")
-					if !strings.Contains(response.Diagnostics.Errors()[0].Detail(), "already revoked or missing on the gateway") || !response.State.Raw.IsNull() {
+					if !strings.Contains(response.Diagnostics.Errors()[0].Detail(), "already tombstoned or missing on the gateway") || !response.State.Raw.IsNull() {
 						t.Fatalf("expected absent state and a disappearance diagnostic: %v", response.Diagnostics)
 					}
 				}
@@ -898,6 +935,13 @@ func TestKeyMintVerifiesRecoveredKeyBeforeReturningCredentials(t *testing.T) {
 				if status != http.StatusServiceUnavailable {
 					if len(saved) != 0 {
 						t.Fatal("completed recovery left a pending mint")
+					}
+					wantProbes := int32(0)
+					if name == "missing" {
+						wantProbes = 1
+					}
+					if probes.Load() != wantProbes {
+						t.Fatalf("governance probes = %d, want %d", probes.Load(), wantProbes)
 					}
 					return
 				}
@@ -934,8 +978,59 @@ func TestKeyMintVerifiesRecoveredKeyBeforeReturningCredentials(t *testing.T) {
 				if posts.Load() != 2 || receipts.Load() != wantReceipts || reads.Load() != wantReads+1 {
 					t.Fatal("refresh must verify the known key ID without minting or looking up a receipt")
 				}
+				wantProbes := int32(0)
+				if name == "unavailable then missing" {
+					wantProbes = 1
+				}
+				if probes.Load() != wantProbes {
+					t.Fatalf("governance probes = %d, want %d", probes.Load(), wantProbes)
+				}
 			})
 		}
+	}
+}
+
+func TestKeyReadPreservesStateWhenGovernanceIsDisabled(t *testing.T) {
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		requests = append(requests, req.Method+" "+req.URL.RequestURI())
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"error":{"code":"not_found"}}`)
+	}))
+	defer server.Close()
+
+	ctx := context.Background()
+	model := nullKeyModel("vk_saved")
+	model.State = types.StringValue("active")
+	model.Enabled = types.BoolValue(true)
+	model.Token = types.StringValue("signed")
+	model.IssuedPublicID = types.StringValue("public")
+	model.IssuedSecret = types.StringValue("secret")
+	state := tfsdk.State{Schema: keySchema(t).Schema}
+	if diags := state.Set(ctx, &model); diags.HasError() {
+		t.Fatal(diags)
+	}
+	r := virtualKeyResource{managedResource: managedResource{client: newAdminClient(server.URL, "token", server.Client())}}
+	response := resource.ReadResponse{State: state}
+	initializePrivate(&response.Private)
+	etag := encodeETag(`"key.7"`)
+	if diags := response.Private.SetKey(ctx, keyETagState, etag); diags.HasError() {
+		t.Fatal(diags)
+	}
+	r.Read(ctx, resource.ReadRequest{State: state, Private: response.Private}, &response)
+	assertDiagnostic(t, response.Diagnostics, "Failed to read virtual key")
+	if !strings.Contains(response.Diagnostics.Errors()[0].Detail(), "governance is not enabled") {
+		t.Fatalf("expected a governance-disabled diagnostic: %v", response.Diagnostics)
+	}
+	if !response.State.Raw.Equal(state.Raw) {
+		t.Fatal("read changed the saved state or credentials")
+	}
+	if raw, diags := response.Private.GetKey(ctx, keyETagState); diags.HasError() || string(raw) != string(etag) {
+		t.Fatalf("read changed the saved ETag: %s, %v", raw, diags)
+	}
+	want := []string{"GET " + adminPrefix + "/keys/vk_saved", "GET " + adminPrefix + "/keys?limit=1"}
+	if !reflect.DeepEqual(requests, want) {
+		t.Fatalf("requests = %v, want %v", requests, want)
 	}
 }
 
@@ -1140,6 +1235,11 @@ func TestKeyDeleteReconcilesIncompleteConflict(t *testing.T) {
 			revoked := tc.name == "partial mutation receipt with revoked readback"
 			var methods []string
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.Method == http.MethodGet && req.URL.Path == adminPrefix+"/keys" && req.URL.RawQuery == "limit=1" {
+					methods = append(methods, "GET ?limit=1")
+					_, _ = io.WriteString(w, `{"items":[]}`)
+					return
+				}
 				if req.URL.Path != adminPrefix+"/keys/"+id {
 					t.Errorf("unexpected path %s", req.URL.Path)
 				}
@@ -1200,6 +1300,9 @@ func TestKeyDeleteReconcilesIncompleteConflict(t *testing.T) {
 			want := []string{http.MethodDelete}
 			if !tc.noReadback {
 				want = append(want, http.MethodGet)
+				if tc.view == "" {
+					want = append(want, "GET ?limit=1")
+				}
 			}
 			if revoked {
 				r.Read(ctx, resource.ReadRequest{State: state, Private: refreshed.Private}, &refreshed)

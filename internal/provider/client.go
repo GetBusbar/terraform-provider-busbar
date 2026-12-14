@@ -33,6 +33,7 @@ type adminClient struct {
 	authorization     string
 	configMutation    chan struct{}
 	configTransitions map[string]configTransition
+	configHeads       map[string]string
 	hookNamesETag     string
 	hookNames         map[string]struct{}
 }
@@ -49,6 +50,7 @@ func newAdminClient(endpoint, token string, httpClient *http.Client) *adminClien
 		authorization:     "Bearer " + token,
 		configMutation:    make(chan struct{}, 1),
 		configTransitions: make(map[string]configTransition),
+		configHeads:       make(map[string]string),
 	}
 }
 
@@ -77,10 +79,25 @@ func (c *adminClient) unlockConfigMutation() {
 // resolveConfigETag follows only this client's acknowledged mutations.
 // The caller must hold the config mutation lock when accessing the chain.
 func (c *adminClient) resolveConfigETag(etag string) string {
-	for transition := c.configTransitions[etag]; transition.next != ""; transition = c.configTransitions[etag] {
-		etag = transition.next
+	head := etag
+	hops := 0
+	for ; ; hops++ {
+		next := c.configHeads[head]
+		if next == "" {
+			break
+		}
+		if hops == len(c.configHeads) {
+			return etag
+		}
+		head = next
 	}
-	return etag
+	// Compress the lookup path while retaining every transition for hook proof.
+	for node := etag; hops > 1; hops-- {
+		next := c.configHeads[node]
+		c.configHeads[node] = head
+		node = next
+	}
+	return head
 }
 
 // resolveHookSettingsETag advances proof only across writes to other hooks.
@@ -99,6 +116,7 @@ func (c *adminClient) recordConfigTransition(before, after string) {
 func (c *adminClient) recordHookTransition(before, after, name string) {
 	if nextConfigGeneration(before, after) {
 		c.configTransitions[before] = configTransition{next: after, hookName: name}
+		c.configHeads[before] = after
 	}
 }
 
