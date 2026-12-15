@@ -12,8 +12,8 @@ case "$(uname -sm)" in
 esac
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/busbar-mirror-XXXXXX")
-hdr="${TMPDIR:-/tmp}/job-token-${CI_JOB_ID:-$$}.h"
-cleanup() { rm -rf "$work" "$hdr"; }
+hdr="$work/job-token.h"
+cleanup() { rm -rf "$work"; }
 trap cleanup EXIT INT TERM
 
 (umask 077; printf 'JOB-TOKEN: %s\n' "$CI_JOB_TOKEN" > "$hdr")
