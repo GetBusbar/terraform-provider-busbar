@@ -23,14 +23,17 @@ A GitOps singleton that owns the running busbar config and applies it wholesale 
 resource "busbar_config" "running" {
   document = jsonencode({
     config = {
-      models = {
-        "claude-sonnet" = { provider = "anthropic", max_concurrent = 8, max_requests = -1 }
+      config_version = 1
+      pools = {
+        models = {
+          "claude-sonnet" = { provider = "anthropic", max_concurrent = 8, max_requests = -1 }
+        }
       }
       providers = {
         anthropic = { api_key = { env = "ANTHROPIC_API_KEY" } }
       }
       "identity-providers" = {
-        "admin-tokens" = { module = "admin-tokens", token = { env = "BUSBAR_ADMIN_TOKEN" } }
+        "admin-tokens" = { module = "admin-tokens", settings = { sha256 = "$${BUSBAR_ADMIN_TOKEN_SHA256}" } }
       }
       auth = {
         chain      = ["keys"]

@@ -93,6 +93,7 @@ case "$mode" in
     jq -n '{anthropic: {protocol: "anthropic", base_url: "https://api.anthropic.com"}}' \
       > "$state_dir/providers.json"
     jq -n --arg state "$state_dir" --arg module "$module" '{
+      config_version: 1,
       providers_file: ($state + "/providers.json"),
       listen: "127.0.0.1:8080",
       admin_listen: "127.0.0.1:8081",
@@ -100,7 +101,7 @@ case "$mode" in
       store: {module: "memory"},
       plugins: {enabled: true, dir: ($state + "/plugins")},
       "identity-providers": {
-        "admin-tokens": {module: "admin-tokens", token: {env: "BUSBAR_ADMIN_TOKEN"}}
+        "admin-tokens": {module: "admin-tokens", settings: {sha256: "${BUSBAR_ADMIN_TOKEN_SHA256}"}}
       },
       auth: {
         chain: ["keys"],
@@ -108,7 +109,7 @@ case "$mode" in
         admin_auth: ["admin-tokens"]
       },
       providers: {anthropic: {api_key: {env: "ANTHROPIC_API_KEY"}}},
-      models: {"test-model": {provider: "anthropic", max_concurrent: 1}},
+      pools: {models: {"test-model": {provider: "anthropic", max_concurrent: 1}}},
       hooks: {"tfacc-fixture-proof": {kind: "gate", module: $module, settings: {threshold: 0.5}}}
     }' > "$state_dir/config.yaml"
     # Per-run admin credential, generated here and never committed.
@@ -117,8 +118,15 @@ case "$mode" in
     else
       admin_token=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
     fi
+    if command -v sha256sum >/dev/null 2>&1; then
+      admin_token_sha256=$(printf '%s' "$admin_token" | sha256sum | awk '{print $1}')
+    elif command -v shasum >/dev/null 2>&1; then
+      admin_token_sha256=$(printf '%s' "$admin_token" | shasum -a 256 | awk '{print $1}')
+    else
+      admin_token_sha256=$(printf '%s' "$admin_token" | openssl dgst -sha256 -r | awk '{print $1}')
+    fi
     admin_header="Authorization: Bearer $admin_token"
-    ANTHROPIC_API_KEY=dummy BUSBAR_ADMIN_TOKEN="$admin_token" \
+    ANTHROPIC_API_KEY=dummy BUSBAR_ADMIN_TOKEN_SHA256="$admin_token_sha256" \
       BUSBAR_CONFIG="$state_dir/config.yaml" \
       "$gateway" > "$state_dir/busbar.log" 2>&1 &
     pid=$!

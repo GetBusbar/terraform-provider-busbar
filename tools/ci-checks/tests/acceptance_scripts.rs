@@ -63,8 +63,8 @@ esac
 const FAKE_GATEWAY: &str = r#"#!/usr/bin/env bash
 if [ "${1:-}" = --generate-signing-key ]; then echo test-key; exit; fi
 set -eu
-: "${BUSBAR_ADMIN_TOKEN:?}"
-printf '%s\n' "$BUSBAR_ADMIN_TOKEN" > "$CHILD_PID_FILE.token"
+: "${BUSBAR_ADMIN_TOKEN_SHA256:?}"
+printf '%s\n' "$BUSBAR_ADMIN_TOKEN_SHA256" > "$CHILD_PID_FILE.token_sha256"
 printf '%s\n' "$$" > "$CHILD_PID_FILE.pending"
 mv "$CHILD_PID_FILE.pending" "$CHILD_PID_FILE"
 exec sleep 120
@@ -96,7 +96,14 @@ while [ ! -s "$CHILD_PID_FILE" ] && [ "$limit" -gt 0 ]; do
 done
 [ -s "$CHILD_PID_FILE" ] || exit 22
 kill -0 "$(cat "$CHILD_PID_FILE")" || exit 22
-[ "$header" = "Authorization: Bearer $(cat "$CHILD_PID_FILE.token")" ] || exit 22
+token=${header#"Authorization: Bearer "}
+[ "$token" != "$header" ] || exit 22
+if command -v sha256sum >/dev/null 2>&1; then
+  got_sha256=$(printf '%s' "$token" | sha256sum | awk '{print $1}')
+else
+  got_sha256=$(printf '%s' "$token" | shasum -a 256 | awk '{print $1}')
+fi
+[ "$got_sha256" = "$(cat "$CHILD_PID_FILE.token_sha256")" ] || exit 22
 cat "$document"
 "#;
 
@@ -452,8 +459,11 @@ fn boot_requires_archive_and_checks_live_module() {
     let config = fs::read_to_string(f.state.join("config.yaml")).unwrap();
     assert!(!config.contains("allow_unsigned"));
     let compact = strip_whitespace(&config);
+    assert!(compact.contains(r#""config_version":1"#));
     assert!(compact.contains(r#""admin_require_mtls":false"#));
+    assert!(compact.contains(r#""settings":{"sha256":"${BUSBAR_ADMIN_TOKEN_SHA256}"}"#));
     assert!(compact.contains(r#""admin_auth":["admin-tokens"]"#));
+    assert!(compact.contains(r#""pools":{"models":{"test-model":"#));
     assert!(compact.contains(&format!(
         r#""providers_file":"{}/providers.json""#,
         f.state.display()
