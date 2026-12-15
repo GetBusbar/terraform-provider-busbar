@@ -611,7 +611,7 @@ fn ci_config_rejects_workflow_rule_changes_and_missing_job_timeout() {
         assert!(String::from_utf8_lossy(&result.stdout).contains("workflow rules changed"));
     }
 
-    let suppression = "    - if: '$CI_OPEN_MERGE_REQUESTS && $CI_PIPELINE_SOURCE == \"push\"'\n      when: never\n";
+    let suppression = "    - if: '$CI_OPEN_MERGE_REQUESTS && $CI_PIPELINE_SOURCE == \"push\" && $CI_COMMIT_BRANCH !~ /^(dev|qa|main)$/'\n      when: never\n";
     let dev = "    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'\n      variables: {CACHE_POLICY: pull-push}";
     let no_action = original.replace(suppression, suppression.lines().next().unwrap());
     assert!(!run(&no_action).status.success());
