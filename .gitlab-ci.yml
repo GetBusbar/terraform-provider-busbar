@@ -21,15 +21,13 @@ workflow:
 stages: [check]
 
 default:
-  tags: ["mac${BUSBAR_POOL_SUFFIX}"] # build, vet and tests use the Darwin arm64 toolchain
+  tags: ["mac"] # build, vet and tests use the Darwin arm64 toolchain
   interruptible: true
   # A hang fails at the timeout and is reported, never retried (stuck_or_timeout_failure would triple it).
   timeout: 3h
   retry: { max: 2, when: [runner_system_failure, scheduler_failure, api_failure] }
 
 variables:
-  BUSBAR_POOL_SUFFIX: ""   # default for MRs and before the protected group variable exists; the protected group variable (infra gitlab/ pool_suffix.tf) overrides it on protected refs
-  BUSBAR_POOL_GUARD_TAG: nix # protected pipelines override this on the guard job itself
   GIT_DEPTH: "1"
   CACHE_POLICY: pull # busbar-ci templates/cache.yml: every pipeline reads the go archive; only the dev pipeline (workflow) writes it
   CACHE_SCOPE: ""
@@ -114,21 +112,16 @@ ci-checks:
   after_script:
     - rm -rf "$CI_CHECKS_JOB_DIR"
 
-# Protected-ref pipelines (dev, main, qa, tags) must use protected runners to keep them apart from shared MR jobs.
-# BUSBAR_POOL_SUFFIX is a protected group variable
-# ("-protected" on protected refs, empty elsewhere), so the Darwin tag is written "mac${BUSBAR_POOL_SUFFIX}".
+# Verify all jobs use clean base runner tags (retired -protected tags and pool-suffix variables are refused).
 ci-pool-tags:
   timeout: 3h
   stage: check
-  tags: ["${BUSBAR_POOL_GUARD_TAG}"]
+  tags: ["nix"]
   interruptible: true
   script:
     - sh scripts/ci/check-pool-tags.sh .gitlab-ci.yml
 
 include:
-  - local: .gitlab/ci/protected-pool-guard.yml
-    rules:
-      - if: '$CI_COMMIT_REF_PROTECTED == "true" && $CI_PIPELINE_SOURCE != "merge_request_event"'
   - project: example-private/busbar-ci
     ref: main
     file: templates/cache.yml # .trusted-go-cache: the shared go archive go-check extends
@@ -136,7 +129,7 @@ include:
 # Scrubbed one-way GitHub mirror (GetBusbar public org only, fail-closed; OpenBao ci-kv role github-mirror / github-mirror-tag).
 mirror:
   stage: check
-  tags: [native-protected]
+  tags: [native]
   timeout: 6h
   needs: []
   cache: []

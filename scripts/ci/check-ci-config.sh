@@ -129,13 +129,12 @@ awk '
   END { exit (section != 4 || bad) }
 ' "$(dirname "$0")/fetch-verified.sh" || fail "fetch-verified.sh must download and reverify only after a cache miss"
 grep -q 'sh scripts/ci/check-pool-tags.sh \.gitlab-ci\.yml' "$f" || fail "ci-pool-tags must invoke scripts/ci/check-pool-tags.sh"
-if CI_COMMIT_REF_PROTECTED=true CI_PIPELINE_SOURCE=push BUSBAR_POOL_GUARD_TAG=mac-protected BUSBAR_POOL_SUFFIX="" \
-  sh "$(dirname "$0")/check-pool-tags.sh" "$f" >/dev/null 2>&1; then
-  fail "check-pool-tags.sh passed on a protected ref when BUSBAR_POOL_SUFFIX was empty"
+sh "$(dirname "$0")/check-pool-tags.sh" "$f" >/dev/null || fail "check-pool-tags.sh failed on $f"
+tmp_bad=$(mktemp)
+trap 'rm -f "$tmp_bad"' EXIT
+sed 's/tags: \[native\]/tags: [native-protected]/' "$f" > "$tmp_bad"
+if sh "$(dirname "$0")/check-pool-tags.sh" "$tmp_bad" >/dev/null 2>&1; then
+  fail "check-pool-tags.sh passed when a retired -protected tag was present"
 fi
-CI_COMMIT_REF_PROTECTED=true CI_PIPELINE_SOURCE=push BUSBAR_POOL_GUARD_TAG=mac-protected BUSBAR_POOL_SUFFIX="-protected" \
-  sh "$(dirname "$0")/check-pool-tags.sh" "$f" >/dev/null || fail "check-pool-tags.sh failed on a valid protected ref"
-CI_COMMIT_REF_PROTECTED=false CI_PIPELINE_SOURCE=merge_request_event BUSBAR_POOL_GUARD_TAG=nix BUSBAR_POOL_SUFFIX="" \
-  sh "$(dirname "$0")/check-pool-tags.sh" "$f" >/dev/null || fail "check-pool-tags.sh failed on a valid MR ref"
 [ "$rc" -eq 0 ] && echo "OK: $f workflow, retry, timeout and go archive rules"
 exit "$rc"
