@@ -175,6 +175,7 @@ func TestHookReadEscapesIdentity(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got.Store(r.URL.EscapedPath())
 		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"error":{"code":"not_found","reason":"unknown_resource","message":"hook not found"}}`)
 	}))
 	defer server.Close()
 	var r hookResource
@@ -194,6 +195,61 @@ func TestHookReadEscapesIdentity(t *testing.T) {
 	}
 	if got.Load() != "/api/v1/admin/hooks/name%3Fquery%23fragment" {
 		t.Fatalf("wrong resource path %v", got.Load())
+	}
+}
+
+func TestHookReadDistinguishesNotFoundReasons(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		body       string
+		wantRemove bool
+	}{
+		{"unknown_resource", `{"error":{"code":"not_found","reason":"unknown_resource","message":"hook not found"}}`, true},
+		{"governance_off", `{"error":{"code":"not_found","reason":"governance_off","message":"governance is not enabled"}}`, false},
+		{"missing_reason", `{"error":{"code":"not_found","message":"proxy 404"}}`, false},
+		{"no_envelope", `404 page not found`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.EscapedPath() != adminPrefix+"/hooks/observer" {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.EscapedPath())
+				}
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer server.Close()
+			var r hookResource
+			r.client = newAdminClient(server.URL, "token", server.Client())
+			ctx := context.Background()
+			var schemaResp resource.SchemaResponse
+			r.Schema(ctx, resource.SchemaRequest{}, &schemaResp)
+			state := tfsdk.State{Schema: schemaResp.Schema}
+			m := nullHookModel("observer")
+			m.Settings = types.StringValue(`{"token":"write-only"}`)
+			if diags := state.Set(ctx, &m); diags.HasError() {
+				t.Fatal(diags)
+			}
+			response := resource.ReadResponse{State: state}
+			r.Read(ctx, resource.ReadRequest{State: state}, &response)
+			if tc.wantRemove {
+				assertDiagnostic(t, response.Diagnostics, "")
+				if !response.State.Raw.IsNull() {
+					t.Fatal("read retained state for a confirmed missing hook")
+				}
+				return
+			}
+			assertDiagnostic(t, response.Diagnostics, "busbar returned an error reading the hook")
+			if !strings.Contains(response.Diagnostics.Errors()[0].Detail(), "preserving hook state") {
+				t.Fatalf("diagnostic did not say state is preserved: %v", response.Diagnostics)
+			}
+			if strings.Contains(response.Diagnostics.Errors()[0].Detail(), "proxy 404") ||
+				strings.Contains(response.Diagnostics.Errors()[0].Detail(), "page not found") {
+				t.Fatalf("diagnostic leaked response text: %v", response.Diagnostics)
+			}
+			if !response.State.Raw.Equal(state.Raw) {
+				t.Fatal("read changed hook state after an unconfirmed 404")
+			}
+		})
 	}
 }
 

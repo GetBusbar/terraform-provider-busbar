@@ -533,7 +533,14 @@ func (r *hookResource) Read(ctx context.Context, req resource.ReadRequest, resp 
 		return
 	}
 	if httpResp.StatusCode == http.StatusNotFound {
-		resp.State.RemoveResource(ctx)
+		if httpResp.errorReason() == "unknown_resource" {
+			resp.State.RemoveResource(ctx)
+			return
+		}
+		resp.Diagnostics.AddError(
+			"busbar returned an error reading the hook",
+			fmt.Sprintf("GET /api/v1/admin/hooks/%s returned 404 without reason unknown_resource: %s; preserving hook state", state.Name.ValueString(), httpResp.errorMessage()),
+		)
 		return
 	}
 	if httpResp.StatusCode != http.StatusOK {
