@@ -304,7 +304,7 @@ func (r *adminResponse) ambiguousConflict() bool {
 		return false
 	}
 	code := r.errorCode()
-	return code == "mutation_applied" || strings.TrimSpace(code) == ""
+	return code == "mutation_applied" || r.errorReason() == "mutation_applied" || strings.TrimSpace(code) == ""
 }
 
 func (r *adminResponse) versionConflict() bool {

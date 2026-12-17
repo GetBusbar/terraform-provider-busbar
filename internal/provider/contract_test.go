@@ -191,6 +191,9 @@ func TestOpenAPIContract(t *testing.T) {
 	assertNamesInContract(t, "info warning", jsonNames(reflect.Zero(reflect.TypeOf(infoResponse{}.Warnings).Elem()).Interface()), doc.componentProperties(t, warningSchema))
 	assertNamesInContract(t, "config apply view", jsonNames(applyConfigView{}), doc.componentProperties(t, "ConfigApplyView"))
 	assertNamesInContract(t, "effective config view", jsonNames(effectiveConfigView{}), doc.componentProperties(t, "EffectiveConfigView"))
+	assertNamesInContract(t, "operation receipt view", jsonNames(operationReceiptView{}), doc.componentProperties(t, "OperationView"))
+	assertNamesInContract(t, "hook registry page", jsonNames(hookRegistryPageView{}), doc.componentProperties(t, "Page_HookView"))
+	assertNamesInContract(t, "hook registry item", jsonNames(hookRegistryItemView{}), doc.componentProperties(t, "HookView"))
 }
 
 // 1.6.0 accepts the admin credential only as Authorization: Bearer and refuses

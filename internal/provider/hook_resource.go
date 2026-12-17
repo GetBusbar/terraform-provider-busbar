@@ -188,7 +188,7 @@ func (r *hookResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 	resp.Schema = schema.Schema{
 		Description: "A routing hook backed by an installed signed plugin (POST/GET/PUT/DELETE /api/v1/admin/hooks). Creating a hook requires the get_hooks and post_hooks admin verbs. The grant fields kind, prompt, and user are immutable; changing them replaces the hook. Settings are sensitive and write-only on current gateways; import cannot recover them.",
 		Attributes: map[string]schema.Attribute{
-			"module": schema.StringAttribute{Required: true, Description: "Signed hook plugin name or alias installed on the gateway."},
+			"module": schema.StringAttribute{Required: true, Description: "Canonical installed signed hook plugin name on the gateway (not an alias; the gateway reports the canonical plugin name in transport.target)."},
 			"name": schema.StringAttribute{
 				Required:    true,
 				Description: "Unique hook name (<= 256 chars; not a reserved terminal name). Immutable; changing it replaces the hook.",
@@ -487,6 +487,21 @@ func hookIdentityMatches(view hookView, name, module, kind, prompt, user string)
 		target != nil && *target == module && *view.Prompt == prompt && *view.User == user
 }
 
+const (
+	maxHookRegistryNameBytes   = 256
+	maxHookRegistryCursorBytes = 4096
+	maxHookRegistryScanBytes   = 8 << 20
+)
+
+type hookRegistryItemView struct {
+	Name string `json:"name"`
+}
+
+type hookRegistryPageView struct {
+	Items []hookRegistryItemView `json:"items"`
+	Next  json.RawMessage        `json:"next_cursor"`
+}
+
 // hookCreateVersion uses a generation-bound snapshot or reads every registry page.
 func (r *hookResource) hookCreateVersion(ctx context.Context, name string) (string, bool, error) {
 	if version := r.client.hookNamesETag; version != "" {
@@ -500,7 +515,7 @@ func (r *hookResource) hookCreateVersion(ctx context.Context, name string) (stri
 	scanCtx, cancel := context.WithTimeout(ctx, hookRegistryScanTimeout)
 	defer cancel()
 	var version, cursor string
-	var count int
+	var count, scanBytes int
 	names := make(map[string]struct{})
 	seen := make(map[string]bool)
 	for pageNumber := 1; ; pageNumber++ {
@@ -525,12 +540,7 @@ func (r *hookResource) hookCreateVersion(ctx context.Context, name string) (stri
 			return "", false, fmt.Errorf("could not read the hook registry at a single configuration generation")
 		}
 		version = response.ETag
-		var page struct {
-			Items []struct {
-				Name string `json:"name"`
-			} `json:"items"`
-			Next json.RawMessage `json:"next_cursor"`
-		}
+		var page hookRegistryPageView
 		if err := response.decode(&page); err != nil {
 			return "", false, err
 		}
@@ -545,7 +555,16 @@ func (r *hookResource) hookCreateVersion(ctx context.Context, name string) (stri
 			if hook.Name == "" {
 				return "", false, fmt.Errorf("the gateway omitted a hook name")
 			}
-			names[hook.Name] = struct{}{}
+			if len(hook.Name) > maxHookRegistryNameBytes {
+				return "", false, fmt.Errorf("the gateway returned an oversized hook name")
+			}
+			if _, ok := names[hook.Name]; !ok {
+				scanBytes += len(hook.Name)
+				if scanBytes > maxHookRegistryScanBytes {
+					return "", false, fmt.Errorf("hook registry scan exceeded %d bytes; check the gateway pagination before retrying", maxHookRegistryScanBytes)
+				}
+				names[hook.Name] = struct{}{}
+			}
 		}
 		var next *string
 		if err := json.Unmarshal(page.Next, &next); err != nil {
@@ -559,8 +578,12 @@ func (r *hookResource) hookCreateVersion(ctx context.Context, name string) (stri
 			return version, false, nil
 		}
 		cursor = *next
-		if cursor == "" || seen[cursor] {
+		if cursor == "" || len(cursor) > maxHookRegistryCursorBytes || seen[cursor] {
 			return "", false, fmt.Errorf("the gateway returned an invalid hook registry cursor")
+		}
+		scanBytes += len(cursor)
+		if scanBytes > maxHookRegistryScanBytes {
+			return "", false, fmt.Errorf("hook registry scan exceeded %d bytes; check the gateway pagination before retrying", maxHookRegistryScanBytes)
 		}
 		seen[cursor] = true
 	}

@@ -32,7 +32,7 @@ resource "busbar_hook" "ranker" {
 ### Required
 
 - `kind` (String) Transport contract: tap (fire-and-forget, non-blocking) or gate (blocking, may rewrite/reject). Immutable grant; changing it replaces the hook.
-- `module` (String) Signed hook plugin name or alias installed on the gateway.
+- `module` (String) Canonical installed signed hook plugin name on the gateway (not an alias; the gateway reports the canonical plugin name in transport.target).
 - `name` (String) Unique hook name (<= 256 chars; not a reserved terminal name). Immutable; changing it replaces the hook.
 
 ### Optional

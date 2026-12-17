@@ -681,6 +681,44 @@ func TestProviderConfigureRejectsCleartextRemoteAndWhitespaceToken(t *testing.T)
 			t.Fatalf("expected whitespace token %q to be rejected", badToken)
 		}
 	}
+
+	for _, badEndpoint := range []string{
+		"https://op:pw@gw.example",
+		"https://gw.example/?x=1",
+		"https://gw.example/?",
+		"https://gw.example/#frag",
+		"ftp://gw.example",
+		"/api/v1/admin",
+		"https://",
+	} {
+		resp := configure(busbarProviderModel{
+			Endpoint: types.StringValue(badEndpoint),
+			Token:    types.StringValue("valid-token"),
+		})
+		if !resp.Diagnostics.HasError() {
+			t.Fatalf("expected invalid endpoint %q to be rejected", badEndpoint)
+		}
+		if !strings.Contains(resp.Diagnostics.Errors()[0].Summary(), "Invalid busbar endpoint") {
+			t.Fatalf("endpoint %q produced unexpected diagnostic %v", badEndpoint, resp.Diagnostics)
+		}
+	}
+}
+
+func TestAmbiguousConflictRecognizesGenericEnvelopeMutationAppliedReason(t *testing.T) {
+	resp := &adminResponse{
+		StatusCode: http.StatusConflict,
+		Body:       []byte(`{"error":{"code":"conflict","reason":"mutation_applied"}}`),
+	}
+	if !resp.ambiguousConflict() {
+		t.Fatal("expected HTTP 409 with code=conflict and reason=mutation_applied to be treated as ambiguousConflict")
+	}
+	nonAmbiguous := &adminResponse{
+		StatusCode: http.StatusConflict,
+		Body:       []byte(`{"error":{"code":"conflict","reason":"name_taken"}}`),
+	}
+	if nonAmbiguous.ambiguousConflict() {
+		t.Fatal("expected HTTP 409 with reason=name_taken not to be treated as ambiguousConflict")
+	}
 }
 
 func TestProviderConfigureRejectsExplicitEmptyTokenAndEndpointWithAmbientEnv(t *testing.T) {

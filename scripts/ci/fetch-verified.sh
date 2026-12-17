@@ -13,7 +13,10 @@ if [ -n "$keep" ]; then
   family=
   case "$archive" in
     golangci-lint-*.tar.gz) family='golangci-lint-*.tar.gz' ;;
-    go[0-9]*.tar.gz) family='go[0-9]*.tar.gz' ;;
+    go[0-9]*.tar.gz)
+      plat=$(printf '%s\n' "$archive" | sed -E 's/^go[0-9]+(\.[0-9]+)*\.//')
+      family="go[0-9]*.$plat"
+      ;;
     terraform_*.zip) family='terraform_*.zip' ;;
   esac
   if [ -n "$family" ]; then

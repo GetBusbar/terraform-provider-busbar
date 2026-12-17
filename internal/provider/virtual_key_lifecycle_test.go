@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -369,6 +370,37 @@ func TestKeyStateUpgradeFromV0(t *testing.T) {
 	}
 	if upgraded.Issue.ValueString() != sigv4IssuedKind || upgraded.IssuedPublicID.ValueString() != "AKIA1" || upgraded.IssuedSecret.ValueString() != "private" {
 		t.Fatalf("AWS credential pair not carried as the sigv4 issued credential: %+v", upgraded)
+	}
+	if !upgraded.Enabled.ValueBool() || upgraded.CreatedAt.ValueInt64() != 10 {
+		t.Fatalf("enabled or created_at lost on v0 upgrade: %+v", upgraded)
+	}
+
+	// Non-empty allowed_pools, enabled, and created_at must also carry over verbatim without re-minting.
+	poolsList, listDiags := types.ListValueFrom(ctx, types.StringType, []string{"p1"})
+	if listDiags.HasError() {
+		t.Fatal(listDiags)
+	}
+	priorWithPools := prior
+	priorWithPools.AllowedPools = poolsList
+	priorState2 := tfsdk.State{Schema: *upgrader.PriorSchema}
+	if diagnostics := priorState2.Set(ctx, &priorWithPools); diagnostics.HasError() {
+		t.Fatal(diagnostics)
+	}
+	response2 := resource.UpgradeStateResponse{State: tfsdk.State{Schema: keySchema(t).Schema}}
+	upgrader.StateUpgrader(ctx, resource.UpgradeStateRequest{State: &priorState2}, &response2)
+	if response2.Diagnostics.HasError() {
+		t.Fatal(response2.Diagnostics)
+	}
+	var upgraded2 virtualKeyModel
+	if diagnostics := response2.State.Get(ctx, &upgraded2); diagnostics.HasError() {
+		t.Fatal(diagnostics)
+	}
+	var gotPools []string
+	if diagnostics := upgraded2.AllowedPools.ElementsAs(ctx, &gotPools, false); diagnostics.HasError() {
+		t.Fatal(diagnostics)
+	}
+	if !slices.Equal(gotPools, []string{"p1"}) || !upgraded2.Enabled.ValueBool() || upgraded2.CreatedAt.ValueInt64() != 10 {
+		t.Fatalf("explicit pools/enabled/created_at not preserved on v0 upgrade: pools=%v enabled=%v created_at=%v", gotPools, upgraded2.Enabled, upgraded2.CreatedAt)
 	}
 }
 
@@ -2332,19 +2364,30 @@ func TestKeyReadFailedGetSavesRecoveredReceiptAndProbesIncompleteIssued(t *testi
 		if diags := first.Private.SetKey(ctx, keyPendingMintState, raw); diags.HasError() {
 			t.Fatal(diags)
 		}
+		// Read recovers the strong ETag from the receipt into private state without manual injection.
 		r.Read(ctx, resource.ReadRequest{State: state, Private: first.Private}, &first)
-		assertDiagnostic(t, first.Diagnostics, "Failed to read virtual key")
-		if len(first.Diagnostics.Warnings()) != 0 {
-			t.Fatalf("identical incomplete receipt unexpectedly warned: %v", first.Diagnostics.Warnings())
+		if first.Diagnostics.HasError() {
+			t.Fatalf("Read recovering receipt ETag into private state should warn rather than error: %v", first.Diagnostics)
+		}
+		if len(first.Diagnostics.Warnings()) == 0 {
+			t.Fatal("expected warning when Read persisted newly recovered ETag into private state")
 		}
 
-		// Placeholder destroy with saved pending ETag sends If-Match.
-		rawWithETag, _ := json.Marshal(pendingKeyMint{
-			ActionID: "terraform-mint-act", KeyID: "vk_1", ETag: `"key.1"`, Token: &tok,
-		})
-		if diags := first.Private.SetKey(ctx, keyPendingMintState, rawWithETag); diags.HasError() {
-			t.Fatal(diags)
+		// A second Read with the exact same incomplete receipt (now that ETag is saved) errors without warning.
+		second := resource.ReadResponse{State: state}
+		initializePrivate(&second.Private)
+		if savedRaw, _ := first.Private.GetKey(ctx, keyPendingMintState); len(savedRaw) > 0 {
+			if diags := second.Private.SetKey(ctx, keyPendingMintState, savedRaw); diags.HasError() {
+				t.Fatal(diags)
+			}
 		}
+		r.Read(ctx, resource.ReadRequest{State: state, Private: second.Private}, &second)
+		assertDiagnostic(t, second.Diagnostics, "Failed to read virtual key")
+		if len(second.Diagnostics.Warnings()) != 0 {
+			t.Fatalf("identical incomplete receipt unexpectedly warned: %v", second.Diagnostics.Warnings())
+		}
+
+		// Placeholder destroy uses the ETag saved by Read without manual injection.
 		deleted := resource.DeleteResponse{State: state, Private: first.Private}
 		r.Delete(ctx, resource.DeleteRequest{State: state, Private: first.Private}, &deleted)
 		assertDiagnostic(t, deleted.Diagnostics, "")
