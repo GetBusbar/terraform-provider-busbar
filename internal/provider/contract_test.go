@@ -165,17 +165,30 @@ func TestOpenAPIContract(t *testing.T) {
 	assertNamesInContract(t, "info view", jsonNames(infoResponse{}), doc.componentProperties(t, "InfoView"))
 	var infoSchema struct {
 		Properties map[string]struct {
-			Ref string `json:"$ref"`
+			Ref   string `json:"$ref"`
+			Items struct {
+				Ref string `json:"$ref"`
+			} `json:"items"`
 		} `json:"properties"`
 	}
 	if err := json.Unmarshal(doc.Components.Schemas["InfoView"], &infoSchema); err != nil {
 		t.Fatal(err)
 	}
+	buildSchema, ok := strings.CutPrefix(infoSchema.Properties["build"].Ref, "#/components/schemas/")
+	if !ok {
+		t.Fatal("InfoView.build does not reference a component schema")
+	}
+	assertNamesInContract(t, "info build", jsonNames(infoResponse{}.Build), doc.componentProperties(t, buildSchema))
 	cryptoSchema, ok := strings.CutPrefix(infoSchema.Properties["crypto"].Ref, "#/components/schemas/")
 	if !ok {
 		t.Fatal("InfoView.crypto does not reference a component schema")
 	}
 	assertNamesInContract(t, "info crypto", jsonNames(infoResponse{}.Crypto), doc.componentProperties(t, cryptoSchema))
+	warningSchema, ok := strings.CutPrefix(infoSchema.Properties["warnings"].Items.Ref, "#/components/schemas/")
+	if !ok {
+		t.Fatal("InfoView.warnings.items does not reference a component schema")
+	}
+	assertNamesInContract(t, "info warning", jsonNames(reflect.Zero(reflect.TypeOf(infoResponse{}.Warnings).Elem()).Interface()), doc.componentProperties(t, warningSchema))
 	assertNamesInContract(t, "config apply view", jsonNames(applyConfigView{}), doc.componentProperties(t, "ConfigApplyView"))
 	assertNamesInContract(t, "effective config view", jsonNames(effectiveConfigView{}), doc.componentProperties(t, "EffectiveConfigView"))
 }
