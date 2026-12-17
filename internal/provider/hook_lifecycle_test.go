@@ -472,14 +472,26 @@ func TestHookCreateTreatsNon4xxNon201AsAmbiguous(t *testing.T) {
 		wantDetail   string
 	}{
 		{
-			name:         "504_recovered_by_readback",
+			// A matching next-generation readback may be another writer's hook.
+			name:         "504_unconfirmed_even_when_readback_matches",
 			postStatus:   http.StatusGatewayTimeout,
 			postETag:     hookGeneration8,
 			readStatus:   http.StatusOK,
 			readETag:     hookGeneration8,
 			readBody:     observerView,
-			wantTracking: true,
-			wantWarning:  "Recovered hook registration",
+			wantTracking: false,
+			wantError:    "Hook registration could not be confirmed",
+			wantDetail:   "import",
+		},
+		{
+			name:         "200_replaced_is_not_a_registration",
+			postStatus:   http.StatusOK,
+			readStatus:   http.StatusOK,
+			readETag:     hookGeneration8,
+			readBody:     observerView,
+			wantTracking: false,
+			wantError:    "Hook registration could not be confirmed",
+			wantDetail:   "HTTP 201",
 		},
 		{
 			name:         "502_unconfirmed_when_readback_unavailable",
@@ -500,13 +512,13 @@ func TestHookCreateTreatsNon4xxNon201AsAmbiguous(t *testing.T) {
 			wantDetail:   "ownership cannot be verified",
 		},
 		{
-			name:         "non_4xx_202_recovered_by_readback",
+			name:         "non_4xx_202_unconfirmed",
 			postStatus:   http.StatusAccepted,
 			readStatus:   http.StatusOK,
 			readETag:     hookGeneration8,
 			readBody:     observerView,
-			wantTracking: true,
-			wantWarning:  "Recovered hook registration",
+			wantTracking: false,
+			wantError:    "Hook registration could not be confirmed",
 		},
 		{
 			name:         "400_definite_rejection_skips_readback",
@@ -552,10 +564,8 @@ func TestHookCreateTreatsNon4xxNon201AsAmbiguous(t *testing.T) {
 			r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Schema: planned.Schema, Raw: planned.Raw}}, &response)
 			assertDiagnostic(t, response.Diagnostics, tc.wantError)
 
-			wantReadbacks := int32(1)
-			if tc.postStatus >= 400 && tc.postStatus < 500 {
-				wantReadbacks = 0
-			}
+			// Without a 201 the provider never reads back to claim ownership.
+			wantReadbacks := int32(0)
 			if posts.Load() != 1 || readbacks.Load() != wantReadbacks {
 				t.Fatalf("POSTs = %d, readbacks = %d, want 1 and %d", posts.Load(), readbacks.Load(), wantReadbacks)
 			}

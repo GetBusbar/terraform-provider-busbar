@@ -714,13 +714,9 @@ func TestVirtualKeyDeleteIdempotent(t *testing.T) {
 		{"forbidden", http.StatusForbidden, `{"error":{"code":"forbidden"}}`, true},
 	} {
 		// A refreshed key carries its strong ETag, so the conditional delete is
-		// the normal path; an imported or legacy key deletes unconditionally.
-		for _, storedETag := range []string{`"key.7"`, ""} {
-			name := tc.name + "/unconditional"
-			if storedETag != "" {
-				name = tc.name + "/if_match"
-			}
-			t.Run(name, func(t *testing.T) {
+		// the normal path; state without one is covered by TestVirtualKeyDeleteWithoutSavedVersion.
+		for _, storedETag := range []string{`"key.7"`} {
+			t.Run(tc.name+"/if_match", func(t *testing.T) {
 				var gotMethod, gotPath, gotIfMatch atomic.Value
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					gotMethod.Store(r.Method)

@@ -161,6 +161,7 @@ func TestOpenAPIContract(t *testing.T) {
 		return name == "token" || name == "issued"
 	})
 	assertNamesInContract(t, "key view", append(refreshNames, "credentials"), doc.componentProperties(t, "KeyView"))
+	assertNamesInContract(t, "key rotation", jsonNames(keyRotationView{}), doc.componentProperties(t, "KeyRotationView"))
 	assertNamesInContract(t, "hook view", jsonNames(hookView{}), doc.componentProperties(t, "HookView"))
 	assertNamesInContract(t, "hook transport", jsonNames(hookTransport{}), doc.componentProperties(t, "HookTransportView"))
 	assertNamesInContract(t, "info view", jsonNames(infoResponse{}), doc.componentProperties(t, "InfoView"))

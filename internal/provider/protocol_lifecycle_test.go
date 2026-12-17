@@ -450,12 +450,18 @@ func TestProtocolImportedHookWithoutSettingsUpdatesWithoutPlanInconsistency(t *t
 			_, _ = fmt.Fprintf(w, `{"prompt":"no","user":"no","priority":0,"on_error":"nothing","timeout_ms":50,"global":false,"fires_at":[],"groups":[],"signals":[],"settings_keys":[],"attachments":[],"name":"gate-empty","kind":"gate","transport":{"kind":"plugin","target":"tfacc-gate"},"phase":[],"on_empty":%s,"default":false}`, onEmptyJSON)
 		case req.Method == http.MethodPut && req.URL.Path == adminPrefix+"/hooks/gate-empty":
 			puts.Add(1)
-			var body map[string]any
+			// Settings ride inside config, so assert at that nesting level.
+			var body struct {
+				Config map[string]json.RawMessage `json:"config"`
+			}
 			if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
 				t.Errorf("decode hook PUT body: %v", err)
 			}
-			if _, hasSettings := body["settings"]; hasSettings {
-				t.Errorf("expected omitted settings on PUT, got %#v", body["settings"])
+			if body.Config == nil {
+				t.Error("hook PUT body has no config object")
+			}
+			if settings, hasSettings := body.Config["settings"]; hasSettings {
+				t.Errorf("expected omitted config.settings on PUT, got %s", settings)
 			}
 			onEmptyJSON = `null`
 			w.Header().Set("ETag", `"cfg.2"`)

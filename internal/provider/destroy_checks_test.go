@@ -177,12 +177,13 @@ func testAccCheckDestroyed(resourceType, collection, identity string, tombstones
 			}
 			if tombstones && response.StatusCode == http.StatusOK {
 				var view struct {
+					ID    string `json:"id"`
 					State string `json:"state"`
 				}
 				if err := response.decode(&view); err != nil {
 					return err
 				}
-				if view.State == "tombstoned" {
+				if view.State == "tombstoned" && view.ID == id {
 					continue
 				}
 			}
