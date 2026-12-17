@@ -47,6 +47,24 @@ type pendingKeyMint struct {
 	Issued []issuedCredential `json:"issued,omitempty"`
 }
 
+// gatewayKeyID reports whether a key ID the gateway minted is a well-formed
+// identifier. Gateway IDs reach state and diagnostics, so anything outside a
+// strict printable charset (control or escape bytes, an overlong value, or a
+// pending-mint placeholder) is treated as a malformed response.
+func gatewayKeyID(id string) bool {
+	if id == "" || len(id) > 128 || strings.HasPrefix(id, pendingMintPrefix) {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		switch c := id[i]; {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '_', c == '.', c == ':', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func virtualKeyPath(id string) string {
 	return virtualKeysPath + "/" + url.PathEscape(id)
 }
@@ -850,7 +868,7 @@ func (r *virtualKeyResource) postMint(ctx context.Context, action string, payloa
 	if response.StatusCode == http.StatusCreated {
 		var view keyView
 		decodeErr := response.decode(&view)
-		if view.ID != "" && !strings.HasPrefix(view.ID, pendingMintPrefix) {
+		if gatewayKeyID(view.ID) {
 			if decodeErr != nil {
 				// The ID can still identify the key, but its metadata
 				// must come from a successful readback.
@@ -859,7 +877,7 @@ func (r *virtualKeyResource) postMint(ctx context.Context, action string, payloa
 			view.ETag = keyETag(response, &view)
 			return &view, false, nil
 		}
-		return nil, true, fmt.Errorf("the gateway omitted the key identity")
+		return nil, true, fmt.Errorf("the gateway omitted the key identity or returned a malformed one")
 	}
 	uncertain := response.StatusCode >= 500 ||
 		(response.StatusCode == http.StatusConflict && (!initial || response.ambiguousConflict()))
@@ -1016,7 +1034,7 @@ func (r *virtualKeyResource) resolveMint(ctx context.Context, action string) (*k
 			}
 			var minted keyView
 			if receipt.State == "applied" && receipt.Status == http.StatusCreated && json.Unmarshal(receipt.Response, &minted) == nil &&
-				minted.ID != "" && !strings.HasPrefix(minted.ID, pendingMintPrefix) {
+				gatewayKeyID(minted.ID) {
 				return &minted, true, nil
 			}
 		}
