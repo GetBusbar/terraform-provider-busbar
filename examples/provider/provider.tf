@@ -1,7 +1,8 @@
 terraform {
   required_providers {
     busbar = {
-      source = "GetBusbar/busbar"
+      source  = "GetBusbar/busbar"
+      version = ">= 0.2.5"
     }
   }
 }
