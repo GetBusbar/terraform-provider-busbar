@@ -86,7 +86,10 @@ func testAccCheckDestroyed(resourceType, collection, identity string, tombstones
 				return err
 			}
 			if response.StatusCode == http.StatusNotFound {
-				continue
+				if response.errorReason() == "unknown_resource" {
+					continue
+				}
+				return fmt.Errorf("%s destroy check got 404 without reason unknown_resource (reason=%q): %s", resourceType, response.errorReason(), response.errorMessage())
 			}
 			if tombstones && response.StatusCode == http.StatusOK {
 				var view struct {

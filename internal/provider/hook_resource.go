@@ -898,7 +898,14 @@ func (r *hookResource) Delete(ctx context.Context, req resource.DeleteRequest, r
 			}
 		}
 		r.client.recordHookMutation(version, next, state.Name.ValueString(), false)
-	} else if httpResp.StatusCode != http.StatusNotFound {
+	} else if httpResp.StatusCode == http.StatusNotFound {
+		if httpResp.errorReason() != "unknown_resource" {
+			resp.Diagnostics.AddError(
+				"busbar rejected the hook delete",
+				fmt.Sprintf("DELETE /api/v1/admin/hooks/%s returned 404 without reason unknown_resource: %s; preserving hook state", state.Name.ValueString(), httpResp.errorMessage()),
+			)
+		}
+	} else {
 		resp.Diagnostics.AddError(
 			"busbar rejected the hook delete",
 			fmt.Sprintf("DELETE /api/v1/admin/hooks/%s returned %d: %s", state.Name.ValueString(), httpResp.StatusCode, httpResp.errorMessage()),
