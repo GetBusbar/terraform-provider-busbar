@@ -15,7 +15,8 @@ Manage a busbar LLM gateway through its admin API.
 terraform {
   required_providers {
     busbar = {
-      source = "GetBusbar/busbar"
+      source  = "GetBusbar/busbar"
+      version = ">= 0.2.5"
     }
   }
 }
