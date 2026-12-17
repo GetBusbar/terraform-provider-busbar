@@ -519,46 +519,104 @@ func TestVirtualKeyDeleteIdempotent(t *testing.T) {
 		{"server_error", http.StatusInternalServerError, `{"error":{"code":"internal"}}`, true},
 		{"forbidden", http.StatusForbidden, `{"error":{"code":"forbidden"}}`, true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var gotMethod, gotPath atomic.Value
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				gotMethod.Store(r.Method)
-				gotPath.Store(r.URL.EscapedPath())
-				w.WriteHeader(tc.status)
-				if tc.body != "" {
-					_, _ = io.WriteString(w, tc.body)
+		// A refreshed key carries its strong ETag, so the conditional delete is
+		// the normal path; an imported or legacy key deletes unconditionally.
+		for _, storedETag := range []string{`"key.7"`, ""} {
+			name := tc.name + "/unconditional"
+			if storedETag != "" {
+				name = tc.name + "/if_match"
+			}
+			t.Run(name, func(t *testing.T) {
+				var gotMethod, gotPath, gotIfMatch atomic.Value
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					gotMethod.Store(r.Method)
+					gotPath.Store(r.URL.EscapedPath())
+					gotIfMatch.Store(r.Header.Get("If-Match"))
+					w.WriteHeader(tc.status)
+					if tc.body != "" {
+						_, _ = io.WriteString(w, tc.body)
+					}
+				}))
+				defer server.Close()
+				r := virtualKeyResource{managedResource: managedResource{client: newAdminClient(server.URL, "token", server.Client())}}
+				ctx := context.Background()
+				var schemaResp resource.SchemaResponse
+				r.Schema(ctx, resource.SchemaRequest{}, &schemaResp)
+				state := tfsdk.State{Schema: schemaResp.Schema}
+				m := nullKeyModel("vk_abc123")
+				if diagnostics := state.Set(ctx, &m); diagnostics.HasError() {
+					t.Fatal(diagnostics)
 				}
-			}))
-			defer server.Close()
-			r := virtualKeyResource{managedResource: managedResource{client: newAdminClient(server.URL, "token", server.Client())}}
-			ctx := context.Background()
-			var schemaResp resource.SchemaResponse
-			r.Schema(ctx, resource.SchemaRequest{}, &schemaResp)
-			state := tfsdk.State{Schema: schemaResp.Schema}
-			m := nullKeyModel("vk_abc123")
-			if diagnostics := state.Set(ctx, &m); diagnostics.HasError() {
-				t.Fatal(diagnostics)
-			}
-			deleteReq := resource.DeleteRequest{State: state}
-			initializePrivate(&deleteReq.Private)
-			if diags := deleteReq.Private.SetKey(ctx, hookETagState, encodeETag(hookGeneration7)); diags.HasError() {
-				t.Fatal(diags)
-			}
-			response := resource.DeleteResponse{State: state}
-			r.Delete(ctx, deleteReq, &response)
-			if response.Diagnostics.HasError() != tc.wantError {
-				t.Fatalf("diagnostics error = %v, want %v: %v", response.Diagnostics.HasError(), tc.wantError, response.Diagnostics)
-			}
-			if tc.wantError && !response.State.Raw.Equal(state.Raw) {
-				t.Fatal("delete changed state after a failed request")
-			}
-			if gotMethod.Load() != http.MethodDelete {
-				t.Fatalf("method = %v, want DELETE", gotMethod.Load())
-			}
-			if gotPath.Load() != "/api/v1/admin/keys/vk_abc123" {
-				t.Fatalf("wrong delete path %v", gotPath.Load())
-			}
-		})
+				deleteReq := resource.DeleteRequest{State: state}
+				initializePrivate(&deleteReq.Private)
+				if diags := deleteReq.Private.SetKey(ctx, keyETagState, encodeETag(storedETag)); diags.HasError() {
+					t.Fatal(diags)
+				}
+				response := resource.DeleteResponse{State: state}
+				r.Delete(ctx, deleteReq, &response)
+				if response.Diagnostics.HasError() != tc.wantError {
+					t.Fatalf("diagnostics error = %v, want %v: %v", response.Diagnostics.HasError(), tc.wantError, response.Diagnostics)
+				}
+				if tc.wantError && !response.State.Raw.Equal(state.Raw) {
+					t.Fatal("delete changed state after a failed request")
+				}
+				if gotMethod.Load() != http.MethodDelete {
+					t.Fatalf("method = %v, want DELETE", gotMethod.Load())
+				}
+				if gotPath.Load() != "/api/v1/admin/keys/vk_abc123" {
+					t.Fatalf("wrong delete path %v", gotPath.Load())
+				}
+				if gotIfMatch.Load() != storedETag {
+					t.Fatalf("If-Match = %q, want %q", gotIfMatch.Load(), storedETag)
+				}
+			})
+		}
+	}
+}
+
+// Gateway-minted key IDs reach state and diagnostics, so a create or receipt
+// whose ID carries terminal escape or control bytes is a malformed response.
+func TestGatewayKeyIDRejectsMalformedIDs(t *testing.T) {
+	for _, id := range []string{"vk_1", "vk_0123456789abcdef", "key:prod.1-a", strings.Repeat("a", 128)} {
+		if !gatewayKeyID(id) {
+			t.Errorf("gatewayKeyID(%q) = false, want true", id)
+		}
+	}
+	for _, id := range []string{"", pendingMintPrefix + "act", "vk_\x1b]8;;https://evil\x07", "vk 1", "vk_1\n", "vk/1", "vk_\u00e9", strings.Repeat("a", 129)} {
+		if gatewayKeyID(id) {
+			t.Errorf("gatewayKeyID(%q) = true, want false", id)
+		}
+	}
+
+	const escapeID = `vk_\u001b]8;;https://evil\u0007\u001b[2K`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == adminPrefix+"/keys":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, `{"id":"`+escapeID+`","token":"t"}`)
+		case r.Method == http.MethodGet && r.URL.Path == adminPrefix+"/operations/"+pendingMintPrefix+"act":
+			_, _ = io.WriteString(w, `{"idempotency_key":"`+pendingMintPrefix+`act","state":"applied","status":201,"response":{"id":"`+escapeID+`","token":"t"}}`)
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer server.Close()
+	r := virtualKeyResource{managedResource: managedResource{client: newAdminClient(server.URL, "token", server.Client())}}
+	ctx := context.Background()
+	view, uncertain, err := r.postMint(ctx, pendingMintPrefix+"act", []byte(`{}`), true)
+	if view != nil || !uncertain || err == nil {
+		t.Fatalf("postMint accepted a malformed key ID: view=%v uncertain=%v err=%v", view, uncertain, err)
+	}
+	if strings.ContainsRune(err.Error(), '\x1b') {
+		t.Fatalf("postMint error carries gateway escape bytes: %q", err)
+	}
+	minted, _, err := r.resolveMint(ctx, pendingMintPrefix+"act")
+	if minted != nil {
+		t.Fatalf("resolveMint accepted a malformed key ID %q", minted.ID)
+	}
+	if err == nil || strings.ContainsRune(err.Error(), '\x1b') {
+		t.Fatalf("resolveMint error = %v, want a non-terminal error without gateway escape bytes", err)
 	}
 }
 

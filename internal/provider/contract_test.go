@@ -24,6 +24,7 @@ type openAPIDocument struct {
 	Paths      map[string]map[string]json.RawMessage `json:"paths"`
 	Components struct {
 		Schemas map[string]json.RawMessage `json:"schemas"`
+		Reasons map[string]json.RawMessage `json:"x-busbar-reasons"`
 	} `json:"components"`
 }
 
@@ -194,6 +195,57 @@ func TestOpenAPIContract(t *testing.T) {
 	assertNamesInContract(t, "operation receipt view", jsonNames(operationReceiptView{}), doc.componentProperties(t, "OperationView"))
 	assertNamesInContract(t, "hook registry page", jsonNames(hookRegistryPageView{}), doc.componentProperties(t, "Page_HookView"))
 	assertNamesInContract(t, "hook registry item", jsonNames(hookRegistryItemView{}), doc.componentProperties(t, "HookView"))
+}
+
+// The provider branches on the admin error envelope's code and reason, so their
+// member names, the codes it matches and the reasons it compares against must
+// all exist in the 1.6.0 contract; a rename would otherwise read back as "".
+func TestAdminErrorEnvelopeMatchesContract(t *testing.T) {
+	doc := loadOpenAPI(t)
+	assertNamesInContract(t, "admin error", jsonNames(adminError{}), doc.componentProperties(t, "Error"))
+	var envelope struct {
+		Properties struct {
+			Error json.RawMessage `json:"error"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(doc.Components.Schemas["Error"], &envelope); err != nil {
+		t.Fatal(err)
+	}
+	assertNamesInContract(t, "admin error body", jsonNames(adminError{}.Error), schemaProperties(t, envelope.Properties.Error))
+	var body struct {
+		Properties struct {
+			Code struct {
+				Enum []string `json:"enum"`
+			} `json:"code"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(envelope.Properties.Error, &body); err != nil {
+		t.Fatal(err)
+	}
+	codes := body.Properties.Code.Enum
+	if len(codes) == 0 {
+		t.Fatal("Error.error.code declares no enum")
+	}
+	for _, code := range []string{"version_conflict", "mutation_applied"} {
+		if !slices.Contains(codes, code) {
+			t.Errorf("error code %q the provider matches is not in the 1.6.0 admin contract", code)
+		}
+	}
+	// Every contract code is surfaced by name; anything else is withheld.
+	for _, code := range codes {
+		raw, err := json.Marshal(map[string]map[string]string{"error": {"code": code}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := (&adminResponse{Body: raw}).errorMessage(); got != code {
+			t.Errorf("errorMessage() for contract code %q = %q", code, got)
+		}
+	}
+	for _, reason := range []string{"unknown_resource", "governance_off", "mutation_applied"} {
+		if _, ok := doc.Components.Reasons[reason]; !ok {
+			t.Errorf("error reason %q the provider matches is not in components.x-busbar-reasons", reason)
+		}
+	}
 }
 
 // 1.6.0 accepts the admin credential only as Authorization: Bearer and refuses
