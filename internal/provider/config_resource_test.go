@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -50,9 +51,13 @@ func testAccConfigDocuments(t *testing.T) (string, string) {
 		return fmt.Sprintf("provider \"busbar\" {}\nresource \"busbar_config\" \"test\" {\n document = %s\n}\n", quoteConfigDocument(string(payload)))
 	}
 	initial := document()
-	models, ok := config["models"].(map[string]interface{})
+	pools, ok := config["pools"].(map[string]interface{})
 	if !ok {
-		t.Fatal("acceptance config is missing models")
+		t.Fatal("acceptance config is missing pools")
+	}
+	models, ok := pools["models"].(map[string]interface{})
+	if !ok {
+		t.Fatal("acceptance config is missing pools.models")
 	}
 	model, ok := models["test-model"].(map[string]interface{})
 	if !ok {
@@ -60,6 +65,94 @@ func testAccConfigDocuments(t *testing.T) (string, string) {
 	}
 	model["max_concurrent"] = 2
 	return initial, document()
+}
+
+func TestConfigDocumentsMatchGatewayScriptFixture(t *testing.T) {
+	script, err := os.ReadFile(filepath.Join("..", "..", "scripts", "acceptance", "gateway.sh"))
+	if err != nil {
+		t.Fatalf("read gateway.sh: %v", err)
+	}
+	gatewayModelPattern := regexp.MustCompile(`pools:\s*\{\s*models:\s*\{\s*"test-model":\s*\{[^}]*max_concurrent:\s*1`)
+	if !gatewayModelPattern.Match(script) {
+		t.Fatal("scripts/acceptance/gateway.sh no longer matches pools.models[\"test-model\"].max_concurrent")
+	}
+
+	dir := t.TempDir()
+	providersPath := filepath.Join(dir, "providers.json")
+	if err := os.WriteFile(providersPath, []byte(`{"anthropic":{"protocol":"anthropic","base_url":"https://api.anthropic.com"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(dir, "config.yaml")
+	bootConfig := map[string]interface{}{
+		"config_version":     1,
+		"providers_file":     providersPath,
+		"listen":             "127.0.0.1:8080",
+		"admin_listen":       "127.0.0.1:8081",
+		"admin_require_mtls": false,
+		"store":              map[string]interface{}{"module": "memory"},
+		"plugins":            map[string]interface{}{"enabled": true, "dir": filepath.Join(dir, "plugins")},
+		"providers":          map[string]interface{}{"anthropic": map[string]interface{}{"api_key": map[string]interface{}{"env": "ANTHROPIC_API_KEY"}}},
+		"pools":              map[string]interface{}{"models": map[string]interface{}{"test-model": map[string]interface{}{"provider": "anthropic", "max_concurrent": 1}}},
+		"hooks":              map[string]interface{}{"tfacc-fixture-proof": map[string]interface{}{"kind": "gate", "module": "tfacc-gate", "settings": map[string]interface{}{"threshold": 0.5}}},
+	}
+	encoded, err := json.Marshal(bootConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(configPath, encoded, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TF_ACC", "1")
+	t.Setenv("BUSBAR_TEST_CONFIG_FILE", configPath)
+
+	initialHCL, updatedHCL := testAccConfigDocuments(t)
+	extractMaxConcurrent := func(hclText string) float64 {
+		t.Helper()
+		file, diags := hclsyntax.ParseConfig([]byte(hclText), "test.tf", hcl.InitialPos)
+		if diags.HasErrors() {
+			t.Fatal(diags)
+		}
+		body, ok := file.Body.(*hclsyntax.Body)
+		if !ok || len(body.Blocks) != 2 {
+			t.Fatalf("unexpected HCL structure in %s", hclText)
+		}
+		attr := body.Blocks[1].Body.Attributes["document"]
+		if attr == nil {
+			t.Fatal("missing document attribute")
+		}
+		val, diags := attr.Expr.Value(nil)
+		if diags.HasErrors() {
+			t.Fatal(diags)
+		}
+		var doc struct {
+			Config struct {
+				Pools struct {
+					Models map[string]struct {
+						MaxConcurrent float64 `json:"max_concurrent"`
+					} `json:"models"`
+				} `json:"pools"`
+			} `json:"config"`
+			Providers map[string]interface{} `json:"providers"`
+		}
+		if err := json.Unmarshal([]byte(val.AsString()), &doc); err != nil {
+			t.Fatal(err)
+		}
+		if _, hasAnthropic := doc.Providers["anthropic"]; !hasAnthropic {
+			t.Fatal("providers.anthropic missing from config document")
+		}
+		model, ok := doc.Config.Pools.Models["test-model"]
+		if !ok {
+			t.Fatal("config.pools.models.test-model missing from config document")
+		}
+		return model.MaxConcurrent
+	}
+
+	if got := extractMaxConcurrent(initialHCL); got != 1 {
+		t.Fatalf("initial max_concurrent = %v, want 1", got)
+	}
+	if got := extractMaxConcurrent(updatedHCL); got != 2 {
+		t.Fatalf("updated max_concurrent = %v, want 2", got)
+	}
 }
 
 func quoteConfigDocument(document string) string {

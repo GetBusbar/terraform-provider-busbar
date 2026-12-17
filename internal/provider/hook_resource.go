@@ -398,39 +398,54 @@ func (r *hookResource) Create(ctx context.Context, req resource.CreateRequest, r
 		resp.Diagnostics.AddError("Hook changed since planning", "Refresh and create a new plan before registering this hook.")
 		return
 	}
-	if httpResp.StatusCode != http.StatusCreated {
-		r.client.invalidateHookNames()
-		resp.Diagnostics.AddError(
-			"busbar rejected the hook registration",
-			fmt.Sprintf("POST /api/v1/admin/hooks returned %d: %s", httpResp.StatusCode, httpResp.errorMessage()),
-		)
-		return
-	}
-
 	var view hookView
 	var version string
-	if strongETag(httpResp.ETag) {
-		version = httpResp.ETag
-	}
-	if version == "" || postErr != nil || httpResp.decode(&view) != nil || view.validate() != nil || view.Name != body.Name {
+	if httpResp.StatusCode != http.StatusCreated {
+		if httpResp.StatusCode >= 400 && httpResp.StatusCode < 500 {
+			r.client.invalidateHookNames()
+			resp.Diagnostics.AddError(
+				"busbar rejected the hook registration",
+				fmt.Sprintf("POST /api/v1/admin/hooks returned %d: %s", httpResp.StatusCode, httpResp.errorMessage()),
+			)
+			return
+		}
 		recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
-		if recovered, recoveredVersion := r.recoverHookCreate(recovery, body, etag, version); recovered != nil {
+		if recovered, recoveredVersion := r.recoverHookCreate(recovery, body, etag, ""); recovered != nil {
 			view, version = *recovered, recoveredVersion
 			resp.Diagnostics.AddWarning("Recovered hook registration", "The gateway readback confirmed the hook after an incomplete registration response.")
 		} else {
-			r.client.recordHookTransition(etag, version, body.Name)
 			r.client.invalidateHookNames()
-			// The 201 confirms ownership of the name. Preserve it even
-			// when readback is unavailable, so Terraform can reconcile it.
-			stateCtx := context.WithoutCancel(ctx)
-			resp.Diagnostics.Append(resp.State.Set(stateCtx, &plan)...)
-			finalizePartialState(&resp.State, &resp.Diagnostics)
-			if resp.Private != nil && version != "" {
-				resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, hookETagState, encodeETag(version))...)
-			}
-			resp.Diagnostics.AddError("Hook registered but readback failed", "The gateway acknowledged registration with HTTP 201, but a complete hook response could not be confirmed. Refresh and create a new plan before making further changes.")
+			resp.Diagnostics.AddError(
+				"Hook registration could not be confirmed",
+				fmt.Sprintf("POST /api/v1/admin/hooks returned %d (%s), so ownership cannot be verified without an HTTP 201 acknowledgement. Inspect the gateway and import the hook if this apply created it.", httpResp.StatusCode, httpResp.errorMessage()),
+			)
 			return
+		}
+	} else {
+		if strongETag(httpResp.ETag) {
+			version = httpResp.ETag
+		}
+		if version == "" || postErr != nil || httpResp.decode(&view) != nil || view.validate() != nil || view.Name != body.Name {
+			recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			defer cancel()
+			if recovered, recoveredVersion := r.recoverHookCreate(recovery, body, etag, version); recovered != nil {
+				view, version = *recovered, recoveredVersion
+				resp.Diagnostics.AddWarning("Recovered hook registration", "The gateway readback confirmed the hook after an incomplete registration response.")
+			} else {
+				r.client.recordHookTransition(etag, version, body.Name)
+				r.client.invalidateHookNames()
+				// The 201 confirms ownership of the name. Preserve it even
+				// when readback is unavailable, so Terraform can reconcile it.
+				stateCtx := context.WithoutCancel(ctx)
+				resp.Diagnostics.Append(resp.State.Set(stateCtx, &plan)...)
+				finalizePartialState(&resp.State, &resp.Diagnostics)
+				if resp.Private != nil && version != "" {
+					resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, hookETagState, encodeETag(version))...)
+				}
+				resp.Diagnostics.AddError("Hook registered but readback failed", "The gateway acknowledged registration with HTTP 201, but a complete hook response could not be confirmed. Refresh and create a new plan before making further changes.")
+				return
+			}
 		}
 	}
 	r.client.recordHookMutation(etag, version, body.Name, true)

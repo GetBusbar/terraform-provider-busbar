@@ -8,14 +8,98 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 )
+
+func TestIsLoopbackHost(t *testing.T) {
+	for _, tc := range []struct {
+		host string
+		want bool
+	}{
+		{"localhost", true},
+		{"LOCALHOST.", true},
+		{"::1", true},
+		{"127.0.0.1", true},
+		{"127.0.0.2", true},
+		{"localhost.evil.example", false},
+		{"127.0.0.1.nip.io", false},
+		{"192.0.2.1", false},
+		{"", false},
+	} {
+		if got := isLoopbackHost(tc.host); got != tc.want {
+			t.Errorf("isLoopbackHost(%q) = %v, want %v", tc.host, got, tc.want)
+		}
+	}
+}
+
+func TestDialLoopbackRejectsNonLoopbackAddress(t *testing.T) {
+	for _, address := range []string{
+		"192.0.2.1:8081",
+		"[2001:db8::1]:8081",
+		"localhost.evil.example:8081",
+		"127.0.0.1.nip.io:8081",
+	} {
+		conn, err := dialLoopback(context.Background(), "tcp", address)
+		if conn != nil {
+			_ = conn.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "plaintext admin endpoint must dial loopback") {
+			t.Fatalf("dialLoopback(%q) = (%v, %v), want loopback rejection", address, conn, err)
+		}
+	}
+}
+
+func TestPlaintextEndpointClientPinsDialLoopback(t *testing.T) {
+	for _, endpoint := range []string{
+		"http://localhost:8081",
+		"http://LOCALHOST.:8081",
+		"http://127.0.0.1:8081",
+		"http://127.0.0.2:8081",
+		"http://[::1]:8081",
+	} {
+		var diagnostics diag.Diagnostics
+		client := buildEndpointHTTPClient(endpoint, busbarProviderModel{}, &diagnostics)
+		if diagnostics.HasError() {
+			t.Fatalf("buildEndpointHTTPClient(%q) unexpected diagnostics: %v", endpoint, diagnostics)
+		}
+		transport, ok := client.Transport.(*http.Transport)
+		if !ok || transport == nil {
+			t.Fatalf("buildEndpointHTTPClient(%q) did not configure *http.Transport: %T", endpoint, client.Transport)
+		}
+		if transport.Proxy != nil {
+			t.Fatalf("buildEndpointHTTPClient(%q) left Proxy non-nil on plaintext loopback transport", endpoint)
+		}
+		if transport.DialContext == nil ||
+			reflect.ValueOf(transport.DialContext).Pointer() != reflect.ValueOf(dialLoopback).Pointer() {
+			t.Fatalf("buildEndpointHTTPClient(%q) did not pin DialContext to dialLoopback", endpoint)
+		}
+		if conn, err := transport.DialContext(context.Background(), "tcp", "192.0.2.1:8081"); err == nil ||
+			!strings.Contains(err.Error(), "plaintext admin endpoint must dial loopback") {
+			if conn != nil {
+				_ = conn.Close()
+			}
+			t.Fatalf("pinned transport for %q allowed non-loopback dial: conn=%v err=%v", endpoint, conn, err)
+		}
+	}
+
+	var diagnostics diag.Diagnostics
+	nonLoopback := buildEndpointHTTPClient("http://admin.example.com:8081", busbarProviderModel{Insecure: types.BoolValue(true)}, &diagnostics)
+	if diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics for insecure non-loopback client: %v", diagnostics)
+	}
+	if transport, ok := nonLoopback.Transport.(*http.Transport); ok && transport != nil && transport.DialContext != nil &&
+		reflect.ValueOf(transport.DialContext).Pointer() == reflect.ValueOf(dialLoopback).Pointer() {
+		t.Fatal("non-loopback insecure client unexpectedly pinned dialLoopback")
+	}
+}
 
 func TestDestroyCheckBypassesProxyForUppercaseLocalhost(t *testing.T) {
 	var direct, proxied atomic.Int32
