@@ -159,10 +159,23 @@ func parseConfigETag(etag string) (string, uint64, bool) {
 	}
 	deployment, value, found := strings.Cut(etag[1:len(etag)-1], ".")
 	generation, err := strconv.ParseUint(value, 10, 64)
-	if !found || !strings.HasPrefix(deployment, "dep_") || err != nil {
+	if !found || !validDeploymentID(deployment) || err != nil {
 		return "", 0, false
 	}
 	return deployment, generation, true
+}
+
+func validDeploymentID(id string) bool {
+	if len(id) != len("dep_")+32 || !strings.HasPrefix(id, "dep_") {
+		return false
+	}
+	for i := len("dep_"); i < len(id); i++ {
+		c := id[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 func validETag(etag string) string {

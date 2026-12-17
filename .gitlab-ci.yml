@@ -97,7 +97,7 @@ ci-checks:
   timeout: 3h
   stage: check
   rules:
-    - changes: [scripts/acceptance/**/*, scripts/ci/**/*, tools/ci-checks/**/*, .gitlab-ci.yml]
+    - changes: [scripts/acceptance/**/*, scripts/ci/**/*, tools/ci-checks/**/*, internal/provider/hook_resource_test.go, .gitlab-ci.yml]
   variables:
     DISPATCH_JOB_SIZE: S
     RUST_VERSION: "1.98.0"

@@ -125,7 +125,13 @@ case "$mode" in
     else
       admin_token_sha256=$(printf '%s' "$admin_token" | openssl dgst -sha256 -r | awk '{print $1}')
     fi
-    admin_header="Authorization: Bearer $admin_token"
+    admin_header_file=$(
+      umask 077
+      file=$(mktemp "$state_dir/.admin-header.XXXXXX")
+      chmod 600 "$file"
+      printf 'Authorization: Bearer %s\n' "$admin_token" > "$file"
+      printf '%s\n' "$file"
+    )
     ANTHROPIC_API_KEY=dummy BUSBAR_ADMIN_TOKEN_SHA256="$admin_token_sha256" \
       BUSBAR_CONFIG="$state_dir/config.yaml" \
       "$gateway" > "$state_dir/busbar.log" 2>&1 &
@@ -133,6 +139,7 @@ case "$mode" in
     cleanup_failed_boot() {
       boot_status=$?
       trap - EXIT INT TERM HUP
+      rm -f -- "$admin_header_file" || true
       # This disposable fixture must not outlive a failed initialization. KILL
       # also bounds cleanup when the gateway ignores TERM.
       kill -KILL "$pid" 2>/dev/null || true
@@ -150,7 +157,7 @@ case "$mode" in
     ready=false
     for _ in $(seq 1 30); do
       if curl -fsS --noproxy '*' --max-time 2 http://127.0.0.1:8081/api/v1/admin/hooks/tfacc-fixture-proof \
-        -H "$admin_header" > "$state_dir/hook.json"; then
+        -H "@$admin_header_file" > "$state_dir/hook.json"; then
         ready=true; break
       fi
       kill -0 "$pid" 2>/dev/null || break
@@ -161,7 +168,8 @@ case "$mode" in
       exit 1
     fi
     curl -fsS --noproxy '*' --max-time 10 http://127.0.0.1:8081/api/v1/admin/hooks/tfacc-fixture-proof/health \
-      -H "$admin_header" > "$state_dir/hook-health.json"
+      -H "@$admin_header_file" > "$state_dir/hook-health.json"
+    rm -f -- "$admin_header_file"
     if ! jq -e -s --arg module "$module" \
       'length == 1 and (.[0] | .kind == "gate" and .transport.target == $module)' \
       "$state_dir/hook.json" > /dev/null; then

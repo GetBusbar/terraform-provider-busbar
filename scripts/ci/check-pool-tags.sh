@@ -34,7 +34,40 @@ case "$default_tags" in
 esac
 
 # Refuse retired -protected runner tags or pool-suffix variables anywhere in CI YAML.
-bad=$(awk '/^[[:space:]]*tags:.*(-protected|BUSBAR_POOL_SUFFIX|BUSBAR_POOL_GUARD_TAG)/ {print FILENAME":"FNR": "$0}' "$f")
+bad=$(awk '
+  {
+    line = $0
+    sub(/[[:space:]]+#.*/, "", line)
+    sub(/[[:space:]]+$/, "", line)
+    if (line ~ /^[[:space:]]*$/) next
+    match(line, /^ */)
+    indent = RLENGTH
+    if (in_tags && indent <= tags_indent && line !~ /^[[:space:]]*-/) {
+      in_tags = 0
+    }
+    if (line ~ /^[[:space:]]*tags:/) {
+      if (line ~ /(-protected|BUSBAR_POOL_SUFFIX|BUSBAR_POOL_GUARD_TAG)/) {
+        print FILENAME":"FNR": "$0
+      }
+      if (line ~ /^[[:space:]]*tags:[[:space:]]*$/) {
+        in_tags = 1
+        tags_indent = indent
+      } else {
+        in_tags = 0
+      }
+      next
+    }
+    if (in_tags) {
+      if (line ~ /^[[:space:]]*-/) {
+        if (line ~ /(-protected|BUSBAR_POOL_SUFFIX|BUSBAR_POOL_GUARD_TAG)/) {
+          print FILENAME":"FNR": "$0
+        }
+        next
+      }
+      in_tags = 0
+    }
+  }
+' "$f")
 if [ -n "$bad" ]; then
   echo "FAIL: retired -protected runner tags or pool-suffix variables found:"
   echo "$bad"

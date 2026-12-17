@@ -282,7 +282,7 @@ func (r *hookResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 				Optional:    true,
 				Computed:    true,
 				Default:     booldefault.StaticBool(false),
-				Description: "Whether this hook is the default for its stage. Defaults to false.",
+				Description: "Whether this hook replaces the default ordering hook for pools with no named base. Defaults to false.",
 			},
 		},
 	}
@@ -861,11 +861,46 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 		resp.Diagnostics.AddError("Hook changed since planning", "Refresh and create a new plan before updating this hook.")
 		return
 	}
-	if err == nil && httpResp.StatusCode != http.StatusOK {
+	if httpResp != nil && httpResp.StatusCode >= 400 && httpResp.StatusCode < 500 {
 		r.client.invalidateHookNames()
 		resp.Diagnostics.AddError(
 			"busbar rejected the hook update",
 			fmt.Sprintf("PUT /api/v1/admin/hooks/%s returned %d: %s", plan.Name.ValueString(), httpResp.StatusCode, httpResp.errorMessage()),
+		)
+		return
+	}
+
+	clearStoredSettings := func() {
+		stateCtx := context.WithoutCancel(ctx)
+		if !req.State.Raw.IsNull() {
+			var priorState hookModel
+			diags := req.State.Get(stateCtx, &priorState)
+			resp.Diagnostics.Append(diags...)
+			if !diags.HasError() {
+				priorState.Settings = types.StringNull()
+				resp.Diagnostics.Append(resp.State.Set(stateCtx, &priorState)...)
+			}
+		}
+		if resp.Private != nil {
+			resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, hookSettingsETagState, nil)...)
+		}
+	}
+
+	if httpResp == nil {
+		r.client.invalidateHookNames()
+		clearStoredSettings()
+		resp.Diagnostics.AddError(
+			"Failed to update hook",
+			fmt.Sprintf("%s. The gateway may already have applied the hook update before the connection closed; refresh and re-apply to confirm.", err.Error()),
+		)
+		return
+	}
+	if httpResp.StatusCode != http.StatusOK {
+		r.client.invalidateHookNames()
+		clearStoredSettings()
+		resp.Diagnostics.AddError(
+			"Failed to update hook",
+			fmt.Sprintf("PUT /api/v1/admin/hooks/%s returned %d (%s). The gateway may already have applied the hook update; refresh and re-apply to confirm.", plan.Name.ValueString(), httpResp.StatusCode, httpResp.errorMessage()),
 		)
 		return
 	}
@@ -887,18 +922,17 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	stateCtx := ctx
 	if err != nil {
 		var recovered bool
-		if httpResp != nil && httpResp.StatusCode == http.StatusOK {
-			acknowledged := validETag(httpResp.ETag)
-			if nextConfigGeneration(current.ETag, acknowledged) {
-				stateCtx = context.WithoutCancel(ctx)
-				recovery, cancel := context.WithTimeout(stateCtx, 15*time.Second)
-				view, recovered = r.recoverHookUpdate(recovery, plan.Name.ValueString(), acknowledged, cfg)
-				cancel()
-			}
+		acknowledged := validETag(httpResp.ETag)
+		if nextConfigGeneration(current.ETag, acknowledged) {
+			stateCtx = context.WithoutCancel(ctx)
+			recovery, cancel := context.WithTimeout(stateCtx, 15*time.Second)
+			view, recovered = r.recoverHookUpdate(recovery, plan.Name.ValueString(), acknowledged, cfg)
+			cancel()
 		}
 		if !recovered {
 			r.client.invalidateHookNames()
-			resp.Diagnostics.AddError(errorSummary, err.Error())
+			clearStoredSettings()
+			resp.Diagnostics.AddError(errorSummary, fmt.Sprintf("%s. The gateway may already have applied the hook update; refresh and re-apply to confirm.", err.Error()))
 			return
 		}
 	}

@@ -33,10 +33,10 @@ func TestHookUpdateReadBeforeReplace(t *testing.T) {
 		diagnostic string
 	}{
 		{name: "get_failure", getStatus: 503, getBody: `{}`, settings: types.StringValue(`{}`), wantError: true},
-		{name: "malformed_get", getStatus: 200, getBody: `{`, settings: types.StringValue(`{}`), wantError: true},
-		{name: "missing_groups", getStatus: 200, getBody: strings.Replace(observerView, `"groups":[],`, "", 1), settings: types.StringValue(`{}`), wantError: true},
-		{name: "missing_signals", getStatus: 200, getBody: strings.Replace(observerView, `"signals":[],`, "", 1), settings: types.StringValue(`{}`), wantError: true},
-		{name: "missing_settings_keys", getStatus: 200, getBody: strings.Replace(observerView, `"settings_keys":["threshold"],`, "", 1), settings: types.StringValue(`{}`), wantError: true},
+		{name: "malformed_get", getStatus: 200, getBody: `{`, etag: hookGeneration7, settings: types.StringValue(`{}`), wantError: true, diagnostic: "Failed to decode hook before update"},
+		{name: "missing_groups", getStatus: 200, getBody: strings.Replace(observerView, `"groups":[],`, "", 1), etag: hookGeneration7, settings: types.StringValue(`{}`), wantError: true, diagnostic: "Incomplete hook read before update"},
+		{name: "missing_signals", getStatus: 200, getBody: strings.Replace(observerView, `"signals":[],`, "", 1), etag: hookGeneration7, settings: types.StringValue(`{}`), wantError: true, diagnostic: "Incomplete hook read before update"},
+		{name: "missing_settings_keys", getStatus: 200, getBody: strings.Replace(observerView, `"settings_keys":["threshold"],`, "", 1), etag: hookGeneration7, settings: types.StringValue(`{}`), wantError: true, diagnostic: "Incomplete hook read before update"},
 		{name: "stale_version_no_retry", getStatus: 200, etag: `"dep_0123456789abcdef0123456789abcdef.7"`, settings: types.StringValue(`{}`), putStatus: 409, wantPut: true, wantError: true, diagnostic: "Hook changed since planning"},
 		{name: "precondition_failed", getStatus: 200, etag: hookGeneration7, settings: types.StringValue(`{}`), putStatus: http.StatusPreconditionFailed, wantPut: true, wantError: true, diagnostic: "Hook changed since planning"},
 		{name: "external_edit_before_get", getStatus: 200, etag: hookGeneration8, savedETag: hookGeneration7, settings: types.StringValue(`{}`), wantError: true, diagnostic: "Hook changed since planning"},
@@ -524,6 +524,153 @@ func TestHookGlobalAttachmentLifecycle(t *testing.T) {
 			if diags := response.State.Get(ctx, &model); diags.HasError() || !model.Global.Equal(types.BoolValue(tc.want)) ||
 				model.Priority.ValueInt64() != 10 || puts != 1 {
 				t.Fatalf("Update returned global=%v and priority=%v after %d PUTs: %v", model.Global, model.Priority, puts, diags)
+			}
+		})
+	}
+}
+
+func TestHookUpdateOutcomeClassificationClearsUncertainSettings(t *testing.T) {
+	const priorSettings = `{"threshold":0.5}`
+	const nextSettings = `{"threshold":0.9}`
+	for _, tc := range []struct {
+		name                string
+		putStatus           int
+		dropPut             bool
+		putBody             string
+		wantSummary         string
+		wantAmbiguous       bool
+		wantSettingsCleared bool
+	}{
+		{
+			name:                "400_rejected_preserves_settings",
+			putStatus:           http.StatusBadRequest,
+			putBody:             `{"error":{"code":"invalid_request","message":"bad threshold"}}`,
+			wantSummary:         "busbar rejected the hook update",
+			wantAmbiguous:       false,
+			wantSettingsCleared: false,
+		},
+		{
+			name:                "422_rejected_preserves_settings",
+			putStatus:           http.StatusUnprocessableEntity,
+			putBody:             `{"error":{"code":"invalid_request","message":"unprocessable"}}`,
+			wantSummary:         "busbar rejected the hook update",
+			wantAmbiguous:       false,
+			wantSettingsCleared: false,
+		},
+		{
+			name:                "502_ambiguous_clears_settings",
+			putStatus:           http.StatusBadGateway,
+			putBody:             `bad gateway`,
+			wantSummary:         "Failed to update hook",
+			wantAmbiguous:       true,
+			wantSettingsCleared: true,
+		},
+		{
+			name:                "504_ambiguous_clears_settings",
+			putStatus:           http.StatusGatewayTimeout,
+			putBody:             `{"error":{"code":"unavailable","message":"timed out"}}`,
+			wantSummary:         "Failed to update hook",
+			wantAmbiguous:       true,
+			wantSettingsCleared: true,
+		},
+		{
+			name:                "lost_response_ambiguous_clears_settings",
+			dropPut:             true,
+			wantSummary:         "Failed to update hook",
+			wantAmbiguous:       true,
+			wantSettingsCleared: true,
+		},
+		{
+			name:                "unrecovered_200_clears_settings",
+			putStatus:           http.StatusOK,
+			putBody:             `{`,
+			wantSummary:         "Failed to decode hook update response",
+			wantAmbiguous:       true,
+			wantSettingsCleared: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			transport := mutationTestTransport(func(req *http.Request) (*http.Response, error) {
+				header := make(http.Header)
+				switch req.Method + " " + req.URL.Path {
+				case "GET " + adminPrefix + "/hooks/observer":
+					header.Set("ETag", hookGeneration7)
+					return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(strings.NewReader(observerView))}, nil
+				case "PUT " + adminPrefix + "/hooks/observer":
+					if tc.dropPut {
+						return nil, io.ErrUnexpectedEOF
+					}
+					return &http.Response{StatusCode: tc.putStatus, Header: header, Body: io.NopCloser(strings.NewReader(tc.putBody))}, nil
+				default:
+					t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+					return &http.Response{StatusCode: http.StatusBadRequest, Header: header, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+				}
+			})
+
+			var r hookResource
+			r.client = newAdminClient("http://gateway.example", "token", &http.Client{Transport: transport})
+			var schemaResp resource.SchemaResponse
+			r.Schema(ctx, resource.SchemaRequest{}, &schemaResp)
+
+			prior := nullHookModel("observer")
+			prior.Kind = types.StringValue("gate")
+			prior.Module = types.StringValue("observer")
+			prior.Prompt = types.StringValue("ro")
+			prior.User = types.StringValue("no")
+			prior.Priority = types.Int64Value(9)
+			prior.Settings = types.StringValue(priorSettings)
+
+			planned := prior
+			planned.Settings = types.StringValue(nextSettings)
+
+			state := tfsdk.State{Schema: schemaResp.Schema}
+			if diags := state.Set(ctx, &prior); diags.HasError() {
+				t.Fatal(diags)
+			}
+			plan := tfsdk.Plan{Schema: schemaResp.Schema}
+			if diags := plan.Set(ctx, &planned); diags.HasError() {
+				t.Fatal(diags)
+			}
+			cfgVal := tfsdk.State{Schema: schemaResp.Schema}
+			if diags := cfgVal.Set(ctx, &planned); diags.HasError() {
+				t.Fatal(diags)
+			}
+			cfg := tfsdk.Config{Schema: schemaResp.Schema, Raw: cfgVal.Raw}
+
+			response := resource.UpdateResponse{State: state}
+			initializePrivate(&response.Private)
+			for _, key := range []string{hookETagState, hookSettingsETagState} {
+				if diags := response.Private.SetKey(ctx, key, encodeETag(hookGeneration7)); diags.HasError() {
+					t.Fatal(diags)
+				}
+			}
+
+			r.Update(ctx, resource.UpdateRequest{Config: cfg, Plan: plan, State: state, Private: response.Private}, &response)
+			assertDiagnostic(t, response.Diagnostics, tc.wantSummary)
+			detail := response.Diagnostics.Errors()[0].Detail()
+			if strings.Contains(detail, "may already have applied") != tc.wantAmbiguous {
+				t.Fatalf("detail = %q, want ambiguous=%t", detail, tc.wantAmbiguous)
+			}
+
+			var got hookModel
+			if diags := response.State.Get(ctx, &got); diags.HasError() {
+				t.Fatal(diags)
+			}
+			if tc.wantSettingsCleared {
+				if !got.Settings.IsNull() {
+					t.Fatalf("settings = %s, want null so next plan rewrites them", got.Settings)
+				}
+				if raw, diags := response.Private.GetKey(ctx, hookSettingsETagState); diags.HasError() || len(raw) != 0 {
+					t.Fatalf("hookSettingsETagState = %s, want empty (%v)", raw, diags)
+				}
+			} else {
+				if got.Settings.ValueString() != priorSettings {
+					t.Fatalf("settings = %s, want preserved %s", got.Settings, priorSettings)
+				}
+				if raw, diags := response.Private.GetKey(ctx, hookSettingsETagState); diags.HasError() || string(raw) != string(encodeETag(hookGeneration7)) {
+					t.Fatalf("hookSettingsETagState = %s, want preserved ETag (%v)", raw, diags)
+				}
 			}
 		})
 	}

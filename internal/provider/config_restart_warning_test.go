@@ -24,7 +24,7 @@ func TestConfigApplyRestartWarning(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				if req.Method == http.MethodGet && req.URL.Path == adminPrefix+"/config" {
-					w.Header().Set("ETag", `"dep_1.41"`)
+					w.Header().Set("ETag", `"dep_0123456789abcdef0123456789abcdef.41"`)
 					_, _ = io.WriteString(w, `{}`)
 					return
 				}
@@ -32,7 +32,7 @@ func TestConfigApplyRestartWarning(t *testing.T) {
 					t.Errorf("unexpected request: %s %s", req.Method, req.URL.Path)
 				}
 				w.Header().Set("Content-Type", "application/json")
-				w.Header().Set("ETag", `"dep_1.42"`)
+				w.Header().Set("ETag", `"dep_0123456789abcdef0123456789abcdef.42"`)
 				_, _ = io.WriteString(w, tc.response)
 			}))
 			defer server.Close()
