@@ -841,7 +841,7 @@ func (r *virtualKeyResource) Update(ctx context.Context, req resource.UpdateRequ
 	}
 }
 
-func (r *virtualKeyResource) postMint(ctx context.Context, action string, payload []byte) (*keyView, bool, error) {
+func (r *virtualKeyResource) postMint(ctx context.Context, action string, payload []byte, initial bool) (*keyView, bool, error) {
 	response, err := r.client.doJSONWithHeaders(ctx, http.MethodPost, virtualKeysPath, bytes.NewReader(payload), "", action)
 	if err != nil {
 		return nil, true, err
@@ -860,7 +860,9 @@ func (r *virtualKeyResource) postMint(ctx context.Context, action string, payloa
 		}
 		return nil, true, fmt.Errorf("the gateway omitted the key identity")
 	}
-	return nil, response.StatusCode >= 500 || response.StatusCode == http.StatusConflict,
+	uncertain := response.StatusCode >= 500 ||
+		(response.StatusCode == http.StatusConflict && (!initial || response.ambiguousConflict()))
+	return nil, uncertain,
 		fmt.Errorf("POST /api/v1/admin/keys returned %d: %s", response.StatusCode, response.errorMessage())
 }
 
@@ -875,8 +877,8 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 		return nil, pendingKeyMint{}, fmt.Errorf("could not encode the mint request")
 	}
 	pending := pendingKeyMint{ActionID: action}
-	post := func(ctx context.Context) (*keyView, bool, error) {
-		return r.postMint(ctx, action, payload)
+	post := func(ctx context.Context, initial bool) (*keyView, bool, error) {
+		return r.postMint(ctx, action, payload, initial)
 	}
 	issue := ""
 	if len(body.Issue) != 0 {
@@ -904,7 +906,7 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 		}
 	}
 
-	view, uncertain, err := post(ctx)
+	view, uncertain, err := post(ctx, true)
 	if !uncertain && view == nil {
 		return nil, pendingKeyMint{}, err
 	}
@@ -949,7 +951,7 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 	// If a success already identified the key, retain it even if recovery fails.
 	replayed := false
 	if ctx.Err() == nil {
-		replay, _, _ := post(recovery)
+		replay, _, _ := post(recovery, false)
 		if replay != nil && (view == nil || replay.ID == view.ID) {
 			replayed = true
 			preserveCredential(replay, view)

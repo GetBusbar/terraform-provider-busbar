@@ -168,13 +168,19 @@ func TestHookUpdatePreservesOmittedOptions(t *testing.T) {
 					if req.Header.Get("If-Match") != hookGeneration7 {
 						t.Error("replacement did not use the live ETag")
 					}
-					options := `"timeout_ms":2500,"on_error":"reject","priority":7,"phase":["request"],"on_empty":"first","global":true,"default":true`
-					if name == "explicit overrides" {
-						options = `"timeout_ms":2500,"on_error":"nothing","priority":0,"phase":["request"],"on_empty":"first","global":false,"default":true`
+					reqOptions := `"timeout_ms":2500,"on_error":"reject","priority":7,"phase":["request"],"on_empty":"first","global":true,"default":true`
+					respOptions := reqOptions
+					switch name {
+					case "null":
+						reqOptions = `"timeout_ms":2500,"on_error":"reject","priority":7,"phase":[],"global":true,"default":true`
+						respOptions = `"timeout_ms":2500,"on_error":"reject","priority":7,"phase":[],"on_empty":null,"global":true,"default":true`
+					case "explicit overrides":
+						reqOptions = `"timeout_ms":2500,"on_error":"nothing","priority":0,"phase":["request"],"on_empty":"first","global":false,"default":true`
+						respOptions = reqOptions
 					}
-					assertJSONBody(t, req, `{"config":{"kind":"gate","module":"replacement","prompt":"no","user":"no","groups":[],"signals":[],`+options+`}}`)
+					assertJSONBody(t, req, `{"config":{"kind":"gate","module":"replacement","prompt":"no","user":"no","groups":[],"signals":[],`+reqOptions+`}}`)
 					w.Header().Set("ETag", hookGeneration8)
-					_, _ = io.WriteString(w, `{"name":"observer","kind":"gate","transport":{"kind":"plugin","target":"replacement"},"prompt":"no","user":"no","groups":[],"signals":[],"settings_keys":[],"fires_at":[],"attachments":[],`+options+`}`)
+					_, _ = io.WriteString(w, `{"name":"observer","kind":"gate","transport":{"kind":"plugin","target":"replacement"},"prompt":"no","user":"no","groups":[],"signals":[],"settings_keys":[],"fires_at":[],"attachments":[],`+respOptions+`}`)
 				default:
 					t.Errorf("unexpected method %s", req.Method)
 					w.WriteHeader(http.StatusBadRequest)

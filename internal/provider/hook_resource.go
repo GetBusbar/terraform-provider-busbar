@@ -20,6 +20,38 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
+type nullWhenOmittedStringModifier struct{}
+
+func (nullWhenOmittedStringModifier) Description(context.Context) string {
+	return "Plans null when omitted from configuration so removing on_empty clears the gateway value."
+}
+
+func (m nullWhenOmittedStringModifier) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+func (nullWhenOmittedStringModifier) PlanModifyString(_ context.Context, req planmodifier.StringRequest, resp *planmodifier.StringResponse) {
+	if req.ConfigValue.IsNull() {
+		resp.PlanValue = types.StringNull()
+	}
+}
+
+type emptyWhenOmittedListModifier struct{}
+
+func (emptyWhenOmittedListModifier) Description(context.Context) string {
+	return "Plans an empty list when omitted from configuration so removing phase resets to all four core stages."
+}
+
+func (m emptyWhenOmittedListModifier) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+func (emptyWhenOmittedListModifier) PlanModifyList(_ context.Context, req planmodifier.ListRequest, resp *planmodifier.ListResponse) {
+	if req.ConfigValue.IsNull() {
+		resp.PlanValue = types.ListValueMust(types.StringType, []attr.Value{})
+	}
+}
+
 const (
 	maxHookRegistryPages    = 1000
 	maxHookRegistryNames    = 100000
@@ -216,11 +248,17 @@ func (r *hookResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 				Optional:    true,
 				Computed:    true,
 				Description: "Configured pipeline stages: request, candidate, routing, or response. Omitted or empty selects all four core stages. Reads preserve the configured list.",
+				PlanModifiers: []planmodifier.List{
+					emptyWhenOmittedListModifier{},
+				},
 			},
 			"on_empty": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
 				Description: "Fallback policy when the hook yields an empty ranking: weighted, reject, or first. Unset reads back null.",
+				PlanModifiers: []planmodifier.String{
+					nullWhenOmittedStringModifier{},
+				},
 			},
 			"settings": schema.StringAttribute{
 				Sensitive:   true,
@@ -730,9 +768,14 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 		cfg.Priority = existing.Priority
 	}
 	if cfg.Phase == nil {
-		cfg.Phase = &existing.Phase
+		if plan.Phase.IsUnknown() {
+			cfg.Phase = &existing.Phase
+		} else {
+			empty := []string{}
+			cfg.Phase = &empty
+		}
 	}
-	if cfg.OnEmpty == nil {
+	if cfg.OnEmpty == nil && plan.OnEmpty.IsUnknown() {
 		// validate already checked that the live value is a string or null.
 		_ = json.Unmarshal(existing.OnEmpty, &cfg.OnEmpty)
 	}
