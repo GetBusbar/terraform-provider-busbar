@@ -241,7 +241,7 @@ func TestAdminErrorEnvelopeMatchesContract(t *testing.T) {
 			t.Errorf("errorMessage() for contract code %q = %q", code, got)
 		}
 	}
-	for _, reason := range []string{"unknown_resource", "governance_off", "mutation_applied"} {
+	for _, reason := range []string{"unknown_resource", "governance_off", "mutation_applied", "idempotency_in_flight"} {
 		if _, ok := doc.Components.Reasons[reason]; !ok {
 			t.Errorf("error reason %q the provider matches is not in components.x-busbar-reasons", reason)
 		}

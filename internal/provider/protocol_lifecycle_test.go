@@ -439,3 +439,124 @@ func TestProtocolVirtualKeyImportExampleHasNoReplacementPlan(t *testing.T) {
 		t.Fatalf("importing a key matching the documented example planned replacement at %v", plan.RequiresReplace)
 	}
 }
+
+func TestProtocolImportedHookWithoutSettingsUpdatesWithoutPlanInconsistency(t *testing.T) {
+	var puts atomic.Int32
+	onEmptyJSON := `"weighted"`
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch {
+		case req.Method == http.MethodGet && req.URL.Path == adminPrefix+"/hooks/gate-empty":
+			w.Header().Set("ETag", `"cfg.1"`)
+			_, _ = fmt.Fprintf(w, `{"prompt":"no","user":"no","priority":0,"on_error":"nothing","timeout_ms":50,"global":false,"fires_at":[],"groups":[],"signals":[],"settings_keys":[],"attachments":[],"name":"gate-empty","kind":"gate","transport":{"kind":"plugin","target":"tfacc-gate"},"phase":[],"on_empty":%s,"default":false}`, onEmptyJSON)
+		case req.Method == http.MethodPut && req.URL.Path == adminPrefix+"/hooks/gate-empty":
+			puts.Add(1)
+			var body map[string]any
+			if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+				t.Errorf("decode hook PUT body: %v", err)
+			}
+			if _, hasSettings := body["settings"]; hasSettings {
+				t.Errorf("expected omitted settings on PUT, got %#v", body["settings"])
+			}
+			onEmptyJSON = `null`
+			w.Header().Set("ETag", `"cfg.2"`)
+			_, _ = io.WriteString(w, `{"prompt":"no","user":"no","priority":0,"on_error":"nothing","timeout_ms":50,"global":false,"fires_at":[],"groups":[],"signals":[],"settings_keys":[],"attachments":[],"name":"gate-empty","kind":"gate","transport":{"kind":"plugin","target":"tfacc-gate"},"phase":[],"on_empty":null,"default":false}`)
+		default:
+			t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer gateway.Close()
+
+	server, typ := protocolResource(t, gateway.URL, "busbar_hook")
+	imported, err := server.ImportResourceState(context.Background(), &tfprotov6.ImportResourceStateRequest{
+		TypeName: "busbar_hook", ID: "gate-empty",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireProtocolSuccess(t, imported.Diagnostics)
+	readResp, err := server.ReadResource(context.Background(), &tfprotov6.ReadResourceRequest{
+		TypeName:     "busbar_hook",
+		CurrentState: imported.ImportedResources[0].State,
+		Private:      imported.ImportedResources[0].Private,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireProtocolSuccess(t, readResp.Diagnostics)
+
+	// Config omits on_empty and settings; every other field matches live state.
+	// ProposedNewState carries prior values for omitted Optional+Computed fields,
+	// so the diff is introduced solely by nullWhenOmittedStringModifier on on_empty,
+	// leaving planned settings as a known null rather than unknown.
+	fields := map[string]any{
+		"name":       "gate-empty",
+		"kind":       "gate",
+		"module":     "tfacc-gate",
+		"timeout_ms": int64(50),
+		"on_error":   "nothing",
+		"priority":   int64(0),
+		"prompt":     "no",
+		"user":       "no",
+	}
+	config := protocolObject(t, typ, fields, nil)
+	proposed := protocolObject(t, typ, fields, readResp.NewState)
+	plan := protocolPlan(t, server, "busbar_hook", readResp.NewState, proposed, config, readResp.Private)
+	plannedFields := protocolFields(t, typ, plan.PlannedState)
+	if !plannedFields["settings"].IsNull() {
+		t.Fatalf("expected planned settings to stay null when on_empty modifier creates the only diff, got %s", plannedFields["settings"])
+	}
+	if !plannedFields["on_empty"].IsNull() {
+		t.Fatalf("expected planned on_empty to be null, got %s", plannedFields["on_empty"])
+	}
+
+	applied := protocolApply(t, server, "busbar_hook", readResp.NewState, config, plan)
+	if puts.Load() != 1 {
+		t.Fatalf("expected 1 PUT, got %d", puts.Load())
+	}
+	stateFields := protocolFields(t, typ, applied.NewState)
+	if !stateFields["settings"].IsNull() {
+		t.Fatalf("expected settings to remain null after update, got %s", stateFields["settings"])
+	}
+	if !stateFields["on_empty"].IsNull() {
+		t.Fatalf("expected on_empty to be null after update, got %s", stateFields["on_empty"])
+	}
+}
+
+func TestProtocolConfigDestroyIsNoOpWithoutHTTP(t *testing.T) {
+	var calls atomic.Int32
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		calls.Add(1)
+		t.Errorf("unexpected HTTP request during busbar_config destroy: %s %s", req.Method, req.URL.Path)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer gateway.Close()
+
+	server, typ := protocolResource(t, gateway.URL, "busbar_config")
+	prior := protocolObject(t, typ, map[string]any{
+		"id":             "config",
+		"document":       `{"config":{"config_version":1}}`,
+		"config_version": int64(7),
+	}, nil)
+	nullVal := protocolValue(t, typ, nil)
+	applied, err := server.ApplyResourceChange(context.Background(), &tfprotov6.ApplyResourceChangeRequest{
+		TypeName:     "busbar_config",
+		PriorState:   prior,
+		PlannedState: nullVal,
+		Config:       nullVal,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireProtocolSuccess(t, applied.Diagnostics)
+	if calls.Load() != 0 {
+		t.Fatalf("expected 0 HTTP calls on destroy, got %d", calls.Load())
+	}
+	newVal, err := applied.NewState.Unmarshal(typ)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !newVal.IsNull() {
+		t.Fatalf("expected null state after destroy, got %s", newVal)
+	}
+}

@@ -798,7 +798,9 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 			return
 		} else {
 			cfg.Settings = nil
-			plan.Settings = types.StringValue("{}")
+			if plan.Settings.IsUnknown() {
+				plan.Settings = types.StringValue("{}")
+			}
 		}
 	} else if plan.Settings.IsNull() || plan.Settings.IsUnknown() {
 		resp.Diagnostics.AddError("Unknown hook settings", "Hook settings must be known before replacing the definition.")
@@ -914,7 +916,11 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 			errorSummary = "Incomplete hook response"
 		} else if view.Name != plan.Name.ValueString() {
 			r.client.invalidateHookNames()
-			resp.Diagnostics.AddError("Mismatched hook response", "The gateway must return the requested hook name.")
+			clearStoredSettings()
+			resp.Diagnostics.AddError(
+				"Mismatched hook response",
+				"The gateway must return the requested hook name. The gateway may already have applied the hook update; refresh and re-apply to confirm.",
+			)
 			return
 		}
 	}

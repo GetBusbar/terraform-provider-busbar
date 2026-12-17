@@ -9,6 +9,9 @@ resource "busbar_config" "running" {
   document = jsonencode({
     config = {
       config_version = 1
+      store = {
+        module = "memory"
+      }
       pools = {
         models = {
           "claude-sonnet" = { provider = "anthropic", max_concurrent = 8, max_requests = -1 }
@@ -21,8 +24,9 @@ resource "busbar_config" "running" {
         "admin-tokens" = { module = "admin-tokens", settings = { sha256 = "$${BUSBAR_ADMIN_TOKEN_SHA256}" } }
       }
       auth = {
-        chain      = ["keys"]
-        admin_auth = ["admin-tokens"]
+        chain       = ["keys"]
+        signing_key = { file = "/etc/busbar/signing.key" }
+        admin_auth  = ["admin-tokens"]
       }
     }
     providers = {
