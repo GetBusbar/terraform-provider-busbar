@@ -458,6 +458,130 @@ func TestRecoveredHookCreateAdvancesIndependentSavedDelete(t *testing.T) {
 	}
 }
 
+func TestHookCreateTreatsNon4xxNon201AsAmbiguous(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		postStatus   int
+		postETag     string
+		readStatus   int
+		readETag     string
+		readBody     string
+		wantTracking bool
+		wantWarning  string
+		wantError    string
+		wantDetail   string
+	}{
+		{
+			name:         "504_recovered_by_readback",
+			postStatus:   http.StatusGatewayTimeout,
+			postETag:     hookGeneration8,
+			readStatus:   http.StatusOK,
+			readETag:     hookGeneration8,
+			readBody:     observerView,
+			wantTracking: true,
+			wantWarning:  "Recovered hook registration",
+		},
+		{
+			name:         "502_unconfirmed_when_readback_unavailable",
+			postStatus:   http.StatusBadGateway,
+			readStatus:   http.StatusServiceUnavailable,
+			wantTracking: false,
+			wantError:    "Hook registration could not be confirmed",
+			wantDetail:   "import",
+		},
+		{
+			name:         "503_unconfirmed_when_generation_unchanged",
+			postStatus:   http.StatusServiceUnavailable,
+			readStatus:   http.StatusOK,
+			readETag:     hookGeneration7,
+			readBody:     observerView,
+			wantTracking: false,
+			wantError:    "Hook registration could not be confirmed",
+			wantDetail:   "ownership cannot be verified",
+		},
+		{
+			name:         "non_4xx_202_recovered_by_readback",
+			postStatus:   http.StatusAccepted,
+			readStatus:   http.StatusOK,
+			readETag:     hookGeneration8,
+			readBody:     observerView,
+			wantTracking: true,
+			wantWarning:  "Recovered hook registration",
+		},
+		{
+			name:         "400_definite_rejection_skips_readback",
+			postStatus:   http.StatusBadRequest,
+			wantTracking: false,
+			wantError:    "busbar rejected the hook registration",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			var posts, readbacks atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				switch req.Method + " " + req.URL.Path {
+				case "GET " + adminPrefix + "/hooks":
+					w.Header().Set("ETag", hookGeneration7)
+					_, _ = io.WriteString(w, `{"items":[],"next_cursor":null}`)
+				case "POST " + adminPrefix + "/hooks":
+					posts.Add(1)
+					if tc.postETag != "" {
+						w.Header().Set("ETag", tc.postETag)
+					}
+					w.WriteHeader(tc.postStatus)
+					_, _ = io.WriteString(w, `{"error":{"code":"unavailable","message":"secret-backend-detail"}}`)
+				case "GET " + adminPrefix + "/hooks/observer":
+					readbacks.Add(1)
+					if tc.readETag != "" {
+						w.Header().Set("ETag", tc.readETag)
+					}
+					w.WriteHeader(tc.readStatus)
+					_, _ = io.WriteString(w, tc.readBody)
+				default:
+					t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer server.Close()
+
+			var r hookResource
+			r.client = newAdminClient(server.URL, "token", server.Client())
+			planned := observerState(t, &r)
+			response := resource.CreateResponse{State: tfsdk.State{Schema: planned.Schema}}
+			initializePrivate(&response.Private)
+			r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Schema: planned.Schema, Raw: planned.Raw}}, &response)
+			assertDiagnostic(t, response.Diagnostics, tc.wantError)
+
+			wantReadbacks := int32(1)
+			if tc.postStatus >= 400 && tc.postStatus < 500 {
+				wantReadbacks = 0
+			}
+			if posts.Load() != 1 || readbacks.Load() != wantReadbacks {
+				t.Fatalf("POSTs = %d, readbacks = %d, want 1 and %d", posts.Load(), readbacks.Load(), wantReadbacks)
+			}
+			if response.State.Raw.IsNull() == tc.wantTracking {
+				t.Fatalf("unexpected state null=%v (wantTracking=%v)", response.State.Raw.IsNull(), tc.wantTracking)
+			}
+			if tc.wantWarning != "" {
+				warnings := response.Diagnostics.Warnings()
+				if len(warnings) != 1 || warnings[0].Summary() != tc.wantWarning {
+					t.Fatalf("expected warning %q, got %v", tc.wantWarning, warnings)
+				}
+				raw, diags := response.Private.GetKey(ctx, hookETagState)
+				if diags.HasError() || string(raw) != string(encodeETag(hookGeneration8)) {
+					t.Fatalf("recovered ETag = %s, diagnostics %v", raw, diags)
+				}
+			}
+			if tc.wantDetail != "" {
+				detail := response.Diagnostics.Errors()[0].Detail()
+				if !strings.Contains(detail, tc.wantDetail) || strings.Contains(detail, "secret-backend-detail") {
+					t.Fatalf("unexpected diagnostic detail %q", detail)
+				}
+			}
+		})
+	}
+}
+
 func TestHookCreateReusesGenerationBoundNameIndex(t *testing.T) {
 	ctx := context.Background()
 	var pages, posts, generation atomic.Int32

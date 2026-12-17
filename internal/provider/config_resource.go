@@ -150,8 +150,13 @@ func (r *configResource) apply(ctx context.Context, document, etag string, creat
 		return types.Int64Null(), "", false
 	}
 	if httpResp.StatusCode != http.StatusOK {
-		diags.AddError("busbar rejected the config apply",
-			fmt.Sprintf("POST /api/v1/admin/config/apply returned %d: %s", httpResp.StatusCode, httpResp.errorMessage()))
+		if httpResp.StatusCode >= 400 && httpResp.StatusCode < 500 {
+			diags.AddError("busbar rejected the config apply",
+				fmt.Sprintf("POST /api/v1/admin/config/apply returned %d: %s", httpResp.StatusCode, httpResp.errorMessage()))
+			return types.Int64Null(), "", false
+		}
+		diags.AddError("Failed to apply config",
+			fmt.Sprintf("POST /api/v1/admin/config/apply returned %d (%s). The gateway may already have applied the configuration. Inspect GET /api/v1/admin/config and %s.", httpResp.StatusCode, httpResp.errorMessage(), reconcileStep))
 		return types.Int64Null(), "", false
 	}
 

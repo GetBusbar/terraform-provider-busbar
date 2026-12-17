@@ -674,13 +674,19 @@ func TestConfigAmbiguousAndLostResponsesDirectCorrectRecovery(t *testing.T) {
 		name        string
 		creating    bool
 		dropPost    bool
+		postStatus  int
 		wantSummary string
 		wantStep    string
 		forbidStep  string
 	}{
-		{"update_ambiguous_200", false, false, "Config apply acknowledged but readback could not confirm it", "terraform refresh", "terraform import"},
-		{"create_lost_post", true, true, "Failed to apply config", "terraform import", "terraform refresh"},
-		{"update_lost_post", false, true, "Failed to apply config", "terraform refresh", "terraform import"},
+		{"update_ambiguous_200", false, false, http.StatusOK, "Config apply acknowledged but readback could not confirm it", "terraform refresh", "terraform import"},
+		{"create_lost_post", true, true, 0, "Failed to apply config", "terraform import", "terraform refresh"},
+		{"update_lost_post", false, true, 0, "Failed to apply config", "terraform refresh", "terraform import"},
+		{"create_504_ambiguous", true, false, http.StatusGatewayTimeout, "Failed to apply config", "terraform import", "terraform refresh"},
+		{"update_503_ambiguous", false, false, http.StatusServiceUnavailable, "Failed to apply config", "terraform refresh", "terraform import"},
+		{"create_202_ambiguous", true, false, http.StatusAccepted, "Failed to apply config", "terraform import", "terraform refresh"},
+		{"create_400_rejected", true, false, http.StatusBadRequest, "busbar rejected the config apply", "POST /api/v1/admin/config/apply returned 400", "may already have applied"},
+		{"update_422_rejected", false, false, http.StatusUnprocessableEntity, "busbar rejected the config apply", "POST /api/v1/admin/config/apply returned 422", "may already have applied"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -693,6 +699,9 @@ func TestConfigAmbiguousAndLostResponsesDirectCorrectRecovery(t *testing.T) {
 				case "POST " + adminPrefix + "/config/apply":
 					if tc.dropPost {
 						return nil, io.ErrUnexpectedEOF
+					}
+					if tc.postStatus != http.StatusOK {
+						return &http.Response{StatusCode: tc.postStatus, Header: header, Body: io.NopCloser(strings.NewReader(`{"error":{"code":"unavailable","message":"secret-backend-detail"}}`))}, nil
 					}
 					header.Set("ETag", `"dep_1.41"`)
 					return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
@@ -725,10 +734,18 @@ func TestConfigAmbiguousAndLostResponsesDirectCorrectRecovery(t *testing.T) {
 				}
 				r.Update(ctx, resource.UpdateRequest{Plan: plan, State: state, Private: response.Private}, &response)
 				diagnostics = response.Diagnostics
+				if !response.State.Raw.Equal(state.Raw) {
+					t.Fatal("failed update unexpectedly modified state")
+				}
 			}
 			assertDiagnostic(t, diagnostics, tc.wantSummary)
 			detail := diagnostics.Errors()[0].Detail()
-			if !strings.Contains(detail, "GET /api/v1/admin/config") || !strings.Contains(detail, tc.wantStep) || strings.Contains(detail, tc.forbidStep) {
+			if tc.wantSummary == "Failed to apply config" && !strings.Contains(detail, "may already have applied") {
+				t.Fatalf("missing ambiguous apply guidance in %q", detail)
+			}
+			if (tc.wantSummary == "Failed to apply config" && !strings.Contains(detail, "GET /api/v1/admin/config")) ||
+				!strings.Contains(detail, tc.wantStep) || strings.Contains(detail, tc.forbidStep) ||
+				strings.Contains(detail, "secret-backend-detail") {
 				t.Fatalf("diagnostic detail = %q, want %q without %q", detail, tc.wantStep, tc.forbidStep)
 			}
 		})

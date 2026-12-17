@@ -539,6 +539,7 @@ fn runner_rejects_skips_missing_module_and_failed_tests() {
         "--- PASS: TestAccInfoDataSource (0.1s)\n",
         "--- PASS: TestAccVirtualKeyResource (0.1s)"
     );
+    let suite_with_skip = format!("{suite}\n--- SKIP: TestAccOther (0.1s)");
     let cases = [
         (suite, 0, true),
         ("--- PASS: TestAccHookResource (0.1s)", 0, false),
@@ -548,6 +549,7 @@ fn runner_rejects_skips_missing_module_and_failed_tests() {
             0,
             false,
         ),
+        (suite_with_skip.as_str(), 0, false),
         ("--- PASS: TestAccOther (0.1s)", 0, false),
         (suite, 1, false),
     ];
