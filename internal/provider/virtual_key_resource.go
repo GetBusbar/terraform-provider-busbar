@@ -738,7 +738,7 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 	if !resp.Diagnostics.HasError() && pending.DisableOnRecovery && state.Enabled.Equal(types.BoolValue(true)) {
 		pending.DisableOnRecovery = false
 		resp.Diagnostics.AddWarning("Recovered virtual key is still enabled",
-			fmt.Sprintf("Key %s is still enabled on the gateway. The next terraform apply will disable it in place, or terraform destroy will revoke it.", id))
+			fmt.Sprintf("Key %s is still enabled on the gateway. Because creation returned an error, Terraform marked this resource tainted, so the next terraform apply will replace the key unless you first run terraform untaint <resource address> to allow an in-place disable (or run terraform destroy to revoke it).", id))
 	}
 	if recovering && missingCredential() {
 		finalizePartialState(&resp.State, &resp.Diagnostics)
@@ -880,7 +880,7 @@ func (r *virtualKeyResource) postMint(ctx context.Context, action string, payloa
 		return nil, true, fmt.Errorf("the gateway omitted the key identity or returned a malformed one")
 	}
 	uncertain := response.StatusCode >= 500 ||
-		(response.StatusCode == http.StatusConflict && (!initial || response.ambiguousConflict()))
+		(response.StatusCode == http.StatusConflict && (!initial || response.ambiguousConflict() || response.errorReason() == "idempotency_in_flight"))
 	return nil, uncertain,
 		fmt.Errorf("POST /api/v1/admin/keys returned %d: %s", response.StatusCode, response.errorMessage())
 }

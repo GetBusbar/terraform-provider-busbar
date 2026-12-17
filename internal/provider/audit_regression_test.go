@@ -2,14 +2,24 @@ package provider
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	tfprovider "github.com/hashicorp/terraform-plugin-framework/provider"
@@ -144,6 +154,190 @@ func TestUnknownTLSRefused(t *testing.T) {
 		}
 	}
 }
+
+func generateTestCert(t *testing.T, cn string, isCA bool, signer *x509.Certificate, signerKey *ecdsa.PrivateKey, ips []net.IP, eku []x509.ExtKeyUsage) (*x509.Certificate, *ecdsa.PrivateKey, string, string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 62))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          serial,
+		Subject:               pkix.Name{CommonName: cn},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:           eku,
+		BasicConstraintsValid: true,
+		IsCA:                  isCA,
+		IPAddresses:           ips,
+	}
+	if isCA {
+		tmpl.KeyUsage |= x509.KeyUsageCertSign
+	}
+	parent, parentKey := tmpl, key
+	if signer != nil {
+		parent, parentKey = signer, signerKey
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, parent, &key.PublicKey, parentKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	keyPEM := string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}))
+	return parsed, key, certPEM, keyPEM
+}
+
+func TestBuildHTTPClientTLSAndMTLS(t *testing.T) {
+	caCert, caKey, caPEM, _ := generateTestCert(t, "test-ca", true, nil, nil, nil, nil)
+	_, _, srvCertPEM, srvKeyPEM := generateTestCert(t, "127.0.0.1", false, caCert, caKey, []net.IP{net.ParseIP("127.0.0.1")}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth})
+	srvTLSCert, err := tls.X509KeyPair([]byte(srvCertPEM), []byte(srvKeyPEM))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, cliCertPEM, cliKeyPEM := generateTestCert(t, "busbar-terraform-client", false, caCert, caKey, nil, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
+	_, _, otherCertPEM, _ := generateTestCert(t, "other-client", false, caCert, caKey, nil, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
+
+	caPool := x509.NewCertPool()
+	caPool.AddCert(caCert)
+
+	// Unpaired, mismatched, or invalid TLS inputs are refused.
+	for _, tc := range []struct {
+		name string
+		cfg  busbarProviderModel
+	}{
+		{"cert_without_key", busbarProviderModel{ClientCertPEM: types.StringValue(cliCertPEM)}},
+		{"key_without_cert", busbarProviderModel{ClientKeyPEM: types.StringValue(cliKeyPEM)}},
+		{"mismatched_cert_and_key", busbarProviderModel{ClientCertPEM: types.StringValue(otherCertPEM), ClientKeyPEM: types.StringValue(cliKeyPEM)}},
+		{"invalid_ca_pem", busbarProviderModel{CACertPEM: types.StringValue("not-a-pem")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := buildHTTPClient(tc.cfg); err == nil {
+				t.Fatalf("expected buildHTTPClient to fail for %s", tc.name)
+			}
+		})
+	}
+
+	// Untrusted server certificate is rejected by default, accepted with ca_cert_pem or insecure = true.
+	tlsServer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	tlsServer.TLS = &tls.Config{Certificates: []tls.Certificate{srvTLSCert}}
+	tlsServer.StartTLS()
+	defer tlsServer.Close()
+
+	defaultClient, err := buildHTTPClient(busbarProviderModel{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newAdminClient(tlsServer.URL, "token", defaultClient).do(context.Background(), http.MethodGet, "/info", nil); err == nil {
+		t.Fatal("default client unexpectedly trusted private CA server certificate")
+	}
+
+	for _, tc := range []struct {
+		name string
+		cfg  busbarProviderModel
+	}{
+		{"ca_cert_pem", busbarProviderModel{CACertPEM: types.StringValue(caPEM)}},
+		{"insecure_true", busbarProviderModel{Insecure: types.BoolValue(true)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := buildHTTPClient(tc.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := newAdminClient(tlsServer.URL, "token", c).do(context.Background(), http.MethodGet, "/info", nil)
+			if err != nil || resp.StatusCode != http.StatusOK {
+				t.Fatalf("%s request failed: resp=%v err=%v", tc.name, resp, err)
+			}
+		})
+	}
+
+	// mTLS server verifies the presented client certificate.
+	var gotClientCN atomic.Value
+	mtlsServer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+			gotClientCN.Store(r.TLS.PeerCertificates[0].Subject.CommonName)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	mtlsServer.TLS = &tls.Config{
+		Certificates: []tls.Certificate{srvTLSCert},
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		ClientCAs:    caPool,
+	}
+	mtlsServer.StartTLS()
+	defer mtlsServer.Close()
+
+	noClientCert, err := buildHTTPClient(busbarProviderModel{CACertPEM: types.StringValue(caPEM)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newAdminClient(mtlsServer.URL, "token", noClientCert).do(context.Background(), http.MethodGet, "/info", nil); err == nil {
+		t.Fatal("mTLS server accepted connection without client certificate")
+	}
+
+	mtlsClient, err := buildHTTPClient(busbarProviderModel{
+		CACertPEM:     types.StringValue(caPEM),
+		ClientCertPEM: types.StringValue(cliCertPEM),
+		ClientKeyPEM:  types.StringValue(cliKeyPEM),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := newAdminClient(mtlsServer.URL, "token", mtlsClient).do(context.Background(), http.MethodGet, "/info", nil)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("mTLS request failed: resp=%v err=%v", resp, err)
+	}
+	if gotClientCN.Load() != "busbar-terraform-client" {
+		t.Fatalf("server observed client CN %v, want busbar-terraform-client", gotClientCN.Load())
+	}
+
+	// TLS 1.1 server must be refused even with ca_cert_pem or insecure = true.
+	tls11Server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	tls11Server.TLS = &tls.Config{
+		Certificates: []tls.Certificate{srvTLSCert},
+		MinVersion:   tls.VersionTLS10,
+		MaxVersion:   tls.VersionTLS11,
+	}
+	tls11Server.StartTLS()
+	defer tls11Server.Close()
+
+	for _, tc := range []struct {
+		name string
+		cfg  busbarProviderModel
+	}{
+		{"default_rejects_tls11", busbarProviderModel{}},
+		{"ca_cert_rejects_tls11", busbarProviderModel{CACertPEM: types.StringValue(caPEM)}},
+		{"insecure_rejects_tls11", busbarProviderModel{Insecure: types.BoolValue(true)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := buildHTTPClient(tc.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := newAdminClient(tls11Server.URL, "token", c).do(context.Background(), http.MethodGet, "/info", nil); err == nil {
+				t.Fatalf("%s unexpectedly allowed TLS 1.1", tc.name)
+			}
+		})
+	}
+}
 func TestHookModuleAndSettingsContract(t *testing.T) {
 	r := hookResource{}
 	m := hookModel{Kind: types.StringValue("gate"), Module: types.StringValue("installed-hook"), Settings: types.StringValue(`{"credential":"value"}`)}
@@ -256,7 +450,7 @@ func TestHookReadDistinguishesNotFoundReasons(t *testing.T) {
 func TestConfigApplyRequiresAcknowledgement(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
-			w.Header().Set("ETag", `"dep_1.6"`)
+			w.Header().Set("ETag", `"dep_0123456789abcdef0123456789abcdef.6"`)
 			_, _ = w.Write([]byte(`{"config_generation":6}`))
 			return
 		}
@@ -625,7 +819,7 @@ func TestConfigReadRefreshesVersion(t *testing.T) {
 		if r.Method != http.MethodGet || r.URL.Path != adminPrefix+"/config" {
 			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
 		}
-		w.Header().Set("ETag", `"dep_1.42"`)
+		w.Header().Set("ETag", `"dep_0123456789abcdef0123456789abcdef.42"`)
 		_, _ = w.Write([]byte(`{"version":1,"config_generation":42}`))
 	}))
 	defer server.Close()
@@ -646,7 +840,7 @@ func TestConfigReadRefreshesVersion(t *testing.T) {
 	response := resource.ReadResponse{State: state}
 	initializePrivate(&response.Private)
 	r.Read(ctx, resource.ReadRequest{State: state}, &response)
-	if raw, diags := response.Private.GetKey(ctx, configETagState); diags.HasError() || string(raw) != string(encodeETag(`"dep_1.42"`)) {
+	if raw, diags := response.Private.GetKey(ctx, configETagState); diags.HasError() || string(raw) != string(encodeETag(`"dep_0123456789abcdef0123456789abcdef.42"`)) {
 		t.Fatalf("saved config ETag = %s, diagnostics %v", raw, diags)
 	}
 	if response.Diagnostics.HasError() {
@@ -939,4 +1133,67 @@ func TestVirtualKeyMintDefinite409ConflictDoesNotReplay(t *testing.T) {
 	if opsCount.Load() != 0 {
 		t.Fatalf("/operations called %d times, want 0", opsCount.Load())
 	}
+}
+
+func TestVirtualKeyMintIdempotencyInFlight409ReplaysAndRecovers(t *testing.T) {
+	const active = `{"id":"vk_inflight","name":"k1","allowed_pools":null,"group":null,"labels":{},"expires_at":null,"enabled":true,"state":"active","created_at":10}`
+	t.Run("recovers_via_receipt_and_keeps_pending_when_in_flight", func(t *testing.T) {
+		for _, receiptState := range []string{"applied", "in_flight"} {
+			t.Run(receiptState, func(t *testing.T) {
+				var postCount, opsCount, readCount atomic.Int32
+				var action atomic.Value
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.Method == http.MethodPost && r.URL.Path == adminPrefix+"/keys":
+						id := r.Header.Get("Idempotency-Key")
+						if postCount.Add(1) == 1 {
+							action.Store(id)
+						} else if id != action.Load() {
+							t.Errorf("replay changed Idempotency-Key: got %q want %q", id, action.Load())
+						}
+						w.WriteHeader(http.StatusConflict)
+						_, _ = io.WriteString(w, `{"error":{"code":"conflict","reason":"idempotency_in_flight","message":"request is still running"}}`)
+					case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, adminPrefix+"/operations/"):
+						opsCount.Add(1)
+						id, _ := action.Load().(string)
+						if receiptState == "applied" {
+							_, _ = io.WriteString(w, `{"idempotency_key":"`+id+`","state":"applied","status":201,"response":{"id":"vk_inflight","token":"signed-token"}}`)
+							return
+						}
+						_, _ = io.WriteString(w, `{"idempotency_key":"`+id+`","state":"in_flight"}`)
+					case r.Method == http.MethodGet && r.URL.Path == adminPrefix+"/keys/vk_inflight":
+						readCount.Add(1)
+						w.Header().Set("ETag", `"key.1"`)
+						_, _ = io.WriteString(w, active)
+					default:
+						t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+						w.WriteHeader(http.StatusInternalServerError)
+					}
+				}))
+				defer server.Close()
+
+				var r virtualKeyResource
+				r.client = newAdminClient(server.URL, "token", server.Client())
+				view, pending, err := r.mint(context.Background(), createKeyReq{Name: "k1"})
+				if postCount.Load() != 2 {
+					t.Fatalf("POST /keys called %d times, want 2 (initial + replay)", postCount.Load())
+				}
+				if opsCount.Load() != 1 {
+					t.Fatalf("/operations called %d times, want 1", opsCount.Load())
+				}
+				if receiptState == "applied" {
+					if err != nil || view == nil || view.ID != "vk_inflight" || view.Token == nil || *view.Token != "signed-token" {
+						t.Fatalf("expected applied receipt recovery, got view=%v pending=%+v err=%v", view, pending, err)
+					}
+					if readCount.Load() != 1 {
+						t.Fatalf("GET /keys/vk_inflight called %d times, want 1", readCount.Load())
+					}
+					return
+				}
+				if err == nil || view != nil || pending.ActionID == "" || pending.ActionID != action.Load() {
+					t.Fatalf("expected pending action to be preserved while in_flight, got view=%v pending=%+v err=%v", view, pending, err)
+				}
+			})
+		}
+	})
 }

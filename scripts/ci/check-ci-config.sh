@@ -136,5 +136,12 @@ sed 's/tags: \[native\]/tags: [native-protected]/' "$f" > "$tmp_bad"
 if sh "$(dirname "$0")/check-pool-tags.sh" "$tmp_bad" >/dev/null 2>&1; then
   fail "check-pool-tags.sh passed when a retired -protected tag was present"
 fi
+{
+  cat "$f"
+  printf '\nblock-tag-job:\n  tags:\n    - native-protected\n  script:\n    - true\n'
+} > "$tmp_bad"
+if sh "$(dirname "$0")/check-pool-tags.sh" "$tmp_bad" >/dev/null 2>&1; then
+  fail "check-pool-tags.sh passed when a block-style retired -protected tag was present"
+fi
 [ "$rc" -eq 0 ] && echo "OK: $f workflow, retry, timeout and go archive rules"
 exit "$rc"

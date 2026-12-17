@@ -37,7 +37,7 @@ resource "busbar_hook" "ranker" {
 
 ### Optional
 
-- `default` (Boolean) Whether this hook is the default for its stage. Defaults to false.
+- `default` (Boolean) Whether this hook replaces the default ordering hook for pools with no named base. Defaults to false.
 - `global` (Boolean) Whether the hook fires globally across all pools (attached at pools.hooks). Defaults to false on creation. Omitting it on an existing hook preserves its current global attachment.
 - `on_empty` (String) Fallback policy when the hook yields an empty ranking: weighted, reject, or first. Unset reads back null.
 - `on_error` (String) Behavior when the hook errors/times out: a terminal (weighted, reject, first, nothing) or another hook name. Defaults to nothing.

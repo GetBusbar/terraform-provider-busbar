@@ -78,7 +78,18 @@ while [ "$#" -gt 0 ]; do
     -fsS) shift ;;
     --max-time) limit=$2; shift 2 ;;
     --noproxy) [ -z "$bypass" ] && [ "$2" = '*' ] || exit 22; bypass=$2; shift 2 ;;
-    -H) [ -z "$header" ] || exit 22; header=$2; shift 2 ;;
+    -H)
+      [ -z "$header" ] || exit 22
+      case "$2" in
+        @*)
+          header_file=${2#@}
+          [ -f "$header_file" ] || exit 22
+          header=$(cat "$header_file")
+          ;;
+        *) exit 22 ;;
+      esac
+      shift 2
+      ;;
     http://*) [ -z "$url" ] || exit 22; url=$1; shift ;;
     *) exit 22 ;;
   esac
@@ -506,6 +517,13 @@ fn boot_masks_admin_token_only_on_github_actions() {
 
         let output = f.gateway("boot");
         assert!(output.status.success(), "boot failed");
+        assert!(fs::read_dir(&f.state).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".admin-header.")
+        }));
         assert_eq!(
             fs::metadata(&env_file).unwrap().permissions().mode() & 0o777,
             0o600

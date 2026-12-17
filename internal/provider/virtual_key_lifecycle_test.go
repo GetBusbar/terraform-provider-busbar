@@ -402,6 +402,38 @@ func TestKeyStateUpgradeFromV0(t *testing.T) {
 	if !slices.Equal(gotPools, []string{"p1"}) || !upgraded2.Enabled.ValueBool() || upgraded2.CreatedAt.ValueInt64() != 10 {
 		t.Fatalf("explicit pools/enabled/created_at not preserved on v0 upgrade: pools=%v enabled=%v created_at=%v", gotPools, upgraded2.Enabled, upgraded2.CreatedAt)
 	}
+
+	for _, tc := range []struct {
+		name  string
+		issue types.Bool
+	}{
+		{"issue_aws_credential_false", types.BoolValue(false)},
+		{"issue_aws_credential_null", types.BoolNull()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			priorNoAWS := prior
+			priorNoAWS.IssueAWSCredential = tc.issue
+			priorNoAWS.AWSAccessKeyID = types.StringNull()
+			priorNoAWS.AWSSecretAccessKey = types.StringNull()
+			priorNoAWSState := tfsdk.State{Schema: *upgrader.PriorSchema}
+			if diagnostics := priorNoAWSState.Set(ctx, &priorNoAWS); diagnostics.HasError() {
+				t.Fatal(diagnostics)
+			}
+			resp := resource.UpgradeStateResponse{State: tfsdk.State{Schema: keySchema(t).Schema}}
+			upgrader.StateUpgrader(ctx, resource.UpgradeStateRequest{State: &priorNoAWSState}, &resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatal(resp.Diagnostics)
+			}
+			var upgradedNoAWS virtualKeyModel
+			if diagnostics := resp.State.Get(ctx, &upgradedNoAWS); diagnostics.HasError() {
+				t.Fatal(diagnostics)
+			}
+			if !upgradedNoAWS.Issue.IsNull() || !upgradedNoAWS.IssuedPublicID.IsNull() || !upgradedNoAWS.IssuedSecret.IsNull() {
+				t.Fatalf("expected Issue, IssuedPublicID, and IssuedSecret to be null when %s, got: issue=%v id=%v secret=%v",
+					tc.name, upgradedNoAWS.Issue, upgradedNoAWS.IssuedPublicID, upgradedNoAWS.IssuedSecret)
+			}
+		})
+	}
 }
 
 const disabledKeyView = `{"id":"vk_disabled","name":"key","allowed_pools":[],"group":null,"labels":{},"state":"disabled","enabled":false,"created_at":10,"expires_at":99}`
@@ -1672,6 +1704,7 @@ func TestKeyPendingDisableRecoveryLifecycle(t *testing.T) {
 			assertDiagnostic(t, read.Diagnostics, "")
 			warnings := read.Diagnostics.Warnings()
 			if len(warnings) != 1 || warnings[0].Summary() != "Recovered virtual key is still enabled" ||
+				!strings.Contains(warnings[0].Detail(), "tainted") || !strings.Contains(warnings[0].Detail(), "terraform untaint") ||
 				!strings.Contains(warnings[0].Detail(), "terraform apply") || !strings.Contains(warnings[0].Detail(), "terraform destroy") {
 				t.Fatalf("missing actionable warning about recovered enabled key: %v", warnings)
 			}

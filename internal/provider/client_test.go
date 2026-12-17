@@ -15,7 +15,9 @@ func TestResolveConfigETagCompressesLongChain(t *testing.T) {
 	defer client.unlockConfigMutation()
 
 	const transitions = 500
-	etag := func(generation int) string { return fmt.Sprintf(`"dep_1.%d"`, generation) }
+	etag := func(generation int) string {
+		return fmt.Sprintf(`"dep_0123456789abcdef0123456789abcdef.%d"`, generation)
+	}
 	hook := func(generation int) string { return fmt.Sprintf("hook-%d", generation) }
 	for generation := 1; generation <= transitions; generation++ {
 		client.recordHookTransition(etag(generation), etag(generation+1), hook(generation))
