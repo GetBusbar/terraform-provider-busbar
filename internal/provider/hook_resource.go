@@ -71,9 +71,10 @@ func hookPath(name string) string {
 
 // Ensure the resource satisfies the framework interfaces.
 var (
-	_ resource.Resource                = (*hookResource)(nil)
-	_ resource.ResourceWithConfigure   = (*hookResource)(nil)
-	_ resource.ResourceWithImportState = (*hookResource)(nil)
+	_ resource.Resource                   = (*hookResource)(nil)
+	_ resource.ResourceWithConfigure      = (*hookResource)(nil)
+	_ resource.ResourceWithImportState    = (*hookResource)(nil)
+	_ resource.ResourceWithValidateConfig = (*hookResource)(nil)
 )
 
 // hookResource manages an installed signed hook plugin. Reads expose the module
@@ -288,6 +289,29 @@ func (r *hookResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 	}
 }
 
+// ValidateConfig rejects known-invalid values at plan time, so a replacement
+// cannot destroy the working hook before Create reports them.
+func (r *hookResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var cfg hookModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	// buildCfg skips unknown values; stand in for values resolved later.
+	if cfg.Module.IsNull() || cfg.Module.IsUnknown() {
+		cfg.Module = types.StringValue("unknown")
+	}
+	for _, element := range cfg.Phase.Elements() {
+		if element.IsUnknown() {
+			cfg.Phase = types.ListUnknown(types.StringType)
+			break
+		}
+	}
+	if _, err := r.buildCfg(&cfg); err != nil {
+		resp.Diagnostics.AddError("Invalid hook configuration", err.Error())
+	}
+}
+
 // buildCfg projects the model onto the write-side HookCfg.
 func (r *hookResource) buildCfg(m *hookModel) (hookCfg, error) {
 	cfg := hookCfg{Kind: m.Kind.ValueString(), Module: m.Module.ValueString()}
@@ -409,19 +433,14 @@ func (r *hookResource) Create(ctx context.Context, req resource.CreateRequest, r
 			)
 			return
 		}
-		recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-		defer cancel()
-		if recovered, recoveredVersion := r.recoverHookCreate(recovery, body, etag, ""); recovered != nil {
-			view, version = *recovered, recoveredVersion
-			resp.Diagnostics.AddWarning("Recovered hook registration", "The gateway readback confirmed the hook after an incomplete registration response.")
-		} else {
-			r.client.invalidateHookNames()
-			resp.Diagnostics.AddError(
-				"Hook registration could not be confirmed",
-				fmt.Sprintf("POST /api/v1/admin/hooks returned %d (%s), so ownership cannot be verified without an HTTP 201 acknowledgement. Inspect the gateway and import the hook if this apply created it.", httpResp.StatusCode, httpResp.errorMessage()),
-			)
-			return
-		}
+		// Only 201 proves this request registered the name; a readback cannot
+		// tell this apply's hook from a matching one another writer registered.
+		r.client.invalidateHookNames()
+		resp.Diagnostics.AddError(
+			"Hook registration could not be confirmed",
+			fmt.Sprintf("POST /api/v1/admin/hooks returned %d (%s), so ownership cannot be verified without an HTTP 201 acknowledgement. Inspect the gateway and import the hook if this apply created it.", httpResp.StatusCode, httpResp.errorMessage()),
+		)
+		return
 	} else {
 		if strongETag(httpResp.ETag) {
 			version = httpResp.ETag
@@ -450,14 +469,30 @@ func (r *hookResource) Create(ctx context.Context, req resource.CreateRequest, r
 	}
 	r.client.recordHookMutation(etag, version, body.Name, true)
 	applyHookView(&plan, &view)
+	settingsConfirmed := settingsConfirmedBy(&plan, &view)
 	stateCtx := context.WithoutCancel(ctx)
 	resp.Diagnostics.Append(resp.State.Set(stateCtx, &plan)...)
 	if resp.Private != nil && version != "" {
 		resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, hookETagState, encodeETag(version))...)
-		if hookSettingsKeysMatch(plan.Settings.ValueString(), view.SettingsKeys) && view.SettingsKeys != nil {
+		if settingsConfirmed && !plan.Settings.IsNull() {
 			resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, hookSettingsETagState, encodeETag(version))...)
 		}
 	}
+	if !settingsConfirmed {
+		resp.Diagnostics.AddError("Hook settings not confirmed", hookSettingsMismatchDetail)
+	}
+}
+
+const hookSettingsMismatchDetail = "The gateway accepted the hook but reported different settings keys than requested. Settings were cleared from state; configure the complete settings object and apply again."
+
+// settingsConfirmedBy clears planned settings the response contradicts; a null
+// plan claims nothing and is always confirmed.
+func settingsConfirmedBy(plan *hookModel, view *hookView) bool {
+	if plan.Settings.IsNull() || (view.SettingsKeys != nil && hookSettingsKeysMatch(plan.Settings.ValueString(), view.SettingsKeys)) {
+		return true
+	}
+	plan.Settings = types.StringNull()
+	return false
 }
 
 func (r *hookResource) recoverHookCreate(ctx context.Context, request registerHookReq, before, acknowledged string) (*hookView, string) {
@@ -585,11 +620,15 @@ func (r *hookResource) hookCreateVersion(ctx context.Context, name string) (stri
 		if err := json.Unmarshal(page.Next, &next); err != nil {
 			return "", false, fmt.Errorf("the gateway returned an invalid hook registry cursor")
 		}
+		_, duplicate := names[name]
 		if next == nil {
 			r.client.hookNamesETag, r.client.hookNames = version, names
-			if _, exists := names[name]; exists {
-				return "", false, fmt.Errorf("hook %q already exists; import it before managing it with Terraform", name)
-			}
+		}
+		// Stop at the duplicate's page; an incomplete snapshot is never cached.
+		if duplicate {
+			return "", false, fmt.Errorf("hook %q already exists; import it before managing it with Terraform", name)
+		}
+		if next == nil {
 			return version, false, nil
 		}
 		cursor = *next
@@ -945,6 +984,7 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 
 	r.client.advanceHookNames(current.ETag, httpResp.ETag, plan.Name.ValueString())
 	applyHookView(&plan, &view)
+	settingsConfirmed := settingsConfirmedBy(&plan, &view)
 	resp.Diagnostics.Append(resp.State.Set(stateCtx, &plan)...)
 	if resp.Private != nil {
 		version := ""
@@ -952,10 +992,13 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 			version = httpResp.ETag
 			resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, hookETagState, encodeETag(version))...)
 		}
-		if view.SettingsKeys == nil || !hookSettingsKeysMatch(plan.Settings.ValueString(), view.SettingsKeys) {
+		if !settingsConfirmed || plan.Settings.IsNull() {
 			version = ""
 		}
 		resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, hookSettingsETagState, encodeETag(version))...)
+	}
+	if !settingsConfirmed {
+		resp.Diagnostics.AddError("Hook settings not confirmed", hookSettingsMismatchDetail)
 	}
 }
 

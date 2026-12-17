@@ -30,6 +30,7 @@ const (
 	virtualKeysPath     = "/keys"
 	keyETagState        = "key_etag"
 	keyPendingMintState = "key_pending_mint"
+	keyTokenGenState    = "key_token_generation"
 	pendingMintPrefix   = "terraform-mint-"
 )
 
@@ -63,6 +64,15 @@ func gatewayKeyID(id string) bool {
 		}
 	}
 	return true
+}
+
+// pendingMintAction parses a pending-mint placeholder ID (terraform-mint-* or an
+// explicit pending:<action>) into its operation action.
+func pendingMintAction(id string) (string, bool) {
+	if action, explicit := strings.CutPrefix(id, "pending:"); explicit {
+		return action, true
+	}
+	return id, strings.HasPrefix(id, pendingMintPrefix)
 }
 
 func virtualKeyPath(id string) string {
@@ -146,6 +156,7 @@ type keyView struct {
 	ExpiresAt        *uint64            `json:"expires_at"`
 	Token            *string            `json:"token"`  // create only
 	Issued           []issuedCredential `json:"issued"` // create only, when issue was named
+	Rotation         *keyRotationView   `json:"rotation"`
 	groupPresent     bool
 	poolsPresent     bool
 	expiryPresent    bool
@@ -185,6 +196,20 @@ func (v *keyView) UnmarshalJSON(raw []byte) error {
 		return json.Unmarshal(wire.ExpiresAt, &v.ExpiresAt)
 	}
 	return nil
+}
+
+// keyRotationView is KeyView.rotation; a rotation moves generation and rejects
+// every token minted at an earlier generation.
+type keyRotationView struct {
+	Generation string `json:"generation"`
+	Count      string `json:"count"`
+}
+
+func (v *keyView) generation() string {
+	if v == nil || v.Rotation == nil {
+		return ""
+	}
+	return v.Rotation.Generation
 }
 
 func (v *keyView) hasKeyMetadata() bool {
@@ -336,7 +361,7 @@ func (r *virtualKeyResource) Schema(_ context.Context, _ resource.SchemaRequest,
 	}
 }
 
-// ValidateConfig refuses an expiry stated both ways before any remote mutation.
+// ValidateConfig refuses a conflicting or negative expiry before any remote mutation.
 func (r *virtualKeyResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
 	var cfg virtualKeyModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
@@ -345,6 +370,10 @@ func (r *virtualKeyResource) ValidateConfig(ctx context.Context, req resource.Va
 	}
 	if !cfg.ExpiresIn.IsUnknown() && !cfg.ExpiresAt.IsUnknown() && !cfg.ExpiresIn.IsNull() && !cfg.ExpiresAt.IsNull() {
 		resp.Diagnostics.AddAttributeError(path.Root("expires_in"), "Conflicting key expiry", "Set expires_in or expires_at, not both.")
+	}
+	// Reject at plan time so a replacement never destroys the working key first.
+	if !cfg.ExpiresAt.IsNull() && !cfg.ExpiresAt.IsUnknown() && cfg.ExpiresAt.ValueInt64() < 0 {
+		resp.Diagnostics.AddAttributeError(path.Root("expires_at"), "Invalid expires_at", "expires_at is Unix seconds and cannot be negative.")
 	}
 }
 
@@ -494,6 +523,10 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 	if resp.Private != nil && strongETag(view.ETag) {
 		resp.Diagnostics.Append(resp.Private.SetKey(ctx, keyETagState, encodeETag(view.ETag))...)
 	}
+	if resp.Private != nil && view.generation() != "" && plan.Token.ValueString() != "" {
+		// The token is valid only at the generation it was minted at.
+		resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, keyTokenGenState, encodeETag(view.generation()))...)
+	}
 	if disable && (pending.ActionID != "" || view.Enabled == nil || *view.Enabled) {
 		var updated *keyView
 		var revoked bool
@@ -549,14 +582,19 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 		return
 	}
 	id := state.ID.ValueString()
+	action, placeholder := pendingMintAction(id)
+	if placeholder {
+		id = action
+	}
+	resolve := placeholder && pending.KeyID == ""
 	if pending.KeyID != "" {
-		if pending.KeyID != id && (!strings.HasPrefix(id, pendingMintPrefix) || pending.ActionID != id) {
+		if pending.KeyID != id && (!placeholder || pending.ActionID != id) {
 			resp.Diagnostics.AddError("Invalid pending virtual key mint", "The saved key ID does not match the resource state.")
 			return
 		}
 		id = pending.KeyID
 	}
-	if len(raw) == 0 && strings.HasPrefix(id, pendingMintPrefix) &&
+	if len(raw) == 0 && placeholder &&
 		state.Enabled.Equal(types.BoolValue(false)) {
 		// Older pending states kept the configured value only in the resource state.
 		pending = pendingKeyMint{ActionID: id, DisableOnRecovery: true}
@@ -572,7 +610,7 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 	}
 
 	var minted *keyView
-	if strings.HasPrefix(id, pendingMintPrefix) {
+	if resolve {
 		if pending.ActionID != "" && pending.ActionID != id {
 			resp.Diagnostics.AddError("Invalid pending virtual key mint", "The saved action does not match the pending key ID.")
 			return
@@ -633,8 +671,8 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 			if !changed {
 				return false
 			}
-			if pending.ActionID == "" && strings.HasPrefix(state.ID.ValueString(), pendingMintPrefix) {
-				pending.ActionID = state.ID.ValueString()
+			if pending.ActionID == "" && placeholder {
+				pending.ActionID = action
 			}
 			saved, marshalErr := json.Marshal(pending)
 			if marshalErr != nil {
@@ -731,6 +769,19 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 	if resp.Diagnostics.HasError() && len(raw) == 0 && !pending.DisableOnRecovery {
 		return
 	}
+	if generation := view.generation(); generation != "" && resp.Private != nil {
+		// Older states have no saved generation and adopt the live one.
+		var saved string
+		if prior, diags := req.Private.GetKey(ctx, keyTokenGenState); !diags.HasError() && len(prior) != 0 {
+			_ = json.Unmarshal(prior, &saved)
+		}
+		if saved != "" && saved != generation && state.Token.ValueString() != "" {
+			state.Token = types.StringNull()
+			resp.Diagnostics.AddWarning("Virtual key rotated outside Terraform",
+				fmt.Sprintf("Key %s was rotated to generation %s, so the gateway rejects its stored token, which was cleared from state. Run terraform apply -replace=<resource address> to mint a token Terraform manages.", view.ID, generation))
+		}
+		resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, keyTokenGenState, encodeETag(generation))...)
+	}
 	resp.Diagnostics.Append(resp.State.Set(stateCtx, &state)...)
 	if resp.Private != nil {
 		resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, keyETagState, encodeETag(view.ETag))...)
@@ -809,7 +860,7 @@ func (r *virtualKeyResource) Update(ctx context.Context, req resource.UpdateRequ
 
 	var view *keyView
 	id := state.ID.ValueString()
-	if strings.HasPrefix(id, pendingMintPrefix) {
+	if _, placeholder := pendingMintAction(id); placeholder {
 		resp.Diagnostics.AddError("Pending virtual key mint", "Refresh and create a new plan to reconcile the pending mint.")
 		return
 	}
@@ -863,7 +914,12 @@ func (r *virtualKeyResource) Update(ctx context.Context, req resource.UpdateRequ
 func (r *virtualKeyResource) postMint(ctx context.Context, action string, payload []byte, initial bool) (*keyView, bool, error) {
 	response, err := r.client.doJSONWithHeaders(ctx, http.MethodPost, virtualKeysPath, bytes.NewReader(payload), "", action)
 	if err != nil {
-		return nil, true, err
+		// A truncated body still carries its status: only a success, a server
+		// error or an unreadable conflict leaves the mint outcome uncertain.
+		if response == nil || response.StatusCode == http.StatusCreated || response.StatusCode >= 500 || response.StatusCode == http.StatusConflict {
+			return nil, true, err
+		}
+		return nil, false, fmt.Errorf("POST /api/v1/admin/keys returned %d: %w", response.StatusCode, err)
 	}
 	if response.StatusCode == http.StatusCreated {
 		var view keyView
@@ -1132,6 +1188,15 @@ func (r *virtualKeyResource) keyUpdateVersion(ctx context.Context, baseline virt
 		addError("No usable key version before update", "Refresh and create a new plan before updating this key.")
 		return ""
 	}
+	if !keyMatchesBaseline(baseline, view, "updating", addError) {
+		return ""
+	}
+	return view.ETag
+}
+
+// keyMatchesBaseline reports whether a live view still matches the planned state,
+// adding a diagnostic when it does not.
+func keyMatchesBaseline(baseline virtualKeyModel, view *keyView, action string, addError func(string, string)) bool {
 	live := baseline
 	valid := true
 	applyKeyView(&live, view, func(summary, detail string) {
@@ -1139,16 +1204,45 @@ func (r *virtualKeyResource) keyUpdateVersion(ctx context.Context, baseline virt
 		addError(summary, detail)
 	})
 	if !valid {
-		return ""
+		return false
 	}
 	if !live.Name.Equal(baseline.Name) || !live.Group.Equal(baseline.Group) ||
 		!live.Enabled.Equal(baseline.Enabled) || !live.State.Equal(baseline.State) ||
 		!live.AllowedPools.Equal(baseline.AllowedPools) || !live.Labels.Equal(baseline.Labels) ||
 		!live.CreatedAt.Equal(baseline.CreatedAt) || !live.ExpiresAt.Equal(baseline.ExpiresAt) {
-		addError("Virtual key changed since planning", "Refresh and create a new plan before updating this key.")
-		return ""
+		addError("Virtual key changed since planning", fmt.Sprintf("Refresh and create a new plan before %s this key.", action))
+		return false
 	}
-	return view.ETag
+	return true
+}
+
+// keyDeleteVersion derives a conditional-delete version for state without a
+// usable saved ETag. gone reports a key that is already deleted.
+func (r *virtualKeyResource) keyDeleteVersion(ctx context.Context, baseline virtualKeyModel, addError func(string, string)) (etag string, gone bool) {
+	view, err := r.readKey(ctx, baseline.ID.ValueString())
+	if err != nil {
+		addError("Failed to read key version before delete", err.Error())
+		return "", false
+	}
+	if keyDeleted(view) {
+		return "", true
+	}
+	if !strongETag(view.ETag) {
+		addError("No usable key version before delete", "Refresh and create a new plan before deleting this key.")
+		return "", false
+	}
+	if view.State == "revoked" {
+		// A revoked projection may omit metadata; only its disposition is comparable.
+		if baseline.State.ValueString() != "revoked" {
+			addError("Virtual key changed since planning", "Refresh and create a new plan before deleting this key.")
+			return "", false
+		}
+		return view.ETag, false
+	}
+	if !keyMatchesBaseline(baseline, view, "deleting", addError) {
+		return "", false
+	}
+	return view.ETag, false
 }
 
 func (r *virtualKeyResource) patch(ctx context.Context, id, etag string, body updateKeyReq, addError func(string, string)) (*keyView, bool) {
@@ -1304,8 +1398,8 @@ func (r *virtualKeyResource) Delete(ctx context.Context, req resource.DeleteRequ
 	}
 	id := state.ID.ValueString()
 	var etag string
-	action, explicitPlaceholder := strings.CutPrefix(id, "pending:")
-	if explicitPlaceholder || strings.HasPrefix(id, pendingMintPrefix) {
+	action, placeholder := pendingMintAction(id)
+	if placeholder {
 		var resolvedID, resolvedETag string
 		if req.Private != nil {
 			if raw, diags := req.Private.GetKey(ctx, keyPendingMintState); !diags.HasError() && len(raw) != 0 {
@@ -1350,6 +1444,14 @@ func (r *virtualKeyResource) Delete(ctx context.Context, req resource.DeleteRequ
 					etag = pending.ETag
 				}
 			}
+		}
+	}
+	if !placeholder && !strongETag(etag) {
+		// Never delete unconditionally: derive the version from a live read
+		// that still matches the planned state.
+		var gone bool
+		if etag, gone = r.keyDeleteVersion(ctx, state, resp.Diagnostics.AddError); gone || etag == "" {
+			return
 		}
 	}
 	if err := r.deleteKey(ctx, id, etag); errors.Is(err, errKeyDeleteVersionConflict) {
