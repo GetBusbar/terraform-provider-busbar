@@ -447,18 +447,17 @@ func TestConfigUpdateSendsPlannedDocument(t *testing.T) {
 
 func TestHookDeleteIdempotent(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		status     int
-		body       string
-		wantError  bool
-		wantEscape bool
+		name      string
+		status    int
+		body      string
+		wantError bool
 	}{
-		{"success", http.StatusNoContent, "", false, true},
-		{"already_gone", http.StatusNotFound, `{"error":{"code":"not_found","reason":"unknown_resource","message":"hook not found"}}`, false, true},
-		{"proxy_404", http.StatusNotFound, `<html>404 Not Found</html>`, true, true},
-		{"governance_off", http.StatusNotFound, `{"error":{"code":"not_found","reason":"governance_off","message":"governance disabled"}}`, true, true},
-		{"server_error", http.StatusInternalServerError, `{"error":{"code":"internal"}}`, true, true},
-		{"forbidden", http.StatusForbidden, `{"error":{"code":"internal"}}`, true, true},
+		{"success", http.StatusNoContent, "", false},
+		{"already_gone", http.StatusNotFound, `{"error":{"code":"not_found","reason":"unknown_resource","message":"hook not found"}}`, false},
+		{"proxy_404", http.StatusNotFound, `<html>404 Not Found</html>`, true},
+		{"governance_off", http.StatusNotFound, `{"error":{"code":"not_found","reason":"governance_off","message":"governance disabled"}}`, true},
+		{"server_error", http.StatusInternalServerError, `{"error":{"code":"internal"}}`, true},
+		{"forbidden", http.StatusForbidden, `{"error":{"code":"internal"}}`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var gotPath atomic.Value
@@ -496,10 +495,11 @@ func TestHookDeleteIdempotent(t *testing.T) {
 			if response.Diagnostics.HasError() != tc.wantError {
 				t.Fatalf("diagnostics error = %v, want %v: %v", response.Diagnostics.HasError(), tc.wantError, response.Diagnostics)
 			}
-			if tc.wantEscape {
-				if gotPath.Load() != "/api/v1/admin/hooks/hook%2Fspecial" {
-					t.Fatalf("wrong delete path %v", gotPath.Load())
-				}
+			if tc.wantError && !response.State.Raw.Equal(state.Raw) {
+				t.Fatal("expected state to remain intact on hook delete error")
+			}
+			if gotPath.Load() != "/api/v1/admin/hooks/hook%2Fspecial" {
+				t.Fatalf("wrong delete path %v", gotPath.Load())
 			}
 		})
 	}
@@ -722,5 +722,125 @@ func TestProviderConfigureRejectsExplicitEmptyTokenAndEndpointWithAmbientEnv(t *
 		Token:    types.StringNull(),
 	}); resp.Diagnostics.HasError() {
 		t.Fatalf("expected unset (null) attributes to fall back to env vars, got: %v", resp.Diagnostics)
+	}
+}
+
+func TestHookUpdateClearsOnEmptyAndPhaseWhenOmitted(t *testing.T) {
+	ctx := context.Background()
+	var gotPutBody string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == adminPrefix+"/hooks/ranker":
+			w.Header().Set("ETag", hookGeneration7)
+			_, _ = io.WriteString(w, `{"name":"ranker","kind":"rank","transport":{"kind":"plugin","target":"ranker-mod"},"prompt":"no","user":"no","priority":1,"on_error":"reject","on_empty":"reject","timeout_ms":1000,"default":false,"global":false,"phase":["request"],"fires_at":["request"],"groups":[],"signals":[],"settings_keys":[],"attachments":[]}`)
+		case r.Method == http.MethodPut && r.URL.Path == adminPrefix+"/hooks/ranker":
+			raw, _ := io.ReadAll(r.Body)
+			gotPutBody = string(raw)
+			w.Header().Set("ETag", hookGeneration8)
+			_, _ = io.WriteString(w, `{"name":"ranker","kind":"rank","transport":{"kind":"plugin","target":"ranker-mod"},"prompt":"no","user":"no","priority":2,"on_error":"reject","on_empty":null,"timeout_ms":1000,"default":false,"global":false,"phase":[],"fires_at":["request","candidate","routing","response"],"groups":[],"signals":[],"settings_keys":[],"attachments":[]}`)
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer server.Close()
+
+	var r hookResource
+	r.client = newAdminClient(server.URL, "token", server.Client())
+	var schemaResp resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &schemaResp)
+
+	prior := nullHookModel("ranker")
+	prior.Kind = types.StringValue("rank")
+	prior.Module = types.StringValue("ranker-mod")
+	prior.Priority = types.Int64Value(1)
+	prior.OnEmpty = types.StringValue("reject")
+	prior.Phase = hookPhaseValue("request")
+	prior.Settings = types.StringValue("{}")
+
+	planned := prior
+	planned.Priority = types.Int64Value(2)
+	planned.OnEmpty = types.StringNull()
+	planned.Phase = hookPhaseValue()
+
+	state := tfsdk.State{Schema: schemaResp.Schema}
+	if d := state.Set(ctx, &prior); d.HasError() {
+		t.Fatal(d)
+	}
+	plan := tfsdk.Plan{Schema: schemaResp.Schema}
+	if d := plan.Set(ctx, &planned); d.HasError() {
+		t.Fatal(d)
+	}
+	req := resource.UpdateRequest{State: state, Plan: plan}
+	initializePrivate(&req.Private)
+	if d := req.Private.SetKey(ctx, hookETagState, encodeETag(hookGeneration7)); d.HasError() {
+		t.Fatal(d)
+	}
+	resp := resource.UpdateResponse{State: state}
+	initializePrivate(&resp.Private)
+
+	r.Update(ctx, req, &resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Update failed: %v", resp.Diagnostics)
+	}
+	var parsed struct {
+		Config map[string]any `json:"config"`
+	}
+	if err := json.Unmarshal([]byte(gotPutBody), &parsed); err != nil {
+		t.Fatalf("invalid PUT JSON %q: %v", gotPutBody, err)
+	}
+	if v, ok := parsed.Config["on_empty"]; ok && v != nil {
+		t.Fatalf("PUT body must clear on_empty (omitted or null), got: %s", gotPutBody)
+	}
+	if !strings.Contains(gotPutBody, `"phase":[]`) {
+		t.Fatalf("PUT body must send empty phase list to reset stages, got: %s", gotPutBody)
+	}
+	var updated hookModel
+	if d := resp.State.Get(ctx, &updated); d.HasError() {
+		t.Fatal(d)
+	}
+	if !updated.OnEmpty.IsNull() {
+		t.Fatalf("updated on_empty = %s, want null", updated.OnEmpty)
+	}
+	if len(updated.Phase.Elements()) != 0 {
+		t.Fatalf("updated phase = %v, want empty list", updated.Phase)
+	}
+}
+
+func TestVirtualKeyMintDefinite409ConflictDoesNotReplay(t *testing.T) {
+	var postCount, opsCount atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == adminPrefix+"/keys":
+			postCount.Add(1)
+			w.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(w, `{"error":{"code":"conflict","message":"max_keys_per_principal reached"}}`)
+		case strings.HasPrefix(r.URL.Path, adminPrefix+"/operations"):
+			opsCount.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer server.Close()
+
+	var r virtualKeyResource
+	r.client = newAdminClient(server.URL, "token", server.Client())
+	view, pending, err := r.mint(context.Background(), createKeyReq{Name: "k1"})
+	if err == nil {
+		t.Fatal("expected definite 409 conflict to return error")
+	}
+	if view != nil || pending.ActionID != "" {
+		t.Fatalf("expected no view or pending mint on definite 409, got view=%v pending=%+v", view, pending)
+	}
+	if !strings.Contains(err.Error(), "409: conflict") {
+		t.Fatalf("lost actionable conflict reason: %v", err)
+	}
+	if postCount.Load() != 1 {
+		t.Fatalf("POST /keys called %d times, want 1 (no replay on definite 409)", postCount.Load())
+	}
+	if opsCount.Load() != 0 {
+		t.Fatalf("/operations called %d times, want 0", opsCount.Load())
 	}
 }
