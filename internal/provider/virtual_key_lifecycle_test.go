@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -229,58 +230,106 @@ func TestKeyCreateSendsMintSpecAndCapturesIssuedCredential(t *testing.T) {
 }
 
 func TestKeyUpdatePatchesGroupBindingAndEnabled(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet {
-			w.Header().Set("ETag", `"key.1"`)
-			_, _ = io.WriteString(w, `{"id":"vk_1","name":"key","allowed_pools":null,"group":"eng","labels":{},"state":"active","enabled":true,"created_at":10,"expires_at":99}`)
-			return
-		}
-		if r.Header.Get("If-Match") != `"key.1"` {
-			t.Error("patch lacks the baseline ETag")
-		}
-		if r.Method != http.MethodPatch || r.URL.Path != adminPrefix+"/keys/vk_1" {
-			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
-		}
-		assertJSONBody(t, r, `{"group":null,"enabled":false}`)
-		_, _ = io.WriteString(w, `{"id":"vk_1","name":"key","allowed_pools":[],"group":null,"labels":{},"state":"disabled","enabled":false,"created_at":10,"expires_at":99}`)
-	}))
-	defer server.Close()
-	ctx := context.Background()
-	schemaResp := keySchema(t)
+	for _, tc := range []struct {
+		name           string
+		priorGroup     types.String
+		priorGroupJSON string
+		planGroup      types.String
+		wantGroupJSON  string
+		wantPatchBody  string
+		priorEnabled   bool
+		planEnabled    bool
+		wantState      string
+	}{
+		{
+			name:           "clear_group_and_disable",
+			priorGroup:     types.StringValue("eng"),
+			priorGroupJSON: `"eng"`,
+			planGroup:      types.StringNull(),
+			wantGroupJSON:  `null`,
+			wantPatchBody:  `{"group":null,"enabled":false}`,
+			priorEnabled:   true,
+			planEnabled:    false,
+			wantState:      "disabled",
+		},
+		{
+			name:           "assign_group_from_null",
+			priorGroup:     types.StringNull(),
+			priorGroupJSON: `null`,
+			planGroup:      types.StringValue("eng"),
+			wantGroupJSON:  `"eng"`,
+			wantPatchBody:  `{"group":"eng"}`,
+			priorEnabled:   true,
+			planEnabled:    true,
+			wantState:      "active",
+		},
+		{
+			name:           "reassign_group",
+			priorGroup:     types.StringValue("eng"),
+			priorGroupJSON: `"eng"`,
+			planGroup:      types.StringValue("sales"),
+			wantGroupJSON:  `"sales"`,
+			wantPatchBody:  `{"group":"sales"}`,
+			priorEnabled:   true,
+			planEnabled:    true,
+			wantState:      "active",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					w.Header().Set("ETag", `"key.1"`)
+					_, _ = fmt.Fprintf(w, `{"id":"vk_1","name":"key","allowed_pools":null,"group":%s,"labels":{},"state":"active","enabled":%t,"created_at":10,"expires_at":99}`, tc.priorGroupJSON, tc.priorEnabled)
+					return
+				}
+				if r.Header.Get("If-Match") != `"key.1"` {
+					t.Error("patch lacks the baseline ETag")
+				}
+				if r.Method != http.MethodPatch || r.URL.Path != adminPrefix+"/keys/vk_1" {
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+				}
+				assertJSONBody(t, r, tc.wantPatchBody)
+				_, _ = fmt.Fprintf(w, `{"id":"vk_1","name":"key","allowed_pools":[],"group":%s,"labels":{},"state":%q,"enabled":%t,"created_at":10,"expires_at":99}`, tc.wantGroupJSON, tc.wantState, tc.planEnabled)
+			}))
+			defer server.Close()
+			ctx := context.Background()
+			schemaResp := keySchema(t)
 
-	prior := nullKeyModel("vk_1")
-	prior.Group = types.StringValue("eng")
-	prior.Enabled = types.BoolValue(true)
-	prior.State = types.StringValue("active")
-	prior.CreatedAt = types.Int64Value(10)
-	prior.ExpiresAt = types.Int64Value(99)
-	prior.Token = types.StringValue("signed")
-	state := tfsdk.State{Schema: schemaResp.Schema}
-	if diagnostics := state.Set(ctx, &prior); diagnostics.HasError() {
-		t.Fatal(diagnostics)
-	}
-	planned := prior
-	planned.Group = types.StringNull()
-	planned.Enabled = types.BoolValue(false)
-	planned.State = types.StringUnknown()
-	plan := tfsdk.Plan{Schema: schemaResp.Schema}
-	if diagnostics := plan.Set(ctx, &planned); diagnostics.HasError() {
-		t.Fatal(diagnostics)
-	}
+			prior := nullKeyModel("vk_1")
+			prior.Group = tc.priorGroup
+			prior.Enabled = types.BoolValue(tc.priorEnabled)
+			prior.State = types.StringValue("active")
+			prior.CreatedAt = types.Int64Value(10)
+			prior.ExpiresAt = types.Int64Value(99)
+			prior.Token = types.StringValue("signed")
+			state := tfsdk.State{Schema: schemaResp.Schema}
+			if diagnostics := state.Set(ctx, &prior); diagnostics.HasError() {
+				t.Fatal(diagnostics)
+			}
+			planned := prior
+			planned.Group = tc.planGroup
+			planned.Enabled = types.BoolValue(tc.planEnabled)
+			planned.State = types.StringUnknown()
+			plan := tfsdk.Plan{Schema: schemaResp.Schema}
+			if diagnostics := plan.Set(ctx, &planned); diagnostics.HasError() {
+				t.Fatal(diagnostics)
+			}
 
-	var r virtualKeyResource
-	r.client = newAdminClient(server.URL, "token", server.Client())
-	response := resource.UpdateResponse{State: state}
-	r.Update(ctx, resource.UpdateRequest{Plan: plan, State: state}, &response)
-	if response.Diagnostics.HasError() {
-		t.Fatal(response.Diagnostics)
-	}
-	var updated virtualKeyModel
-	if diagnostics := response.State.Get(ctx, &updated); diagnostics.HasError() {
-		t.Fatal(diagnostics)
-	}
-	if !updated.Group.IsNull() || updated.Enabled.ValueBool() || updated.State.ValueString() != "disabled" || updated.Token.ValueString() != "signed" {
-		t.Fatalf("update not applied: %+v", updated)
+			var r virtualKeyResource
+			r.client = newAdminClient(server.URL, "token", server.Client())
+			response := resource.UpdateResponse{State: state}
+			r.Update(ctx, resource.UpdateRequest{Plan: plan, State: state}, &response)
+			if response.Diagnostics.HasError() {
+				t.Fatal(response.Diagnostics)
+			}
+			var updated virtualKeyModel
+			if diagnostics := response.State.Get(ctx, &updated); diagnostics.HasError() {
+				t.Fatal(diagnostics)
+			}
+			if !updated.Group.Equal(tc.planGroup) || updated.Enabled.ValueBool() != tc.planEnabled || updated.State.ValueString() != tc.wantState || updated.Token.ValueString() != "signed" {
+				t.Fatalf("update not applied: %+v", updated)
+			}
+		})
 	}
 }
 

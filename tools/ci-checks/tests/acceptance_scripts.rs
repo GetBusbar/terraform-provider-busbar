@@ -230,6 +230,7 @@ impl Fixture {
             .arg(acceptance().join(script))
             .args(args)
             .env_remove("RUNNER_TEMP")
+            .env_remove("BUSBAR_TEST_HOOK_MODULE")
             .envs(&self.env)
             .stdin(Stdio::null())
             .output()
@@ -730,4 +731,55 @@ fn fetch_verified_prunes_only_sibling_toolchain_archives() {
         fs::read_to_string(dest.join("fixture")).unwrap(),
         "toolchain fixture"
     );
+
+    // A wrong-hash download must fail verification and leave dest empty.
+    let bad_archive = f.root.join("bad.tar.gz");
+    fs::write(f.root.join("bad-fixture"), "tampered").unwrap();
+    assert!(Command::new("tar")
+        .arg("-czf")
+        .arg(&bad_archive)
+        .arg("bad-fixture")
+        .current_dir(&f.root)
+        .status()
+        .unwrap()
+        .success());
+    executable(
+        &f.bin.join("curl"),
+        &format!(
+            "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then out=$2; shift 2; continue; fi\n  shift\ndone\ncp '{}' \"$out\"\n",
+            bad_archive.display()
+        ),
+    );
+    let wrong_hash_dest = f.root.join("wrong-hash-dest");
+    let wrong_hash = Command::new("sh")
+        .arg(repo().join("scripts/ci/fetch-verified.sh"))
+        .args(["https://example.invalid/toolchain", sha])
+        .arg(&wrong_hash_dest)
+        .envs(&f.env)
+        .output()
+        .unwrap();
+    assert!(
+        !wrong_hash.status.success(),
+        "wrong-hash download unexpectedly succeeded"
+    );
+    assert!(!wrong_hash_dest.join("bad-fixture").exists());
+
+    // A poisoned cached archive whose re-download also fails checksum must fail
+    // without unpacking into dest.
+    let poisoned_cache = cache.join("go1.26.11.linux-arm64.tar.gz");
+    fs::copy(&bad_archive, &poisoned_cache).unwrap();
+    let poisoned_dest = f.root.join("poisoned-dest");
+    let poisoned = Command::new("sh")
+        .arg(repo().join("scripts/ci/fetch-verified.sh"))
+        .args(["https://example.invalid/toolchain", sha])
+        .arg(&poisoned_dest)
+        .arg(&poisoned_cache)
+        .envs(&f.env)
+        .output()
+        .unwrap();
+    assert!(
+        !poisoned.status.success(),
+        "poisoned cache archive unexpectedly succeeded"
+    );
+    assert!(!poisoned_dest.join("bad-fixture").exists());
 }

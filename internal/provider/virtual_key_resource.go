@@ -925,9 +925,9 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 		}
 	}
 
-	view, uncertain, err := post(ctx, true)
+	view, uncertain, postErr := post(ctx, true)
 	if !uncertain && view == nil {
-		return nil, pendingKeyMint{}, err
+		return nil, pendingKeyMint{}, postErr
 	}
 	if hasCredential(view) && view.hasKeyMetadata() {
 		return view, pendingKeyMint{}, nil
@@ -969,8 +969,10 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 
 	// If a success already identified the key, retain it even if recovery fails.
 	replayed := false
+	var replayErr error
 	if ctx.Err() == nil {
-		replay, _, _ := post(recovery, false)
+		var replay *keyView
+		replay, _, replayErr = post(recovery, false)
 		if replay != nil && (view == nil || replay.ID == view.ID) {
 			replayed = true
 			preserveCredential(replay, view)
@@ -1012,7 +1014,7 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 		}
 		return finished, saved, err
 	}
-	return nil, pending, lookupErr
+	return nil, pending, errors.Join(postErr, replayErr, lookupErr)
 }
 
 type operationReceiptView struct {
@@ -1044,6 +1046,12 @@ func (r *virtualKeyResource) resolveMint(ctx context.Context, action string) (*k
 	}
 	if response != nil && response.StatusCode == http.StatusForbidden {
 		return nil, false, fmt.Errorf("%w: GET /api/v1/admin/operations/%s returned 403 forbidden: grant the admin credential the get_operations_key permission so Terraform can recover ambiguous virtual key mints", errMintReceiptForbidden, action)
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("mint outcome could not be confirmed for operation %s (%w); check /operations/%s and reconcile the pending mint before removing it from Terraform state", action, err, action)
+	}
+	if response != nil {
+		return nil, false, fmt.Errorf("mint outcome could not be confirmed for operation %s (HTTP %d: %s); check /operations/%s and reconcile the pending mint before removing it from Terraform state", action, response.StatusCode, response.errorMessage(), action)
 	}
 	return nil, false, fmt.Errorf("mint outcome could not be confirmed for operation %s; check /operations/%s and reconcile the pending mint before removing it from Terraform state", action, action)
 }

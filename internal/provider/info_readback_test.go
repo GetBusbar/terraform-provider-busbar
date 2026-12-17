@@ -14,12 +14,15 @@ import (
 func TestInfoReadbackProjectsInfoView(t *testing.T) {
 	for _, tc := range []struct {
 		name, generation, startedAt string
+		deploymentID, incarnation   string
+		cryptoValidation            string
 		validated, wantError        bool
 	}{
-		{"nullable_start", "7", "null", false, false},
-		{"exact_signed_limit", "9223372036854775807", "9007199254740993", true, false},
-		{"missing_fields", "", "", false, true},
-		{"unsigned_overflow", "18446744073709551615", "null", false, true},
+		{"nullable_start", "7", "null", "null", "null", "null", false, false},
+		{"exact_signed_limit", "9223372036854775807", "9007199254740993", "null", "null", "null", true, false},
+		{"populated_identity_and_validation", "42", "1700000000000", `"dep_prod_01"`, `"inc_0123456789abcdef"`, `"fips-140-3"`, true, false},
+		{"missing_fields", "", "", "", "", "", false, true},
+		{"unsigned_overflow", "18446744073709551615", "null", "null", "null", "null", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -32,7 +35,7 @@ func TestInfoReadbackProjectsInfoView(t *testing.T) {
 					_, _ = w.Write([]byte(`{}`))
 					return
 				}
-				_, _ = fmt.Fprintf(w, `{"version":"1.6.0","api_revision":1,"build":{"auth_modules":["admin-tokens"],"hook_plugins":["ranking"],"weighted_floor":true},"incarnation":null,"node_id":"node_0123456789abcdef","deployment_id":null,"started_at_ms":%s,"config_generation":%s,"warnings":[{"code":"overlay_ignored","message":"m","since_ms":1}],"crypto":{"validated_mode":%t,"validation":null}}`, tc.startedAt, tc.generation, tc.validated)
+				_, _ = fmt.Fprintf(w, `{"version":"1.6.0","api_revision":1,"build":{"auth_modules":["admin-tokens"],"hook_plugins":["ranking"],"weighted_floor":true},"incarnation":%s,"node_id":"node_0123456789abcdef","deployment_id":%s,"started_at_ms":%s,"config_generation":%s,"warnings":[{"code":"overlay_ignored","message":"m","since_ms":1}],"crypto":{"validated_mode":%t,"validation":%s}}`, tc.incarnation, tc.deploymentID, tc.startedAt, tc.generation, tc.validated, tc.cryptoValidation)
 			}))
 			defer server.Close()
 			var d infoDataSource
@@ -54,8 +57,21 @@ func TestInfoReadbackProjectsInfoView(t *testing.T) {
 			if state.Version.ValueString() != "1.6.0" || state.APIRevision.ValueInt64() != 1 || !state.WeightedFloor.ValueBool() || state.ConfigGeneration.String() != tc.generation {
 				t.Fatalf("info state changed: %+v", state)
 			}
-			if state.NodeID.ValueString() != "node_0123456789abcdef" || !state.DeploymentID.IsNull() || !state.Incarnation.IsNull() || !state.CryptoValidation.IsNull() {
-				t.Fatalf("nullable identity changed: %+v", state)
+			if !state.AuthModules.Equal(stringList([]string{"admin-tokens"})) {
+				t.Fatalf("auth modules lost: %s", state.AuthModules)
+			}
+			if !state.HookPlugins.Equal(stringList([]string{"ranking"})) {
+				t.Fatalf("hook plugins lost: %s", state.HookPlugins)
+			}
+			if state.NodeID.ValueString() != "node_0123456789abcdef" {
+				t.Fatalf("node_id changed: %+v", state)
+			}
+			if tc.deploymentID == "null" {
+				if !state.DeploymentID.IsNull() || !state.Incarnation.IsNull() || !state.CryptoValidation.IsNull() {
+					t.Fatalf("nullable identity changed: %+v", state)
+				}
+			} else if state.DeploymentID.ValueString() != "dep_prod_01" || state.Incarnation.ValueString() != "inc_0123456789abcdef" || state.CryptoValidation.ValueString() != "fips-140-3" {
+				t.Fatalf("populated identity/validation changed: %+v", state)
 			}
 			if state.ValidatedCrypto.IsNull() || state.ValidatedCrypto.ValueBool() != tc.validated {
 				t.Fatalf("validated crypto = %s, want %t", state.ValidatedCrypto, tc.validated)
@@ -67,8 +83,10 @@ func TestInfoReadbackProjectsInfoView(t *testing.T) {
 				if !state.StartedAtMS.IsNull() {
 					t.Fatalf("null start changed: %s", state.StartedAtMS)
 				}
-			} else if state.StartedAtMS.ValueInt64() != 9007199254740993 {
+			} else if tc.startedAt == "9007199254740993" && state.StartedAtMS.ValueInt64() != 9007199254740993 {
 				t.Fatalf("exact start changed: %s", state.StartedAtMS)
+			} else if tc.startedAt == "1700000000000" && state.StartedAtMS.ValueInt64() != 1700000000000 {
+				t.Fatalf("populated start changed: %s", state.StartedAtMS)
 			}
 		})
 	}
