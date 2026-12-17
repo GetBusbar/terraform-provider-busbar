@@ -449,13 +449,16 @@ func TestHookDeleteIdempotent(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		status     int
+		body       string
 		wantError  bool
 		wantEscape bool
 	}{
-		{"success", http.StatusNoContent, false, true},
-		{"already_gone", http.StatusNotFound, false, true},
-		{"server_error", http.StatusInternalServerError, true, true},
-		{"forbidden", http.StatusForbidden, true, true},
+		{"success", http.StatusNoContent, "", false, true},
+		{"already_gone", http.StatusNotFound, `{"error":{"code":"not_found","reason":"unknown_resource","message":"hook not found"}}`, false, true},
+		{"proxy_404", http.StatusNotFound, `<html>404 Not Found</html>`, true, true},
+		{"governance_off", http.StatusNotFound, `{"error":{"code":"not_found","reason":"governance_off","message":"governance disabled"}}`, true, true},
+		{"server_error", http.StatusInternalServerError, `{"error":{"code":"internal"}}`, true, true},
+		{"forbidden", http.StatusForbidden, `{"error":{"code":"internal"}}`, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var gotPath atomic.Value
@@ -467,12 +470,10 @@ func TestHookDeleteIdempotent(t *testing.T) {
 				if tc.status == http.StatusNoContent {
 					w.Header().Set("ETag", hookGeneration8)
 				}
-				if tc.status == http.StatusInternalServerError || tc.status == http.StatusForbidden {
-					w.WriteHeader(tc.status)
-					_, _ = w.Write([]byte(`{"error":{"code":"internal"}}`))
-					return
-				}
 				w.WriteHeader(tc.status)
+				if tc.body != "" {
+					_, _ = w.Write([]byte(tc.body))
+				}
 			}))
 			defer server.Close()
 			var r hookResource
