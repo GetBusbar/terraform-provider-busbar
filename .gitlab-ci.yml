@@ -60,7 +60,8 @@ go-check:
     # The committed registry docs (tfplugindocs via go generate) and go.mod/go.sum must match a fresh regenerate and tidy.
     - go generate ./... && go mod tidy
     - |
-      test -z "$(git status --porcelain)" || { git status --porcelain; git --no-pager diff; echo "FAIL: run make generate and go mod tidy, and commit the result"; exit 1; }
+      status=$(git status --porcelain) || { echo "FAIL: git status failed"; exit 1; }
+      test -z "$status" || { echo "$status"; git --no-pager diff; echo "FAIL: run make generate and go mod tidy, and commit the result"; exit 1; }
 
 # The Mac host carries no Go: the sha256-pinned (go.dev) darwin-arm64 toolchain go.mod names is unpacked into a per-job
 # dir (unique by CI_JOB_ID, outside the checkout), removed in after_script. Its archive, the modules and the build cache
