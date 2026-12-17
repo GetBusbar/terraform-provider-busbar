@@ -602,6 +602,7 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 			}
 			if pending.ETag == "" && strongETag(receipt.ETag) {
 				pending.ETag = receipt.ETag
+				changed = true
 			}
 			if (pending.Token == nil || *pending.Token == "") && receipt.Token != nil && *receipt.Token != "" {
 				pending.Token = receipt.Token
@@ -996,17 +997,19 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 	return nil, pending, lookupErr
 }
 
+type operationReceiptView struct {
+	Action   string          `json:"idempotency_key"`
+	State    string          `json:"state"`
+	Status   int             `json:"status"`
+	Response json.RawMessage `json:"response"`
+}
+
 // resolveMint reports whether receipt lookup has reached a terminal outcome.
 // A missing receipt is reported separately from other terminal lookup failures.
 func (r *virtualKeyResource) resolveMint(ctx context.Context, action string) (*keyView, bool, error) {
 	response, err := r.client.do(ctx, http.MethodGet, "/operations/"+url.PathEscape(action), nil)
 	if err == nil && response.StatusCode == http.StatusOK {
-		var receipt struct {
-			Action   string          `json:"idempotency_key"`
-			State    string          `json:"state"`
-			Status   int             `json:"status"`
-			Response json.RawMessage `json:"response"`
-		}
+		var receipt operationReceiptView
 		if response.decode(&receipt) == nil && receipt.Action == action {
 			if receipt.State == "rejected" {
 				return nil, true, nil
