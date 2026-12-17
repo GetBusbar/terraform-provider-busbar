@@ -149,11 +149,11 @@ func TestHookPhaseRequestsAndReadback(t *testing.T) {
 						}
 						configJSON := tc.configJSON
 						if method == http.MethodPut {
-							preserved := `,"timeout_ms":0,"on_error":"reject","priority":0,"global":false,"default":false,"prompt":"ro","user":"ro","groups":["team-a","team-b"],"signals":["candidate_latency_p95_ms","candidate_route_cost"]`
+							defaultsAndPreserved := `,"timeout_ms":1,"on_error":"nothing","priority":0,"global":false,"default":false,"prompt":"ro","user":"ro","groups":["team-a","team-b"],"signals":["candidate_latency_p95_ms","candidate_route_cost"]`
 							if !strings.Contains(configJSON, `"phase"`) {
-								preserved += `,"phase":[]`
+								defaultsAndPreserved += `,"phase":[]`
 							}
-							configJSON = configJSON[:len(configJSON)-1] + preserved + `}`
+							configJSON = configJSON[:len(configJSON)-1] + defaultsAndPreserved + `}`
 							if got := req.Header.Get("If-Match"); got != `"dep_0123456789abcdef0123456789abcdef.7"` {
 								t.Errorf("If-Match = %q, want exact prior ETag", got)
 							}

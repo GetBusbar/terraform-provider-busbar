@@ -277,7 +277,7 @@ func TestProtocolHookKindRequiresReplacement(t *testing.T) {
 
 func TestProtocolHookPriorityUpdatesInPlace(t *testing.T) {
 	const typeName = "busbar_hook"
-	const view = `{"name":"observer","kind":"gate","transport":{"kind":"plugin","target":"observer"},"prompt":"rw","user":"ro","priority":%d,"on_error":"reject","on_empty":null,"timeout_ms":0,"default":false,"global":false,"phase":[],"fires_at":[],"attachments":[],"groups":[],"signals":[],"settings_keys":[]}`
+	const viewFmt = `{"name":"observer","kind":"gate","transport":{"kind":"plugin","target":"observer"},"prompt":"rw","user":"ro","priority":%d,"on_error":%q,"on_empty":null,"timeout_ms":%d,"default":%t,"global":false,"phase":[],"fires_at":[],"attachments":[],"groups":[],"signals":[],"settings_keys":[]}`
 
 	var puts atomic.Int32
 	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -289,7 +289,7 @@ func TestProtocolHookPriorityUpdatesInPlace(t *testing.T) {
 		switch req.Method + " " + req.URL.Path {
 		case "GET " + adminPrefix + "/hooks/observer":
 			w.Header().Set("ETag", hookGeneration7)
-			_, _ = fmt.Fprintf(w, view, 3)
+			_, _ = fmt.Fprintf(w, viewFmt, 3, "reject", 250, true)
 		case "PUT " + adminPrefix + "/hooks/observer":
 			puts.Add(1)
 			if got := req.Header.Get("If-Match"); got != hookGeneration7 {
@@ -297,9 +297,12 @@ func TestProtocolHookPriorityUpdatesInPlace(t *testing.T) {
 			}
 			var payload struct {
 				Config struct {
-					Priority int64  `json:"priority"`
-					Prompt   string `json:"prompt"`
-					User     string `json:"user"`
+					Priority  int64  `json:"priority"`
+					Prompt    string `json:"prompt"`
+					User      string `json:"user"`
+					TimeoutMS uint64 `json:"timeout_ms"`
+					OnError   string `json:"on_error"`
+					Default   bool   `json:"default"`
 				} `json:"config"`
 			}
 			if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
@@ -307,11 +310,12 @@ func TestProtocolHookPriorityUpdatesInPlace(t *testing.T) {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			if cfg := payload.Config; cfg.Priority != 9 || cfg.Prompt != "rw" || cfg.User != "ro" {
-				t.Errorf("PUT sent priority %d, prompt %q, user %q", cfg.Priority, cfg.Prompt, cfg.User)
+			if cfg := payload.Config; cfg.Priority != 9 || cfg.Prompt != "rw" || cfg.User != "ro" ||
+				cfg.TimeoutMS != 1 || cfg.OnError != "nothing" || cfg.Default {
+				t.Errorf("PUT sent unexpected config: %+v", cfg)
 			}
 			w.Header().Set("ETag", hookGeneration8)
-			_, _ = fmt.Fprintf(w, view, 9)
+			_, _ = fmt.Fprintf(w, viewFmt, payload.Config.Priority, payload.Config.OnError, payload.Config.TimeoutMS, payload.Config.Default)
 		default:
 			t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
 			w.WriteHeader(http.StatusBadRequest)
@@ -337,13 +341,29 @@ func TestProtocolHookPriorityUpdatesInPlace(t *testing.T) {
 	if len(plan.RequiresReplace) != 0 {
 		t.Fatalf("changing hook priority requires replacement at %v", plan.RequiresReplace)
 	}
+	planVal, err := plan.PlannedState.Unmarshal(typ)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var planned map[string]tftypes.Value
+	if err := planVal.As(&planned); err != nil {
+		t.Fatal(err)
+	}
+	if !planned["on_error"].Equal(tftypes.NewValue(tftypes.String, "nothing")) ||
+		!planned["default"].Equal(tftypes.NewValue(tftypes.Bool, false)) ||
+		planned["timeout_ms"].IsNull() || !planned["timeout_ms"].IsKnown() {
+		t.Fatalf("omitting on_error/default/timeout_ms did not plan static defaults: on_error=%s default=%s timeout_ms=%s", planned["on_error"], planned["default"], planned["timeout_ms"])
+	}
 
 	applied := protocolApply(t, server, typeName, refreshed.NewState, config, plan)
 	after := protocolFields(t, typ, applied.NewState)
 	if !after["name"].Equal(before["name"]) ||
 		!after["prompt"].Equal(before["prompt"]) || !after["user"].Equal(before["user"]) ||
-		!after["priority"].Equal(tftypes.NewValue(tftypes.Number, 9)) {
-		t.Fatal("update did not set priority to 9 and preserve the hook identity and grants")
+		!after["priority"].Equal(tftypes.NewValue(tftypes.Number, 9)) ||
+		!after["on_error"].Equal(planned["on_error"]) ||
+		!after["timeout_ms"].Equal(planned["timeout_ms"]) ||
+		!after["default"].Equal(planned["default"]) {
+		t.Fatal("update did not set priority to 9, apply omitted defaults, and preserve the hook identity and grants")
 	}
 	if got := puts.Load(); got != 1 {
 		t.Fatalf("PUT requests = %d, want 1", got)

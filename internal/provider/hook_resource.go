@@ -15,7 +15,11 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64default"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/numberdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
@@ -213,11 +217,13 @@ func (r *hookResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 			"timeout_ms": schema.NumberAttribute{
 				Optional:    true,
 				Computed:    true,
+				Default:     numberdefault.StaticBigFloat(big.NewFloat(1)),
 				Description: "Per-call timeout in milliseconds. Defaults to 1.",
 			},
 			"on_error": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
+				Default:     stringdefault.StaticString("nothing"),
 				Description: "Behavior when the hook errors/times out: a terminal (weighted, reject, first, nothing) or another hook name. Defaults to nothing.",
 			},
 			"prompt": schema.StringAttribute{
@@ -241,6 +247,7 @@ func (r *hookResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 			"priority": schema.Int64Attribute{
 				Optional:    true,
 				Computed:    true,
+				Default:     int64default.StaticInt64(0),
 				Description: "Ordering priority within a stage. Defaults to 0.",
 			},
 			"phase": schema.ListAttribute{
@@ -274,6 +281,7 @@ func (r *hookResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 			"default": schema.BoolAttribute{
 				Optional:    true,
 				Computed:    true,
+				Default:     booldefault.StaticBool(false),
 				Description: "Whether this hook is the default for its stage. Defaults to false.",
 			},
 		},
@@ -759,13 +767,28 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 		return
 	}
 	if cfg.TimeoutMS == nil {
-		cfg.TimeoutMS = existing.TimeoutMS
+		if plan.TimeoutMS.IsUnknown() {
+			cfg.TimeoutMS = existing.TimeoutMS
+		} else {
+			one := uint64(1)
+			cfg.TimeoutMS = &one
+		}
 	}
 	if cfg.OnError == nil {
-		cfg.OnError = existing.OnError
+		if plan.OnError.IsUnknown() {
+			cfg.OnError = existing.OnError
+		} else {
+			nothing := "nothing"
+			cfg.OnError = &nothing
+		}
 	}
 	if cfg.Priority == nil {
-		cfg.Priority = existing.Priority
+		if plan.Priority.IsUnknown() {
+			cfg.Priority = existing.Priority
+		} else {
+			zero := int64(0)
+			cfg.Priority = &zero
+		}
 	}
 	if cfg.Phase == nil {
 		if plan.Phase.IsUnknown() {
@@ -783,7 +806,12 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 		cfg.Global = existing.Global
 	}
 	if cfg.Default == nil {
-		cfg.Default = existing.Default
+		if plan.Default.IsUnknown() {
+			cfg.Default = existing.Default
+		} else {
+			dflt := false
+			cfg.Default = &dflt
+		}
 	}
 	cfg.Groups = &existing.Groups
 	cfg.Signals = &existing.Signals
@@ -979,15 +1007,9 @@ func applyHookView(m *hookModel, v *hookView) {
 		}
 		m.Socket = types.StringNull()
 		m.Webhook = types.StringNull()
-	case "socket":
-		m.Module = types.StringNull()
-		m.Socket = optString(target)
-		m.Webhook = types.StringNull()
-	case "webhook":
-		m.Module = types.StringNull()
-		m.Webhook = optString(target)
-		m.Socket = types.StringNull()
 	default:
+		// HookTransportView only admits "plugin" or "none" in 1.6.0; clear Module
+		// when no plugin transport is attached.
 		m.Module = types.StringNull()
 		m.Socket = types.StringNull()
 		m.Webhook = types.StringNull()

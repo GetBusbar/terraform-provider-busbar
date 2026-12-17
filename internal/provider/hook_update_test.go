@@ -34,9 +34,9 @@ func TestHookUpdateReadBeforeReplace(t *testing.T) {
 	}{
 		{name: "get_failure", getStatus: 503, getBody: `{}`, settings: types.StringValue(`{}`), wantError: true},
 		{name: "malformed_get", getStatus: 200, getBody: `{`, settings: types.StringValue(`{}`), wantError: true},
-		{name: "missing_groups", getStatus: 200, getBody: `{"name":"observer","signals":[],"settings_keys":[]}`, settings: types.StringValue(`{}`), wantError: true},
-		{name: "missing_signals", getStatus: 200, getBody: `{"name":"observer","groups":[],"settings_keys":[]}`, settings: types.StringValue(`{}`), wantError: true},
-		{name: "missing_settings_keys", getStatus: 200, getBody: `{"name":"observer","groups":[],"signals":[]}`, settings: types.StringValue(`{}`), wantError: true},
+		{name: "missing_groups", getStatus: 200, getBody: strings.Replace(observerView, `"groups":[],`, "", 1), settings: types.StringValue(`{}`), wantError: true},
+		{name: "missing_signals", getStatus: 200, getBody: strings.Replace(observerView, `"signals":[],`, "", 1), settings: types.StringValue(`{}`), wantError: true},
+		{name: "missing_settings_keys", getStatus: 200, getBody: strings.Replace(observerView, `"settings_keys":["threshold"],`, "", 1), settings: types.StringValue(`{}`), wantError: true},
 		{name: "stale_version_no_retry", getStatus: 200, etag: `"dep_0123456789abcdef0123456789abcdef.7"`, settings: types.StringValue(`{}`), putStatus: 409, wantPut: true, wantError: true, diagnostic: "Hook changed since planning"},
 		{name: "precondition_failed", getStatus: 200, etag: hookGeneration7, settings: types.StringValue(`{}`), putStatus: http.StatusPreconditionFailed, wantPut: true, wantError: true, diagnostic: "Hook changed since planning"},
 		{name: "external_edit_before_get", getStatus: 200, etag: hookGeneration8, savedETag: hookGeneration7, settings: types.StringValue(`{}`), wantError: true, diagnostic: "Hook changed since planning"},
@@ -172,8 +172,8 @@ func TestHookUpdatePreservesOmittedOptions(t *testing.T) {
 					respOptions := reqOptions
 					switch name {
 					case "null":
-						reqOptions = `"timeout_ms":2500,"on_error":"reject","priority":7,"phase":[],"global":true,"default":true`
-						respOptions = `"timeout_ms":2500,"on_error":"reject","priority":7,"phase":[],"on_empty":null,"global":true,"default":true`
+						reqOptions = `"timeout_ms":1,"on_error":"nothing","priority":0,"phase":[],"global":true,"default":false`
+						respOptions = `"timeout_ms":1,"on_error":"nothing","priority":0,"phase":[],"on_empty":null,"global":true,"default":false`
 					case "explicit overrides":
 						reqOptions = `"timeout_ms":2500,"on_error":"nothing","priority":0,"phase":["request"],"on_empty":"first","global":false,"default":true`
 						respOptions = reqOptions
