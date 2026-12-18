@@ -27,11 +27,12 @@ import (
 )
 
 const (
-	virtualKeysPath     = "/keys"
-	keyETagState        = "key_etag"
-	keyPendingMintState = "key_pending_mint"
-	keyTokenGenState    = "key_token_generation"
-	pendingMintPrefix   = "terraform-mint-"
+	virtualKeysPath       = "/keys"
+	keyETagState          = "key_etag"
+	keyPendingMintState   = "key_pending_mint"
+	keyTokenGenState      = "key_token_generation"
+	pendingMintPrefix     = "terraform-mint-"
+	explicitPendingPrefix = "pending:"
 )
 
 var errMintReceiptNotFound = errors.New("mint receipt not found")
@@ -44,8 +45,9 @@ type pendingKeyMint struct {
 	ETag              string `json:"etag,omitempty"`
 	DisableOnRecovery bool   `json:"disable_on_recovery"`
 	// These credentials are withheld until a live read verifies KeyID.
-	Token  *string            `json:"token,omitempty"`
-	Issued []issuedCredential `json:"issued,omitempty"`
+	Token           *string            `json:"token,omitempty"`
+	TokenGeneration string             `json:"token_generation,omitempty"`
+	Issued          []issuedCredential `json:"issued,omitempty"`
 }
 
 // gatewayKeyID reports whether a key ID the gateway minted is a well-formed
@@ -53,7 +55,8 @@ type pendingKeyMint struct {
 // strict printable charset (control or escape bytes, an overlong value, or a
 // pending-mint placeholder) is treated as a malformed response.
 func gatewayKeyID(id string) bool {
-	if id == "" || len(id) > 128 || strings.HasPrefix(id, pendingMintPrefix) {
+	_, placeholder := pendingMintAction(id)
+	if id == "" || len(id) > 128 || placeholder {
 		return false
 	}
 	for i := 0; i < len(id); i++ {
@@ -69,7 +72,7 @@ func gatewayKeyID(id string) bool {
 // pendingMintAction parses a pending-mint placeholder ID (terraform-mint-* or an
 // explicit pending:<action>) into its operation action.
 func pendingMintAction(id string) (string, bool) {
-	if action, explicit := strings.CutPrefix(id, "pending:"); explicit {
+	if action, explicit := strings.CutPrefix(id, explicitPendingPrefix); explicit {
 		return action, true
 	}
 	return id, strings.HasPrefix(id, pendingMintPrefix)
@@ -161,6 +164,7 @@ type keyView struct {
 	poolsPresent     bool
 	expiryPresent    bool
 	createdAtPresent bool
+	tokenRotated     bool
 }
 
 func (v *keyView) UnmarshalJSON(raw []byte) error {
@@ -361,7 +365,7 @@ func (r *virtualKeyResource) Schema(_ context.Context, _ resource.SchemaRequest,
 	}
 }
 
-// ValidateConfig refuses a conflicting or negative expiry before any remote mutation.
+// ValidateConfig refuses a conflicting or negative expiry and invalid collections before any remote mutation.
 func (r *virtualKeyResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
 	var cfg virtualKeyModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
@@ -374,6 +378,30 @@ func (r *virtualKeyResource) ValidateConfig(ctx context.Context, req resource.Va
 	// Reject at plan time so a replacement never destroys the working key first.
 	if !cfg.ExpiresAt.IsNull() && !cfg.ExpiresAt.IsUnknown() && cfg.ExpiresAt.ValueInt64() < 0 {
 		resp.Diagnostics.AddAttributeError(path.Root("expires_at"), "Invalid expires_at", "expires_at is Unix seconds and cannot be negative.")
+	}
+	if !cfg.AllowedPools.IsNull() && !cfg.AllowedPools.IsUnknown() {
+		for _, element := range cfg.AllowedPools.Elements() {
+			value, ok := element.(types.String)
+			if !ok || value.IsUnknown() {
+				continue
+			}
+			if value.IsNull() {
+				resp.Diagnostics.AddAttributeError(path.Root("allowed_pools"), "Invalid allowed_pools", "allowed_pools must contain known, non-null strings")
+				break
+			}
+		}
+	}
+	if !cfg.Labels.IsNull() && !cfg.Labels.IsUnknown() {
+		for key, element := range cfg.Labels.Elements() {
+			value, ok := element.(types.String)
+			if !ok || value.IsUnknown() {
+				continue
+			}
+			if value.IsNull() {
+				resp.Diagnostics.AddAttributeError(path.Root("labels"), "Invalid labels", fmt.Sprintf("label %q must be a known, non-null string", key))
+				break
+			}
+		}
 	}
 }
 
@@ -397,10 +425,12 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 		body.Group = plan.Group.ValueStringPointer()
 	}
 	if !plan.Labels.IsNull() && !plan.Labels.IsUnknown() {
-		resp.Diagnostics.Append(plan.Labels.ElementsAs(ctx, &body.Labels, false)...)
-		if resp.Diagnostics.HasError() {
+		labels, err := knownLabels(plan.Labels)
+		if err != nil {
+			resp.Diagnostics.AddAttributeError(path.Root("labels"), "Invalid labels", err.Error())
 			return
 		}
+		body.Labels = labels
 	}
 	expiry := plan
 	if !req.Config.Raw.IsNull() {
@@ -504,12 +534,16 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 	plan.Token = optString(view.Token)
 	plan.IssuedPublicID = types.StringNull()
 	plan.IssuedSecret = types.StringNull()
+	if view.tokenRotated {
+		resp.Diagnostics.AddWarning("Virtual key rotated outside Terraform",
+			fmt.Sprintf("Key %s was rotated to generation %s before create recovery completed, so the gateway rejects its minted token, which was cleared from state. Run terraform apply -replace=<resource address> to mint a token Terraform manages.", view.ID, view.generation()))
+	}
 	credential, err := view.mintedCredential(issue)
 	if credential != nil {
 		plan.IssuedPublicID = types.StringValue(credential.PublicID)
 		plan.IssuedSecret = types.StringValue(credential.Secret)
 	}
-	if err != nil {
+	if err != nil && !(view.tokenRotated && (view.Token == nil || *view.Token == "") && (issue == "" || (credential != nil && credential.PublicID != "" && credential.Secret != ""))) {
 		resp.Diagnostics.AddError("Incomplete virtual key create response", err.Error())
 	}
 	if mintErr == nil && view.Enabled == nil {
@@ -523,7 +557,7 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 	if resp.Private != nil && strongETag(view.ETag) {
 		resp.Diagnostics.Append(resp.Private.SetKey(ctx, keyETagState, encodeETag(view.ETag))...)
 	}
-	if resp.Private != nil && view.generation() != "" && plan.Token.ValueString() != "" {
+	if resp.Private != nil && view.generation() != "" && (plan.Token.ValueString() != "" || view.tokenRotated) {
 		// The token is valid only at the generation it was minted at.
 		resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, keyTokenGenState, encodeETag(view.generation()))...)
 	}
@@ -662,6 +696,10 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 			}
 			if (pending.Token == nil || *pending.Token == "") && receipt.Token != nil && *receipt.Token != "" {
 				pending.Token = receipt.Token
+				pending.TokenGeneration = receipt.generation()
+				changed = true
+			} else if pending.TokenGeneration == "" && receipt.generation() != "" {
+				pending.TokenGeneration = receipt.generation()
 				changed = true
 			}
 			if !pendingIssuedReady && len(receipt.Issued) > 0 && !slices.Equal(pending.Issued, receipt.Issued) {
@@ -736,9 +774,16 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 		}
 		return
 	}
-	restoreCredentials := func(token *string, issued []issuedCredential) {
-		if state.Token.ValueString() == "" && token != nil && *token != "" {
-			state.Token = optString(token)
+	tokenRotated := false
+	liveGen := view.generation()
+	restoreCredentials := func(token *string, tokenGen string, issued []issuedCredential) {
+		if token != nil && *token != "" {
+			if tokenGen != "" && liveGen != "" && tokenGen != liveGen {
+				tokenRotated = true
+				state.Token = types.StringNull()
+			} else if state.Token.ValueString() == "" && !tokenRotated {
+				state.Token = optString(token)
+			}
 		}
 		if credential := issuedOfKind(issued, issue); credential != nil {
 			if state.IssuedPublicID.ValueString() == "" && credential.PublicID != "" {
@@ -750,20 +795,24 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 		}
 	}
 	if minted != nil {
-		restoreCredentials(minted.Token, minted.Issued)
+		restoreCredentials(minted.Token, minted.generation(), minted.Issued)
 	}
 	if pending.KeyID == view.ID {
-		restoreCredentials(pending.Token, pending.Issued)
+		restoreCredentials(pending.Token, pending.TokenGeneration, pending.Issued)
 	}
 	retryReceipt := false
 	var receiptErr error
-	if recovering && minted == nil && pending.ActionID != "" && missingCredential() {
+	missingRecoverableCredential := func() bool {
+		return (!tokenRotated && state.Token.ValueString() == "") ||
+			(issue != "" && (state.IssuedPublicID.ValueString() == "" || state.IssuedSecret.ValueString() == ""))
+	}
+	if recovering && minted == nil && pending.ActionID != "" && missingRecoverableCredential() {
 		receipt, terminal, err := r.resolveMint(ctx, pending.ActionID)
 		receiptErr = err
 		if err == nil && receipt != nil && receipt.ID == id {
-			restoreCredentials(receipt.Token, receipt.Issued)
+			restoreCredentials(receipt.Token, receipt.generation(), receipt.Issued)
 		}
-		retryReceipt = !terminal && missingCredential()
+		retryReceipt = !terminal && missingRecoverableCredential()
 	}
 	applyKeyView(&state, view, resp.Diagnostics.AddError)
 	if resp.Diagnostics.HasError() && len(raw) == 0 && !pending.DisableOnRecovery {
@@ -775,12 +824,16 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 		if prior, diags := req.Private.GetKey(ctx, keyTokenGenState); !diags.HasError() && len(prior) != 0 {
 			_ = json.Unmarshal(prior, &saved)
 		}
-		if saved != "" && saved != generation && state.Token.ValueString() != "" {
+		if tokenRotated || (saved != "" && saved != generation && state.Token.ValueString() != "") {
 			state.Token = types.StringNull()
 			resp.Diagnostics.AddWarning("Virtual key rotated outside Terraform",
 				fmt.Sprintf("Key %s was rotated to generation %s, so the gateway rejects its stored token, which was cleared from state. Run terraform apply -replace=<resource address> to mint a token Terraform manages.", view.ID, generation))
 		}
 		resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, keyTokenGenState, encodeETag(generation))...)
+	} else if tokenRotated {
+		state.Token = types.StringNull()
+		resp.Diagnostics.AddWarning("Virtual key rotated outside Terraform",
+			fmt.Sprintf("Key %s was rotated to generation %s, so the gateway rejects its stored token, which was cleared from state. Run terraform apply -replace=<resource address> to mint a token Terraform manages.", view.ID, view.generation()))
 	}
 	resp.Diagnostics.Append(resp.State.Set(stateCtx, &state)...)
 	if resp.Private != nil {
@@ -791,7 +844,7 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 		resp.Diagnostics.AddWarning("Recovered virtual key is still enabled",
 			fmt.Sprintf("Key %s is still enabled on the gateway. Because creation returned an error, Terraform marked this resource tainted, so the next terraform apply will replace the key unless you first run terraform untaint <resource address> to allow an in-place disable (or run terraform destroy to revoke it).", id))
 	}
-	if recovering && missingCredential() {
+	if recovering && missingRecoverableCredential() {
 		finalizePartialState(&resp.State, &resp.Diagnostics)
 	}
 	if retryReceipt {
@@ -808,7 +861,7 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 		return
 	}
 	if !resp.Diagnostics.HasError() {
-		if recovering && missingCredential() {
+		if recovering && missingRecoverableCredential() {
 			resp.Diagnostics.AddWarning("Recovered virtual key credential unavailable",
 				fmt.Sprintf("The gateway created the virtual key (id=%s), but its once-only credential is no longer available from the durable receipt. State has been updated with the key ID so you can revoke or replace it using terraform destroy or terraform apply -replace=<resource address>.", id))
 		}
@@ -1007,13 +1060,22 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 			if readback.State == "revoked" {
 				return readback, pendingKeyMint{}, nil
 			}
-			readback.Token, readback.Issued = view.Token, view.Issued
+			mintGen := view.generation()
+			liveGen := readback.generation()
+			if mintGen != "" && liveGen != "" && mintGen != liveGen {
+				readback.Token = nil
+				readback.tokenRotated = true
+			} else {
+				readback.Token = view.Token
+			}
+			readback.Issued = view.Issued
 			return readback, pendingKeyMint{}, nil
 		}
 		readbackErr := fmt.Errorf("key %s was minted, but metadata readback failed: %w", view.ID, err)
 		if verifyLive {
 			pending.KeyID = view.ID
 			pending.Token, pending.Issued = view.Token, view.Issued
+			pending.TokenGeneration = view.generation()
 			view.Token, view.Issued = nil, nil
 			return view, pending, readbackErr
 		}
@@ -1245,6 +1307,114 @@ func (r *virtualKeyResource) keyDeleteVersion(ctx context.Context, baseline virt
 	return view.ETag, false
 }
 
+func knownLabels(labels types.Map) (map[string]string, error) {
+	elements := labels.Elements()
+	values := make(map[string]string, len(elements))
+	for k, element := range elements {
+		value, ok := element.(types.String)
+		if !ok || value.IsNull() || value.IsUnknown() {
+			return nil, fmt.Errorf("label %q must be a known, non-null string", k)
+		}
+		values[k] = value.ValueString()
+	}
+	return values, nil
+}
+
+func equalStringMaps(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
+}
+
+func equalUint64Ptr(a, b *uint64) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+func pendingKeyMatchesLive(baseline virtualKeyModel, pending pendingKeyMint, minted, live *keyView) bool {
+	if !baseline.Name.IsNull() && !baseline.Name.IsUnknown() && live.Name != baseline.Name.ValueString() {
+		return false
+	}
+	if !baseline.Group.IsUnknown() && !optString(live.Group).Equal(baseline.Group) {
+		return false
+	}
+	if !baseline.AllowedPools.IsNull() && !baseline.AllowedPools.IsUnknown() {
+		pools, err := knownStrings(baseline.AllowedPools, "allowed_pools")
+		if err != nil || !slices.Equal(pools, live.AllowedPools) {
+			return false
+		}
+	} else if len(live.AllowedPools) != 0 {
+		return false
+	}
+	if !baseline.Labels.IsNull() && !baseline.Labels.IsUnknown() {
+		labels, err := knownLabels(baseline.Labels)
+		if err != nil || !equalStringMaps(labels, live.Labels) {
+			return false
+		}
+	} else if len(live.Labels) != 0 {
+		return false
+	}
+	if !baseline.ExpiresAt.IsNull() && !baseline.ExpiresAt.IsUnknown() {
+		if live.ExpiresAt == nil {
+			return false
+		}
+		exp, ok := signedInt64(*live.ExpiresAt)
+		if !ok || exp != baseline.ExpiresAt.ValueInt64() {
+			return false
+		}
+	}
+	if live.Enabled == nil {
+		return false
+	}
+	if !pending.DisableOnRecovery && !baseline.Enabled.Equal(types.BoolValue(false)) {
+		if !*live.Enabled || live.State != "active" {
+			return false
+		}
+	} else if live.State == "revoked" && (minted == nil || minted.State != "revoked") && baseline.State.ValueString() != "revoked" {
+		return false
+	}
+	if minted != nil && minted.hasKeyMetadata() {
+		if live.Name != minted.Name || live.State != minted.State ||
+			!optString(live.Group).Equal(optString(minted.Group)) ||
+			!slices.Equal(live.AllowedPools, minted.AllowedPools) ||
+			!equalStringMaps(live.Labels, minted.Labels) ||
+			live.CreatedAt != minted.CreatedAt ||
+			!equalUint64Ptr(live.ExpiresAt, minted.ExpiresAt) ||
+			minted.Enabled == nil || *live.Enabled != *minted.Enabled {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *virtualKeyResource) pendingKeyDeleteVersion(ctx context.Context, id string, baseline virtualKeyModel, pending pendingKeyMint, minted *keyView, addError func(string, string)) (etag string, gone bool) {
+	view, err := r.readKey(ctx, id)
+	if err != nil {
+		addError("Failed to read key version before delete", err.Error())
+		return "", false
+	}
+	if keyDeleted(view) {
+		return "", true
+	}
+	if !strongETag(view.ETag) {
+		addError("No usable key version before delete", "Refresh and create a new plan before deleting this key.")
+		return "", false
+	}
+	if !pendingKeyMatchesLive(baseline, pending, minted, view) {
+		addError("Virtual key changed since planning", "Refresh and create a new plan before deleting this key.")
+		return "", false
+	}
+	return view.ETag, false
+}
+
 func (r *virtualKeyResource) patch(ctx context.Context, id, etag string, body updateKeyReq, addError func(string, string)) (*keyView, bool) {
 	response, err := r.client.doIfMatch(ctx, http.MethodPatch, virtualKeyPath(id), body, etag)
 	reconcile := func() (*keyView, bool) {
@@ -1398,12 +1568,13 @@ func (r *virtualKeyResource) Delete(ctx context.Context, req resource.DeleteRequ
 	}
 	id := state.ID.ValueString()
 	var etag string
+	var pending pendingKeyMint
+	var minted *keyView
 	action, placeholder := pendingMintAction(id)
 	if placeholder {
 		var resolvedID, resolvedETag string
 		if req.Private != nil {
 			if raw, diags := req.Private.GetKey(ctx, keyPendingMintState); !diags.HasError() && len(raw) != 0 {
-				var pending pendingKeyMint
 				if json.Unmarshal(raw, &pending) == nil && pending.KeyID != "" && pending.ActionID == action {
 					resolvedID, resolvedETag = pending.KeyID, pending.ETag
 				}
@@ -1412,7 +1583,8 @@ func (r *virtualKeyResource) Delete(ctx context.Context, req resource.DeleteRequ
 		if resolvedID != "" {
 			id, etag = resolvedID, resolvedETag
 		} else {
-			minted, _, err := r.resolveMint(ctx, action)
+			var err error
+			minted, _, err = r.resolveMint(ctx, action)
 			if errors.Is(err, errMintReceiptNotFound) {
 				resp.Diagnostics.AddError("Pending virtual key mint receipt not found",
 					fmt.Sprintf("The gateway has no receipt for operation %s, so the mint outcome is unknown. Inspect live keys on the Busbar gateway (GET /api/v1/admin/keys) to determine whether the mint committed. Revoke the minted key or adopt it with terraform import if found. Once you confirm the key is absent, run terraform state rm <resource address> to remove the pending placeholder.", action))
@@ -1439,19 +1611,25 @@ func (r *virtualKeyResource) Delete(ctx context.Context, req resource.DeleteRequ
 		}
 		if etag == "" {
 			if raw, diags := req.Private.GetKey(ctx, keyPendingMintState); !diags.HasError() && len(raw) != 0 {
-				var pending pendingKeyMint
 				if json.Unmarshal(raw, &pending) == nil && pending.KeyID == id && strongETag(pending.ETag) {
 					etag = pending.ETag
 				}
 			}
 		}
 	}
-	if !placeholder && !strongETag(etag) {
-		// Never delete unconditionally: derive the version from a live read
-		// that still matches the planned state.
-		var gone bool
-		if etag, gone = r.keyDeleteVersion(ctx, state, resp.Diagnostics.AddError); gone || etag == "" {
-			return
+	if !strongETag(etag) {
+		if placeholder {
+			var gone bool
+			if etag, gone = r.pendingKeyDeleteVersion(ctx, id, state, pending, minted, resp.Diagnostics.AddError); gone || !strongETag(etag) {
+				return
+			}
+		} else {
+			// Never delete unconditionally: derive the version from a live read
+			// that still matches the planned state.
+			var gone bool
+			if etag, gone = r.keyDeleteVersion(ctx, state, resp.Diagnostics.AddError); gone || !strongETag(etag) {
+				return
+			}
 		}
 	}
 	if err := r.deleteKey(ctx, id, etag); errors.Is(err, errKeyDeleteVersionConflict) {

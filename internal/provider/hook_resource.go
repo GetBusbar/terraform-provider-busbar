@@ -173,6 +173,9 @@ func (v *hookView) validate() error {
 	if json.Unmarshal(v.OnEmpty, &onEmpty) != nil || json.Unmarshal(v.Transport.Target, &target) != nil {
 		return fmt.Errorf("hook on_empty and transport.target must be strings or null")
 	}
+	if v.Transport.Kind == "plugin" && (target == nil || *target == "") {
+		return fmt.Errorf("hook plugin transport must specify a non-empty target")
+	}
 	return nil
 }
 
@@ -297,24 +300,109 @@ func (r *hookResource) ValidateConfig(ctx context.Context, req resource.Validate
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	if err := validateHookCfg(&cfg, true); err != nil {
+		resp.Diagnostics.AddError("Invalid hook configuration", err.Error())
+		return
+	}
 	// buildCfg skips unknown values; stand in for values resolved later.
 	if cfg.Module.IsNull() || cfg.Module.IsUnknown() {
 		cfg.Module = types.StringValue("unknown")
 	}
-	for _, element := range cfg.Phase.Elements() {
-		if element.IsUnknown() {
-			cfg.Phase = types.ListUnknown(types.StringType)
-			break
-		}
+	if cfg.Kind.IsNull() || cfg.Kind.IsUnknown() {
+		cfg.Kind = types.StringValue("gate")
 	}
+	cfg.Phase = types.ListNull(types.StringType)
 	if _, err := r.buildCfg(&cfg); err != nil {
 		resp.Diagnostics.AddError("Invalid hook configuration", err.Error())
 	}
 }
 
+func validateHookName(name string) error {
+	if name == "" || len(name) > maxHookRegistryNameBytes {
+		return fmt.Errorf("name must be between 1 and %d bytes", maxHookRegistryNameBytes)
+	}
+	switch name {
+	case "weighted", "reject", "first", "nothing":
+		return fmt.Errorf("name %q is a reserved terminal name", name)
+	}
+	return nil
+}
+
+func validateHookPhaseElements(list types.List, allowUnknown bool) error {
+	if list.IsNull() || list.IsUnknown() {
+		return nil
+	}
+	for _, element := range list.Elements() {
+		stage, ok := element.(types.String)
+		if !ok || stage.IsNull() || (!allowUnknown && stage.IsUnknown()) {
+			return fmt.Errorf("phase must contain known, non-null stage names")
+		}
+		if stage.IsUnknown() {
+			continue
+		}
+		switch stage.ValueString() {
+		case "request", "candidate", "routing", "response":
+		default:
+			return fmt.Errorf("phase stages must be request, candidate, routing, or response")
+		}
+	}
+	return nil
+}
+
+func validateHookCfg(m *hookModel, allowUnknown bool) error {
+	if allowUnknown && !m.Name.IsNull() && !m.Name.IsUnknown() {
+		if err := validateHookName(m.Name.ValueString()); err != nil {
+			return err
+		}
+	}
+	if !m.Kind.IsNull() && !m.Kind.IsUnknown() {
+		switch m.Kind.ValueString() {
+		case "tap", "gate":
+		default:
+			return fmt.Errorf("kind must be tap or gate")
+		}
+	} else if !allowUnknown {
+		return fmt.Errorf("kind must be tap or gate")
+	}
+	if !m.Prompt.IsNull() && !m.Prompt.IsUnknown() {
+		switch m.Prompt.ValueString() {
+		case "no", "ro", "rw":
+		default:
+			return fmt.Errorf("prompt must be no, ro, or rw")
+		}
+		if !m.Kind.IsNull() && !m.Kind.IsUnknown() && m.Kind.ValueString() == "tap" && m.Prompt.ValueString() == "rw" {
+			return fmt.Errorf("tap hooks cannot use prompt = \"rw\"")
+		}
+	}
+	if !m.User.IsNull() && !m.User.IsUnknown() {
+		switch m.User.ValueString() {
+		case "no", "ro":
+		default:
+			return fmt.Errorf("user must be no or ro")
+		}
+	}
+	if !m.OnEmpty.IsNull() && !m.OnEmpty.IsUnknown() {
+		switch m.OnEmpty.ValueString() {
+		case "reject", "weighted", "first":
+		default:
+			return fmt.Errorf("on_empty must be reject, weighted, or first")
+		}
+	}
+	if !m.Priority.IsNull() && !m.Priority.IsUnknown() {
+		p := m.Priority.ValueInt64()
+		if p < 0 || p > 65535 {
+			return fmt.Errorf("priority must be between 0 and 65535")
+		}
+	}
+	return validateHookPhaseElements(m.Phase, allowUnknown)
+}
+
 // buildCfg projects the model onto the write-side HookCfg.
 func (r *hookResource) buildCfg(m *hookModel) (hookCfg, error) {
 	cfg := hookCfg{Kind: m.Kind.ValueString(), Module: m.Module.ValueString()}
+	if err := validateHookCfg(m, false); err != nil {
+		return cfg, err
+	}
 	if cfg.Module == "" {
 		return cfg, fmt.Errorf("module must name an installed hook plugin")
 	}

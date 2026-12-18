@@ -63,8 +63,31 @@ func testAccConfigDocuments(t *testing.T) (string, string) {
 	if !ok {
 		t.Fatal("acceptance config is missing test-model")
 	}
-	model["max_concurrent"] = 2
-	return initial, document()
+	next := int64(2)
+	switch v := model["max_concurrent"].(type) {
+	case json.Number:
+		if n, err := v.Int64(); err == nil && n == 2 {
+			next = 1
+		}
+	case float64:
+		if v == 2 {
+			next = 1
+		}
+	case int:
+		if v == 2 {
+			next = 1
+		}
+	case int64:
+		if v == 2 {
+			next = 1
+		}
+	}
+	model["max_concurrent"] = next
+	updated := document()
+	if updated == initial {
+		t.Fatal("updated acceptance config document did not differ from initial")
+	}
+	return initial, updated
 }
 
 func TestConfigDocumentsMatchGatewayScriptFixture(t *testing.T) {
