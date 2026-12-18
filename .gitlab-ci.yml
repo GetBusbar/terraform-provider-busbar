@@ -147,7 +147,7 @@ ci-pool-tags:
 
 include:
   - project: example-private/busbar-ci
-    ref: main
+    ref: 8c56552e008df397ec29bf40800f4c91329fee6f # main
     file: templates/cache.yml # .trusted-go-cache: the shared go archive go-check extends
 
 # Scrubbed one-way GitHub mirror (GetBusbar public org only, fail-closed; OpenBao ci-kv role github-mirror / github-mirror-tag).

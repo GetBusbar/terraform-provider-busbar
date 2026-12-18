@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"time"
@@ -131,6 +132,10 @@ func (r *configResource) apply(ctx context.Context, document, etag string, creat
 			return types.Int64Null(), "", false
 		}
 		etag = currentETag
+	}
+	if gen, ok := configETagGeneration(etag); ok && gen >= math.MaxInt64 {
+		diags.AddError("Invalid config apply generation", "Applying this configuration would exceed the Terraform integer generation range.")
+		return types.Int64Null(), "", false
 	}
 	httpResp, err := r.client.doJSONIfMatch(ctx, http.MethodPost, "/config/apply", bytes.NewReader(payload), etag)
 	if httpResp.versionConflict() {

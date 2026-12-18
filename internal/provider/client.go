@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -34,6 +35,8 @@ type adminClient struct {
 	configMutation    chan struct{}
 	configTransitions map[string]configTransition
 	configHeads       map[string]string
+	fullConfigGens    map[string][]uint64
+	hookMutationGens  map[string]map[string][]uint64
 	hookNamesETag     string
 	hookNames         map[string]struct{}
 }
@@ -51,6 +54,8 @@ func newAdminClient(endpoint, token string, httpClient *http.Client) *adminClien
 		configMutation:    make(chan struct{}, 1),
 		configTransitions: make(map[string]configTransition),
 		configHeads:       make(map[string]string),
+		fullConfigGens:    make(map[string][]uint64),
+		hookMutationGens:  make(map[string]map[string][]uint64),
 	}
 }
 
@@ -103,10 +108,51 @@ func (c *adminClient) resolveConfigETag(etag string) string {
 // resolveHookSettingsETag advances proof only across writes to other hooks.
 // The caller must hold the config mutation lock.
 func (c *adminClient) resolveHookSettingsETag(saved, hookName string) string {
-	for transition := c.configTransitions[saved]; transition.hookName != "" && transition.hookName != hookName; transition = c.configTransitions[saved] {
-		saved = transition.next
+	head := c.resolveConfigETag(saved)
+	dep, savedGen, okSaved := parseConfigETag(saved)
+	headDep, headGen, okHead := parseConfigETag(head)
+	if !okSaved || !okHead || dep != headDep || headGen <= savedGen {
+		return saved
 	}
-	return saved
+	stopGen := headGen
+	if gen, found := firstGenInRange(c.fullConfigGens[dep], savedGen, stopGen); found {
+		stopGen = gen
+	}
+	if byHook := c.hookMutationGens[dep]; byHook != nil {
+		if gen, found := firstGenInRange(byHook[hookName], savedGen, stopGen); found {
+			stopGen = gen
+		}
+	}
+	if stopGen < headGen {
+		return fmt.Sprintf("%q", fmt.Sprintf("%s.%d", dep, stopGen))
+	}
+	return head
+}
+
+func firstGenInRange(gens []uint64, lo, hi uint64) (uint64, bool) {
+	if len(gens) == 0 {
+		return 0, false
+	}
+	idx := sort.Search(len(gens), func(i int) bool { return gens[i] >= lo })
+	if idx < len(gens) && gens[idx] < hi {
+		return gens[idx], true
+	}
+	return 0, false
+}
+
+func insertSortedGen(gens []uint64, gen uint64) []uint64 {
+	n := len(gens)
+	if n == 0 || gens[n-1] < gen {
+		return append(gens, gen)
+	}
+	idx := sort.Search(n, func(i int) bool { return gens[i] >= gen })
+	if idx < n && gens[idx] == gen {
+		return gens
+	}
+	gens = append(gens, 0)
+	copy(gens[idx+1:], gens[idx:])
+	gens[idx] = gen
+	return gens
 }
 
 func (c *adminClient) recordConfigTransition(before, after string) {
@@ -117,6 +163,18 @@ func (c *adminClient) recordHookTransition(before, after, name string) {
 	if nextConfigGeneration(before, after) {
 		c.configTransitions[before] = configTransition{next: after, hookName: name}
 		c.configHeads[before] = after
+		if dep, gen, ok := parseConfigETag(before); ok {
+			if name == "" {
+				c.fullConfigGens[dep] = insertSortedGen(c.fullConfigGens[dep], gen)
+			} else {
+				byHook := c.hookMutationGens[dep]
+				if byHook == nil {
+					byHook = make(map[string][]uint64)
+					c.hookMutationGens[dep] = byHook
+				}
+				byHook[name] = insertSortedGen(byHook[name], gen)
+			}
+		}
 	}
 }
 

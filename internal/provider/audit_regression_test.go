@@ -1018,12 +1018,12 @@ func TestHookUpdateClearsOnEmptyAndPhaseWhenOmitted(t *testing.T) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == adminPrefix+"/hooks/ranker":
 			w.Header().Set("ETag", hookGeneration7)
-			_, _ = io.WriteString(w, `{"name":"ranker","kind":"rank","transport":{"kind":"plugin","target":"ranker-mod"},"prompt":"no","user":"no","priority":1,"on_error":"reject","on_empty":"reject","timeout_ms":1000,"default":false,"global":false,"phase":["request"],"fires_at":["request"],"groups":[],"signals":[],"settings_keys":[],"attachments":[]}`)
+			_, _ = io.WriteString(w, `{"name":"ranker","kind":"gate","transport":{"kind":"plugin","target":"ranker-mod"},"prompt":"no","user":"no","priority":1,"on_error":"reject","on_empty":"reject","timeout_ms":1000,"default":false,"global":false,"phase":["request"],"fires_at":["request"],"groups":[],"signals":[],"settings_keys":[],"attachments":[]}`)
 		case r.Method == http.MethodPut && r.URL.Path == adminPrefix+"/hooks/ranker":
 			raw, _ := io.ReadAll(r.Body)
 			gotPutBody = string(raw)
 			w.Header().Set("ETag", hookGeneration8)
-			_, _ = io.WriteString(w, `{"name":"ranker","kind":"rank","transport":{"kind":"plugin","target":"ranker-mod"},"prompt":"no","user":"no","priority":2,"on_error":"reject","on_empty":null,"timeout_ms":1000,"default":false,"global":false,"phase":[],"fires_at":["request","candidate","routing","response"],"groups":[],"signals":[],"settings_keys":[],"attachments":[]}`)
+			_, _ = io.WriteString(w, `{"name":"ranker","kind":"gate","transport":{"kind":"plugin","target":"ranker-mod"},"prompt":"no","user":"no","priority":2,"on_error":"reject","on_empty":null,"timeout_ms":1000,"default":false,"global":false,"phase":[],"fires_at":["request","candidate","routing","response"],"groups":[],"signals":[],"settings_keys":[],"attachments":[]}`)
 		default:
 			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusInternalServerError)
@@ -1037,7 +1037,7 @@ func TestHookUpdateClearsOnEmptyAndPhaseWhenOmitted(t *testing.T) {
 	r.Schema(ctx, resource.SchemaRequest{}, &schemaResp)
 
 	prior := nullHookModel("ranker")
-	prior.Kind = types.StringValue("rank")
+	prior.Kind = types.StringValue("gate")
 	prior.Module = types.StringValue("ranker-mod")
 	prior.Priority = types.Int64Value(1)
 	prior.OnEmpty = types.StringValue("reject")

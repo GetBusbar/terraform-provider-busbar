@@ -180,6 +180,7 @@ func TestConfigCreateReconcilesAcknowledgedApply(t *testing.T) {
 func TestConfigApplyRejectsGenerationOutsideTerraformRange(t *testing.T) {
 	for _, value := range []string{"-1", "9223372036854775808"} {
 		t.Run(value, func(t *testing.T) {
+			var posts atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				if req.Method == http.MethodGet && req.URL.Path == adminPrefix+"/config" {
 					if value != "-1" {
@@ -196,6 +197,7 @@ func TestConfigApplyRejectsGenerationOutsideTerraformRange(t *testing.T) {
 					w.WriteHeader(http.StatusBadRequest)
 					return
 				}
+				posts.Add(1)
 				if value != "-1" {
 					w.Header().Set("ETag", `"dep_0123456789abcdef0123456789abcdef.`+value+`"`)
 					_, _ = io.WriteString(w, `{"applied":true,"config_version":3}`)
@@ -216,8 +218,8 @@ func TestConfigApplyRejectsGenerationOutsideTerraformRange(t *testing.T) {
 				want = "Config applied, but durable config_generation could not be confirmed"
 			}
 			assertDiagnostic(t, response.Diagnostics, want)
-			if value != "-1" && !response.State.Raw.IsNull() {
-				t.Fatal("invalid apply generation entered Terraform state")
+			if value != "-1" && (!response.State.Raw.IsNull() || posts.Load() != 0) {
+				t.Fatalf("expected overflow preflight to abort before POST, got posts=%d stateNull=%t", posts.Load(), response.State.Raw.IsNull())
 			}
 		})
 	}
