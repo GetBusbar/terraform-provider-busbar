@@ -1,7 +1,6 @@
 package provider
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -57,12 +56,15 @@ func (emptyWhenOmittedListModifier) PlanModifyList(_ context.Context, req planmo
 }
 
 const (
+	maxHookSettingsBytes    = 64 << 10
+	maxHookSettingsKeys     = 256
 	maxHookRegistryPages    = 1000
 	maxHookRegistryNames    = 100000
 	hookRegistryScanTimeout = 30 * time.Second
 	hooksPath               = "/hooks"
 	hookETagState           = "hook_etag"
 	hookSettingsETagState   = "hook_settings_etag"
+	hookReplacementState    = "hook_replacement"
 )
 
 func hookPath(name string) string {
@@ -188,7 +190,54 @@ func (r *hookResource) Metadata(_ context.Context, req resource.MetadataRequest,
 	resp.TypeName = req.ProviderTypeName + "_hook"
 }
 
+// Replacement Create has no prior state. Keep only the facts needed to
+// reject a lossy replacement before Terraform destroys the existing hook.
+type hookReplacementInfo struct {
+	HasGroups   bool `json:"has_groups"`
+	HasSettings bool `json:"has_settings"`
+}
+
+func (v *hookView) replacementInfo() []byte {
+	raw, _ := json.Marshal(hookReplacementInfo{
+		HasGroups:   len(v.Groups) != 0,
+		HasSettings: len(v.SettingsKeys) != 0,
+	})
+	return raw
+}
+
+func requireHookReplacement(ctx context.Context, req planmodifier.StringRequest, resp *stringplanmodifier.RequiresReplaceIfFuncResponse) {
+	resp.RequiresReplace = true
+	raw, diags := req.Private.GetKey(ctx, hookReplacementState)
+	resp.Diagnostics.Append(diags...)
+	if len(raw) == 0 {
+		// State without an ETag cannot authorize a DELETE. Older state with
+		// an ETag must be refreshed to establish the replacement constraints.
+		etag, diags := req.Private.GetKey(ctx, hookETagState)
+		resp.Diagnostics.Append(diags...)
+		if len(etag) == 0 {
+			return
+		}
+	}
+	var info hookReplacementInfo
+	if json.Unmarshal(raw, &info) != nil {
+		resp.Diagnostics.AddError("Missing hook replacement information", "Refresh and create a new plan before replacing this hook.")
+		return
+	}
+	if info.HasGroups {
+		resp.Diagnostics.AddError("Hook caller groups cannot be preserved", "Replacing this hook would remove its caller group restrictions and allow all callers. Keep the current name and grants or manage the replacement on the gateway.")
+	}
+	if info.HasSettings {
+		var settings types.String
+		resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("settings"), &settings)...)
+		if settings.IsNull() || settings.IsUnknown() {
+			resp.Diagnostics.AddError("Hook settings cannot be recovered", "The gateway redacts settings values. Configure the complete settings object explicitly before replacing this hook.")
+		}
+	}
+}
+
 func (r *hookResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
+	const description = "Changing this attribute requires replacing the hook."
+	replace := stringplanmodifier.RequiresReplaceIf(requireHookReplacement, description, description)
 	resp.Schema = schema.Schema{
 		Description: "A routing hook backed by an installed signed plugin (POST/GET/PUT/DELETE /api/v1/admin/hooks). Creating a hook requires the get_hooks and post_hooks admin verbs. The grant fields kind, prompt, and user are immutable; changing them replaces the hook. Settings are sensitive and write-only on current gateways; import cannot recover them.",
 		Attributes: map[string]schema.Attribute{
@@ -197,7 +246,7 @@ func (r *hookResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 				Required:    true,
 				Description: "Unique hook name (<= 256 chars; not a reserved terminal name). Immutable; changing it replaces the hook.",
 				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.RequiresReplace(),
+					replace,
 				},
 			},
 			"kind": schema.StringAttribute{
@@ -205,7 +254,7 @@ func (r *hookResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 				Description: "Transport contract: tap (fire-and-forget, non-blocking) or gate " +
 					"(blocking, may rewrite/reject). Immutable grant; changing it replaces the hook.",
 				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.RequiresReplace(),
+					replace,
 				},
 			},
 			"socket": schema.StringAttribute{
@@ -236,7 +285,7 @@ func (r *hookResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 				Description: "Prompt-content access grant: no, ro, or rw. Defaults to no on creation. Omitting it on an existing hook preserves its current grant. Changing the grant replaces the hook. Explicitly setting no on a hook with access revokes access by replacing the hook. (rw is invalid on a tap.)",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
-					stringplanmodifier.RequiresReplace(),
+					replace,
 				},
 			},
 			"user": schema.StringAttribute{
@@ -245,7 +294,7 @@ func (r *hookResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 				Description: "Caller-identity access grant: no or ro. Defaults to no on creation. Omitting it on an existing hook preserves its current grant. Changing the grant replaces the hook. Explicitly setting no on a hook with access revokes access by replacing the hook.",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
-					stringplanmodifier.RequiresReplace(),
+					replace,
 				},
 			},
 			"priority": schema.Int64Attribute{
@@ -455,14 +504,27 @@ func (r *hookResource) buildCfg(m *hookModel) (hookCfg, error) {
 		cfg.Default = m.Default.ValueBoolPointer()
 	}
 	if !m.Settings.IsNull() && !m.Settings.IsUnknown() {
-		raw := json.RawMessage(m.Settings.ValueString())
-		object := bytes.TrimLeft(raw, " \t\r\n")
-		if len(object) == 0 || object[0] != '{' || !json.Valid(object) {
-			return cfg, fmt.Errorf("settings must be a valid JSON object")
+		if err := cfg.setSettings(m.Settings.ValueString()); err != nil {
+			return cfg, err
 		}
-		cfg.Settings = raw
 	}
 	return cfg, nil
+}
+
+func (cfg *hookCfg) setSettings(document string) error {
+	if len(document) > maxHookSettingsBytes {
+		return fmt.Errorf("settings must not exceed 64 KiB")
+	}
+	raw := json.RawMessage(document)
+	var settings map[string]json.RawMessage
+	if json.Unmarshal(raw, &settings) != nil || settings == nil {
+		return fmt.Errorf("settings must be a valid JSON object")
+	}
+	if len(settings) > maxHookSettingsKeys {
+		return fmt.Errorf("settings must contain at most %d keys", maxHookSettingsKeys)
+	}
+	cfg.Settings = raw
+	return nil
 }
 
 func (r *hookResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -540,19 +602,22 @@ func (r *hookResource) Create(ctx context.Context, req resource.CreateRequest, r
 				view, version = *recovered, recoveredVersion
 				resp.Diagnostics.AddWarning("Recovered hook registration", "The gateway readback confirmed the hook after an incomplete registration response.")
 			} else {
-				r.client.recordHookTransition(etag, version, body.Name)
-				r.client.invalidateHookNames()
-				// The 201 confirms ownership of the name. Preserve it even
-				// when readback is unavailable, so Terraform can reconcile it.
-				stateCtx := context.WithoutCancel(ctx)
-				resp.Diagnostics.Append(resp.State.Set(stateCtx, &plan)...)
-				finalizePartialState(&resp.State, &resp.Diagnostics)
-				if resp.Private != nil && version != "" {
-					resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, hookETagState, encodeETag(version))...)
-				}
 				resp.Diagnostics.AddError("Hook registered but readback failed", "The gateway acknowledged registration with HTTP 201, but a complete hook response could not be confirmed. Refresh and create a new plan before making further changes.")
-				return
 			}
+		} else if !hookIdentityMatches(view, body.Name, cfg.Module, cfg.Kind, hookGrant(cfg.Prompt), hookGrant(cfg.User)) {
+			resp.Diagnostics.AddError("Hook registration mismatch", "The gateway registered the hook but returned a different module, kind, or access grant. Inspect the hook before retrying.")
+		}
+		if resp.Diagnostics.HasError() {
+			r.client.recordHookTransition(etag, version, body.Name)
+			r.client.invalidateHookNames()
+			// The 201 confirms ownership of the name even when the view cannot be trusted.
+			stateCtx := context.WithoutCancel(ctx)
+			resp.Diagnostics.Append(resp.State.Set(stateCtx, &plan)...)
+			finalizePartialState(&resp.State, &resp.Diagnostics)
+			if resp.Private != nil && version != "" {
+				resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, hookETagState, encodeETag(version))...)
+			}
+			return
 		}
 	}
 	r.client.recordHookMutation(etag, version, body.Name, true)
@@ -562,6 +627,7 @@ func (r *hookResource) Create(ctx context.Context, req resource.CreateRequest, r
 	resp.Diagnostics.Append(resp.State.Set(stateCtx, &plan)...)
 	if resp.Private != nil && version != "" {
 		resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, hookETagState, encodeETag(version))...)
+		resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, hookReplacementState, view.replacementInfo())...)
 		if settingsConfirmed && !plan.Settings.IsNull() {
 			resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, hookSettingsETagState, encodeETag(version))...)
 		}
@@ -782,6 +848,7 @@ func (r *hookResource) Read(ctx context.Context, req resource.ReadRequest, resp 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 	if resp.Private != nil {
 		resp.Diagnostics.Append(resp.Private.SetKey(ctx, hookETagState, encodeETag(validETag(httpResp.ETag)))...)
+		resp.Diagnostics.Append(resp.Private.SetKey(ctx, hookReplacementState, view.replacementInfo())...)
 	}
 }
 
@@ -902,6 +969,10 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 			}
 		}
 		if !prior.IsNull() && !prior.IsUnknown() {
+			if err := cfg.setSettings(prior.ValueString()); err != nil {
+				resp.Diagnostics.AddError("Hook settings cannot be preserved", err.Error())
+				return
+			}
 			if !hookSettingsKeysMatch(prior.ValueString(), existing.SettingsKeys) {
 				resp.Diagnostics.AddError("Hook settings cannot be preserved", "The stored settings do not match the gateway's current settings keys. Configure the complete settings object explicitly before updating this hook.")
 				return
@@ -918,7 +989,6 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 					return
 				}
 			}
-			cfg.Settings = json.RawMessage(prior.ValueString())
 			plan.Settings = prior
 		} else if len(existing.SettingsKeys) != 0 {
 			resp.Diagnostics.AddError("Hook settings cannot be recovered", "The gateway redacts settings values. Configure the complete settings object explicitly before updating this hook.")
@@ -1075,6 +1145,7 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	settingsConfirmed := settingsConfirmedBy(&plan, &view)
 	resp.Diagnostics.Append(resp.State.Set(stateCtx, &plan)...)
 	if resp.Private != nil {
+		resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, hookReplacementState, view.replacementInfo())...)
 		version := ""
 		if strongETag(httpResp.ETag) {
 			version = httpResp.ETag

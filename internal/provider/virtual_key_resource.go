@@ -9,11 +9,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -216,6 +219,30 @@ func (v *keyView) generation() string {
 	return v.Rotation.Generation
 }
 
+func parseSavedTokenGeneration(prior []byte) (string, error) {
+	// Older states have no saved generation and adopt the live one.
+	if prior == nil {
+		return "", nil
+	}
+	var saved string
+	if json.Unmarshal(prior, &saved) != nil || saved == "" || strings.Trim(saved, "0123456789") != "" {
+		return "", errors.New("The saved virtual key token generation must be a decimal string.")
+	}
+	return saved, nil
+}
+
+func (m *virtualKeyModel) clearRotatedToken(generation string, prior []byte) (bool, error) {
+	saved, err := parseSavedTokenGeneration(prior)
+	if err != nil {
+		return false, err
+	}
+	if saved == "" || generation == "" || m.Token.ValueString() == "" || saved == generation {
+		return false, nil
+	}
+	m.Token = types.StringNull()
+	return true, nil
+}
+
 func (v *keyView) hasKeyMetadata() bool {
 	return v.Name != "" && v.State != "" && v.Enabled != nil && v.createdAtPresent &&
 		v.poolsPresent && v.groupPresent && v.Labels != nil && v.expiryPresent
@@ -365,13 +392,25 @@ func (r *virtualKeyResource) Schema(_ context.Context, _ resource.SchemaRequest,
 	}
 }
 
-// ValidateConfig refuses a conflicting or negative expiry and invalid collections before any remote mutation.
+var keyDurationPattern = regexp.MustCompile(`^[0-9]+[dhms]$`)
+
+func validateKeyMintInputs(name, expiresIn types.String, diags *diag.Diagnostics) {
+	if !name.IsNull() && !name.IsUnknown() && utf8.RuneCountInString(name.ValueString()) > 256 {
+		diags.AddAttributeError(path.Root("name"), "Invalid name", "Virtual key names must be at most 256 characters.")
+	}
+	if !expiresIn.IsNull() && !expiresIn.IsUnknown() && !keyDurationPattern.MatchString(expiresIn.ValueString()) {
+		diags.AddAttributeError(path.Root("expires_in"), "Invalid expires_in", "Use a whole number followed by d, h, m, or s (for example, 7d or 30m).")
+	}
+}
+
+// ValidateConfig rejects known invalid mint inputs before replacement can destroy a working key.
 func (r *virtualKeyResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
 	var cfg virtualKeyModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	validateKeyMintInputs(cfg.Name, cfg.ExpiresIn, &resp.Diagnostics)
 	if !cfg.ExpiresIn.IsUnknown() && !cfg.ExpiresAt.IsUnknown() && !cfg.ExpiresIn.IsNull() && !cfg.ExpiresAt.IsNull() {
 		resp.Diagnostics.AddAttributeError(path.Root("expires_in"), "Conflicting key expiry", "Set expires_in or expires_at, not both.")
 	}
@@ -452,6 +491,10 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 	}
 	if expiry.ExpiresIn.IsUnknown() {
 		resp.Diagnostics.AddError("Unknown key expiry", "A configured expires_in must be known before minting.")
+		return
+	}
+	validateKeyMintInputs(plan.Name, expiry.ExpiresIn, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
 		return
 	}
 	if !expiry.ExpiresIn.IsNull() && !expiry.ExpiresAt.IsNull() && !expiry.ExpiresAt.IsUnknown() {
@@ -818,22 +861,24 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 	if resp.Diagnostics.HasError() && len(raw) == 0 && !pending.DisableOnRecovery {
 		return
 	}
-	if generation := view.generation(); generation != "" && resp.Private != nil {
-		// Older states have no saved generation and adopt the live one.
-		var saved string
-		if prior, diags := req.Private.GetKey(ctx, keyTokenGenState); !diags.HasError() && len(prior) != 0 {
-			_ = json.Unmarshal(prior, &saved)
+	var storedTokenRotated bool
+	if liveGen != "" && resp.Private != nil {
+		prior, diags := req.Private.GetKey(ctx, keyTokenGenState)
+		resp.Diagnostics.Append(diags...)
+		if diags.HasError() {
+			return
 		}
-		if tokenRotated || (saved != "" && saved != generation && state.Token.ValueString() != "") {
-			state.Token = types.StringNull()
-			resp.Diagnostics.AddWarning("Virtual key rotated outside Terraform",
-				fmt.Sprintf("Key %s was rotated to generation %s, so the gateway rejects its stored token, which was cleared from state. Run terraform apply -replace=<resource address> to mint a token Terraform manages.", view.ID, generation))
+		var err error
+		storedTokenRotated, err = state.clearRotatedToken(liveGen, prior)
+		if err != nil {
+			resp.Diagnostics.AddError("Invalid stored token generation", err.Error())
+			return
 		}
-		resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, keyTokenGenState, encodeETag(generation))...)
-	} else if tokenRotated {
-		state.Token = types.StringNull()
+		resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, keyTokenGenState, encodeETag(liveGen))...)
+	}
+	if tokenRotated || storedTokenRotated {
 		resp.Diagnostics.AddWarning("Virtual key rotated outside Terraform",
-			fmt.Sprintf("Key %s was rotated to generation %s, so the gateway rejects its stored token, which was cleared from state. Run terraform apply -replace=<resource address> to mint a token Terraform manages.", view.ID, view.generation()))
+			fmt.Sprintf("Key %s was rotated to generation %s, so the gateway rejects its stored token, which was cleared from state. Run terraform apply -replace=<resource address> to mint a token Terraform manages.", view.ID, liveGen))
 	}
 	resp.Diagnostics.Append(resp.State.Set(stateCtx, &state)...)
 	if resp.Private != nil {
@@ -957,6 +1002,26 @@ func (r *virtualKeyResource) Update(ctx context.Context, req resource.UpdateRequ
 	applyKeyView(&plan, view, resp.Diagnostics.AddError)
 	if resp.Diagnostics.HasError() {
 		return
+	}
+	if generation := view.generation(); generation != "" {
+		prior, diags := req.Private.GetKey(ctx, keyTokenGenState)
+		resp.Diagnostics.Append(diags...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		rotated, err := plan.clearRotatedToken(generation, prior)
+		if err != nil {
+			resp.Diagnostics.AddError("Invalid stored token generation", err.Error())
+			return
+		}
+		if rotated {
+			// UseStateForUnknown pinned the old token in the plan.
+			resp.Diagnostics.AddError("Virtual key rotated outside Terraform",
+				fmt.Sprintf("Key %s was rotated to generation %s. Its stored token was cleared. Refresh and create a new plan before applying.", view.ID, generation))
+		}
+		if resp.Private != nil {
+			resp.Diagnostics.Append(resp.Private.SetKey(ctx, keyTokenGenState, encodeETag(generation))...)
+		}
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 	if resp.Private != nil {
@@ -1491,7 +1556,7 @@ func (r *virtualKeyResource) disableMintedKey(ctx context.Context, state virtual
 			return updated, false
 		}
 	}
-	if r.revokeMintedKey(ctx, id, version, addError) {
+	if r.revokeMintedKey(ctx, id, etag, addError) {
 		addError("Virtual key revoked after disable failure", fmt.Sprintf("Key %s was revoked because the requested disable could not be confirmed.", id))
 		return nil, true
 	}
@@ -1520,7 +1585,7 @@ func (r *virtualKeyResource) revokeMintedKey(ctx context.Context, id, etag strin
 
 func (r *virtualKeyResource) deleteKey(ctx context.Context, id, etag string) error {
 	if !strongETag(etag) {
-		etag = ""
+		return errors.New("no verified strong ETag for deletion. The key may still be enabled. Refresh and review it before retrying cleanup")
 	}
 	response, err := r.client.doIfMatch(ctx, http.MethodDelete, virtualKeyPath(id), nil, etag)
 	if response.versionConflict() {

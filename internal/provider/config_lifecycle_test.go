@@ -340,6 +340,7 @@ func TestConfigReadPrefersConfigGenerationOverSchemaVersion(t *testing.T) {
 	}{
 		{"matching generation", `"dep_0123456789abcdef0123456789abcdef.42"`, `{"version":1,"config_generation":42}`, 42, ""},
 		{"generation from ETag", `"dep_0123456789abcdef0123456789abcdef.42"`, `{"version":1}`, 42, ""},
+		{"null generation", `"dep_0123456789abcdef0123456789abcdef.0"`, `{"config_generation":null}`, 0, "config_generation must be an unsigned integer"},
 		{"generation disagrees with ETag", `"dep_0123456789abcdef0123456789abcdef.42"`, `{"config_generation":99}`, 0, "gateway config_generation disagrees with config ETag"},
 		{"body generation with opaque ETag", `"opaque.7"`, `{"version":1,"config_generation":42}`, 0, missingGeneration},
 		{"body generation with short deployment ETag", `"dep_1.42"`, `{"version":1,"config_generation":42}`, 0, missingGeneration},

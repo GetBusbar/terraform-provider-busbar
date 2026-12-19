@@ -181,6 +181,10 @@ func (d *infoDataSource) Read(ctx context.Context, _ datasource.ReadRequest, res
 		resp.Diagnostics.AddError("Incomplete busbar info response", "The gateway omitted a required info, build, or crypto field.")
 		return
 	}
+	if *info.APIRevision < 1 {
+		resp.Diagnostics.AddError("Invalid busbar info response", "api_revision must be at least 1.")
+		return
+	}
 	var started *uint64
 	var incarnation, validation *string
 	if json.Unmarshal(info.StartedAtMS, &started) != nil ||

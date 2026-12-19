@@ -71,7 +71,7 @@ type applyConfigView struct {
 // GET /config reports the durable generation alongside the schema version.
 // Only config_generation and the config-plane ETag identify the durable generation.
 type effectiveConfigView struct {
-	ConfigGeneration *uint64 `json:"config_generation"`
+	ConfigGeneration json.RawMessage `json:"config_generation"`
 }
 
 func (r *configResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -171,7 +171,15 @@ func (r *configResource) apply(ctx context.Context, document, etag string, creat
 	if err == nil {
 		err = httpResp.decode(&view)
 	}
-	if err == nil && view.Applied != nil && !*view.Applied {
+	rejected := err == nil && view.Applied != nil && !*view.Applied
+	if err != nil {
+		// A type error in another field must not hide an explicit rejection.
+		var ack struct {
+			Applied *bool `json:"applied"`
+		}
+		rejected = httpResp.decode(&ack) == nil && ack.Applied != nil && !*ack.Applied
+	}
+	if rejected {
 		diags.AddError("Config was not applied", "The gateway did not acknowledge applying the configuration.")
 		return types.Int64Null(), "", false
 	}
@@ -366,8 +374,14 @@ func resolveConfigGeneration(view effectiveConfigView, etag string) (int64, erro
 	if !hasETagGeneration {
 		return 0, fmt.Errorf("GET /api/v1/admin/config must return config_generation and a strong config-plane ETag carrying the generation. The ETag can supply the generation when config_generation is omitted")
 	}
-	if view.ConfigGeneration != nil && *view.ConfigGeneration != generation {
-		return 0, fmt.Errorf("gateway config_generation disagrees with config ETag")
+	if view.ConfigGeneration != nil {
+		var bodyGeneration *uint64
+		if json.Unmarshal(view.ConfigGeneration, &bodyGeneration) != nil || bodyGeneration == nil {
+			return 0, fmt.Errorf("gateway config_generation must be an unsigned integer")
+		}
+		if *bodyGeneration != generation {
+			return 0, fmt.Errorf("gateway config_generation disagrees with config ETag")
+		}
 	}
 	version, ok := signedInt64(generation)
 	if !ok {

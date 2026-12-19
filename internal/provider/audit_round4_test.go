@@ -205,6 +205,32 @@ func TestKeyReadClearsTokenAfterExternalRotation(t *testing.T) {
 	})
 }
 
+func TestKeyReadRejectsInvalidSavedTokenGeneration(t *testing.T) {
+	ctx := context.Background()
+	transport := mutationTestTransport(func(req *http.Request) (*http.Response, error) {
+		body := strings.TrimSuffix(round4LiveKey, "}") + `,"rotation":{"generation":"2","count":"1","rotated_at":null}}`
+		return round4Response(http.StatusOK, `"key.2"`, body), nil
+	})
+	r := virtualKeyResource{managedResource: managedResource{client: newAdminClient("http://gateway.example", "token", &http.Client{Transport: transport})}}
+	model := round4ActiveKey("vk_1")
+	model.Token = types.StringValue("signed")
+	state := round4KeyState(t, model)
+	for _, saved := range []string{`1`, `null`, `""`, `"invalid"`} {
+		t.Run(saved, func(t *testing.T) {
+			read := resource.ReadResponse{State: state}
+			initializePrivate(&read.Private)
+			if diags := read.Private.SetKey(ctx, keyTokenGenState, []byte(saved)); diags.HasError() {
+				t.Fatal(diags)
+			}
+			r.Read(ctx, resource.ReadRequest{State: state, Private: read.Private}, &read)
+			assertDiagnostic(t, read.Diagnostics, "Invalid stored token generation")
+			if raw, diags := read.Private.GetKey(ctx, keyTokenGenState); diags.HasError() || string(raw) != saved {
+				t.Fatalf("saved generation = %s, want unchanged %s: %v", raw, saved, diags)
+			}
+		})
+	}
+}
+
 // A rejection whose body is cut off is still a rejection: no replay, no receipt
 // lookup and no pending placeholder.
 func TestKeyMintTruncatedRejectionIsDefinite(t *testing.T) {

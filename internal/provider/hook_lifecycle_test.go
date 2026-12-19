@@ -208,6 +208,52 @@ func TestHookCreateReconcilesIncompleteRegistration(t *testing.T) {
 	}
 }
 
+func TestHookCreateRejectsUnrequestedAccess(t *testing.T) {
+	for _, tc := range []struct {
+		grant string
+		view  string
+	}{
+		{"prompt", observerView},
+		{"user", strings.Replace(observerView, `"user":"no"`, `"user":"ro"`, 1)},
+	} {
+		t.Run(tc.grant, func(t *testing.T) {
+			ctx := context.Background()
+			transport := mutationTestTransport(func(req *http.Request) (*http.Response, error) {
+				switch req.Method + " " + req.URL.Path {
+				case "GET " + adminPrefix + "/hooks":
+					return round4Response(http.StatusOK, hookGeneration7, `{"items":[],"next_cursor":null}`), nil
+				case "POST " + adminPrefix + "/hooks":
+					return round4Response(http.StatusCreated, hookGeneration8, tc.view), nil
+				}
+				t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+				return round4Response(http.StatusBadRequest, "", `{}`), nil
+			})
+			var r hookResource
+			r.client = newAdminClient("http://gateway.example", "token", &http.Client{Transport: transport})
+			planned := observerState(t, &r)
+			assertDiagnostic(t, planned.SetAttribute(ctx, path.Root(tc.grant), types.StringUnknown()), "")
+			response := resource.CreateResponse{State: tfsdk.State{Schema: planned.Schema}}
+			initializePrivate(&response.Private)
+			r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Schema: planned.Schema, Raw: planned.Raw}}, &response)
+			assertDiagnostic(t, response.Diagnostics, "Hook registration mismatch")
+
+			var saved hookModel
+			assertDiagnostic(t, response.State.Get(ctx, &saved), "")
+			if !response.State.Raw.IsFullyKnown() || saved.Name.ValueString() != "observer" {
+				t.Fatalf("registration identity was not preserved: %s", response.State.Raw)
+			}
+			var grant types.String
+			assertDiagnostic(t, response.State.GetAttribute(ctx, path.Root(tc.grant), &grant), "")
+			if !grant.IsNull() {
+				t.Fatalf("saved unrequested %s grant: %s", tc.grant, grant)
+			}
+			if raw, diags := response.Private.GetKey(ctx, hookETagState); diags.HasError() || string(raw) != string(encodeETag(hookGeneration8)) {
+				t.Fatalf("hook ETag = %s, diagnostics %v", raw, diags)
+			}
+		})
+	}
+}
+
 func TestHookDeleteGuardsSavedPlanAndLegacyState(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
