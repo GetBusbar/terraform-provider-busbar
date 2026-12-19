@@ -7,10 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
-	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -174,14 +175,21 @@ func (v *keyView) UnmarshalJSON(raw []byte) error {
 	type metadata keyView
 	wire := struct {
 		*metadata
-		Group        json.RawMessage `json:"group"`
-		AllowedPools json.RawMessage `json:"allowed_pools"`
-		ExpiresAt    json.RawMessage `json:"expires_at"`
-		CreatedAt    *uint64         `json:"created_at"`
+		Group        json.RawMessage  `json:"group"`
+		AllowedPools json.RawMessage  `json:"allowed_pools"`
+		ExpiresAt    json.RawMessage  `json:"expires_at"`
+		CreatedAt    *uint64          `json:"created_at"`
+		Rotation     *keyRotationView `json:"rotation"`
 	}{metadata: (*metadata)(v)}
 	if err := json.Unmarshal(raw, &wire); err != nil {
 		return err
 	}
+	// A partial mint response can still supply the ID and once-only token.
+	// Expose rotation metadata only after its generation has been validated.
+	if wire.Rotation != nil && !validTokenGeneration(wire.Rotation.Generation) {
+		return errors.New("the gateway token generation must be a decimal string")
+	}
+	v.Rotation = wire.Rotation
 	v.groupPresent = wire.Group != nil
 	v.poolsPresent = wire.AllowedPools != nil
 	v.expiryPresent = wire.ExpiresAt != nil
@@ -219,13 +227,17 @@ func (v *keyView) generation() string {
 	return v.Rotation.Generation
 }
 
+func validTokenGeneration(generation string) bool {
+	return generation != "" && strings.Trim(generation, "0123456789") == ""
+}
+
 func parseSavedTokenGeneration(prior []byte) (string, error) {
 	// Older states have no saved generation and adopt the live one.
 	if prior == nil {
 		return "", nil
 	}
 	var saved string
-	if json.Unmarshal(prior, &saved) != nil || saved == "" || strings.Trim(saved, "0123456789") != "" {
+	if json.Unmarshal(prior, &saved) != nil || !validTokenGeneration(saved) {
 		return "", errors.New("The saved virtual key token generation must be a decimal string.")
 	}
 	return saved, nil
@@ -392,14 +404,25 @@ func (r *virtualKeyResource) Schema(_ context.Context, _ resource.SchemaRequest,
 	}
 }
 
-var keyDurationPattern = regexp.MustCompile(`^[0-9]+[dhms]$`)
+var keyDurationSeconds = map[byte]uint64{'d': 86400, 'h': 3600, 'm': 60, 's': 1}
+
+func validKeyDuration(duration string) bool {
+	if len(duration) < 2 {
+		return false
+	}
+	unit := keyDurationSeconds[duration[len(duration)-1]]
+	amount, err := strconv.ParseUint(duration[:len(duration)-1], 10, 64)
+	// The gateway adds the lifetime to Unix time. Divide the remaining
+	// Terraform int64 range first so neither scaling nor addition can overflow.
+	return err == nil && unit != 0 && amount <= uint64(math.MaxInt64-time.Now().Unix())/unit
+}
 
 func validateKeyMintInputs(name, expiresIn types.String, diags *diag.Diagnostics) {
 	if !name.IsNull() && !name.IsUnknown() && utf8.RuneCountInString(name.ValueString()) > 256 {
 		diags.AddAttributeError(path.Root("name"), "Invalid name", "Virtual key names must be at most 256 characters.")
 	}
-	if !expiresIn.IsNull() && !expiresIn.IsUnknown() && !keyDurationPattern.MatchString(expiresIn.ValueString()) {
-		diags.AddAttributeError(path.Root("expires_in"), "Invalid expires_in", "Use a whole number followed by d, h, m, or s (for example, 7d or 30m).")
+	if !expiresIn.IsNull() && !expiresIn.IsUnknown() && !validKeyDuration(expiresIn.ValueString()) {
+		diags.AddAttributeError(path.Root("expires_in"), "Invalid expires_in", "Use a whole number followed by d, h, m, or s (for example, 7d or 30m). The resulting Unix expiry must fit in a signed 64-bit integer.")
 	}
 }
 
@@ -656,6 +679,10 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 	var pending pendingKeyMint
 	if len(raw) != 0 && json.Unmarshal(raw, &pending) != nil {
 		resp.Diagnostics.AddError("Invalid pending virtual key mint", "The saved mint recovery metadata could not be decoded.")
+		return
+	}
+	if pending.TokenGeneration != "" && !validTokenGeneration(pending.TokenGeneration) {
+		resp.Diagnostics.AddError("Invalid pending virtual key mint", "The saved mint token generation must be a decimal string.")
 		return
 	}
 	id := state.ID.ValueString()
@@ -918,6 +945,13 @@ func (r *virtualKeyResource) ModifyPlan(ctx context.Context, req resource.Modify
 	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
 		return
 	}
+	// Values unknown at config validation may now be known for a replacement.
+	var plan virtualKeyModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	validateKeyMintInputs(plan.Name, plan.ExpiresIn, &resp.Diagnostics)
 	var state types.String
 	statePath := path.Root("state")
 	resp.Diagnostics.Append(req.State.GetAttribute(ctx, statePath, &state)...)

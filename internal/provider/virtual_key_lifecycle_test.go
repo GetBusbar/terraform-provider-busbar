@@ -210,6 +210,12 @@ func TestKeyMintInputValidation(t *testing.T) {
 		{"malformed duration", "key", "invalid", "Invalid expires_in"},
 		{"missing unit", "key", "30", "Invalid expires_in"},
 		{"unsupported unit", "key", "30ms", "Invalid expires_in"},
+		{"overflowing number", "key", "18446744073709551616s", "Invalid expires_in"},
+		{"overflowing days", "key", "213503982334602d", "Invalid expires_in"},
+		{"overflowing hours", "key", "5124095576030432h", "Invalid expires_in"},
+		{"overflowing minutes", "key", "307445734561825861m", "Invalid expires_in"},
+		{"overflowing absolute expiry", "key", "9223372036854775807s", "Invalid expires_in"},
+		{"large representable duration", "key", "100000000000000d", ""},
 		{"character limit", strings.Repeat("é", 256), "7d", ""},
 		{"hours", "key", "24h", ""},
 		{"minutes", "key", "30m", ""},
@@ -225,6 +231,10 @@ func TestKeyMintInputValidation(t *testing.T) {
 			var validated resource.ValidateConfigResponse
 			r.ValidateConfig(ctx, resource.ValidateConfigRequest{Config: tfsdk.Config{Schema: plan.Schema, Raw: plan.Raw}}, &validated)
 			assertDiagnostic(t, validated.Diagnostics, tc.wantError)
+			// A value unknown during validation can resolve before replacement planning.
+			planned := resource.ModifyPlanResponse{Plan: plan}
+			r.ModifyPlan(ctx, resource.ModifyPlanRequest{State: round4KeyState(t, round4ActiveKey("vk_1")), Plan: plan}, &planned)
+			assertDiagnostic(t, planned.Diagnostics, tc.wantError)
 			if tc.wantError != "" {
 				created := resource.CreateResponse{State: tfsdk.State{Schema: plan.Schema}}
 				r.Create(ctx, resource.CreateRequest{Config: config, Plan: plan}, &created)
@@ -2115,6 +2125,113 @@ func TestKeyCollectionReplacementModifiers(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestKeyMintDoesNotPersistMalformedGeneration(t *testing.T) {
+	ctx := context.Background()
+	transport := mutationTestTransport(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodPost {
+			body := strings.TrimSuffix(round4LiveKey, "}") + `,"token":"signed","rotation":{"generation":"bad"}}`
+			return round4Response(http.StatusCreated, `"key.1"`, body), nil
+		}
+		return round4Response(http.StatusServiceUnavailable, "", "{}"), nil
+	})
+	var r virtualKeyResource
+	r.client = newAdminClient("http://gateway.example", "token", &http.Client{Transport: transport})
+	plan := tfsdk.Plan{Schema: keySchema(t).Schema}
+	model := unknownKeyPlan()
+	assertDiagnostic(t, plan.Set(ctx, &model), "")
+	created := resource.CreateResponse{State: tfsdk.State{Schema: plan.Schema}}
+	initializePrivate(&created.Private)
+	r.Create(ctx, resource.CreateRequest{Plan: plan}, &created)
+	assertDiagnostic(t, created.Diagnostics, "Incomplete virtual key create response")
+	assertDiagnostic(t, created.State.Get(ctx, &model), "")
+	if model.ID.ValueString() != "vk_1" || model.Token.ValueString() != "signed" {
+		t.Fatal("partial mint lost the key ID or the once-only token")
+	}
+	if raw, diags := created.Private.GetKey(ctx, keyTokenGenState); diags.HasError() || raw != nil {
+		t.Fatalf("partial mint saved generation %s: %v", raw, diags)
+	}
+}
+
+func TestKeyRejectsMalformedPendingGeneration(t *testing.T) {
+	ctx := context.Background()
+	transport := mutationTestTransport(func(req *http.Request) (*http.Response, error) {
+		body := strings.TrimSuffix(round4LiveKey, "}") + `,"rotation":{"generation":"1"}}`
+		return round4Response(http.StatusOK, `"key.1"`, body), nil
+	})
+	var r virtualKeyResource
+	r.client = newAdminClient("http://gateway.example", "token", &http.Client{Transport: transport})
+	prior := round4KeyState(t, round4ActiveKey("vk_1"))
+	read := resource.ReadResponse{State: prior}
+	initializePrivate(&read.Private)
+	pending := []byte(`{"key_id":"vk_1","token":"signed","token_generation":"bad"}`)
+	assertDiagnostic(t, read.Private.SetKey(ctx, keyPendingMintState, pending), "")
+	r.Read(ctx, resource.ReadRequest{State: prior, Private: read.Private}, &read)
+	assertDiagnostic(t, read.Diagnostics, "Invalid pending virtual key mint")
+	if raw, diags := read.Private.GetKey(ctx, keyPendingMintState); diags.HasError() || string(raw) != string(pending) {
+		t.Fatal("refresh discarded the pending credential")
+	}
+}
+
+func TestKeyRejectsMalformedLiveGeneration(t *testing.T) {
+	for _, tc := range []struct {
+		operation, generation, saved string
+	}{
+		{"refresh", "1x", "1"},
+		{"legacy refresh", "bad", ""},
+		{"empty generation", "", "1"},
+		{"state-only update", "-2", "1"},
+		{"patch", "2.0", "1"},
+	} {
+		t.Run(tc.operation, func(t *testing.T) {
+			ctx := context.Background()
+			model := round4ActiveKey("vk_1")
+			model.Token = types.StringValue("signed")
+			prior := round4KeyState(t, model)
+			generation := tc.generation
+			transport := mutationTestTransport(func(req *http.Request) (*http.Response, error) {
+				body := strings.TrimSuffix(round4LiveKey, "}") + `,"rotation":{"generation":"` + generation + `"}}`
+				if req.Method == http.MethodPatch {
+					body = strings.Replace(body, `"group":null`, `"group":"eng"`, 1)
+				}
+				return round4Response(http.StatusOK, `"key.2"`, body), nil
+			})
+			var r virtualKeyResource
+			r.client = newAdminClient("http://gateway.example", "token", &http.Client{Transport: transport})
+			read := resource.ReadResponse{State: prior}
+			initializePrivate(&read.Private)
+			assertDiagnostic(t, read.Private.SetKey(ctx, keyTokenGenState, encodeETag(tc.saved)), "")
+			assertDiagnostic(t, read.Private.SetKey(ctx, keyETagState, encodeETag(`"key.1"`)), "")
+			if tc.operation == "state-only update" || tc.operation == "patch" {
+				if tc.operation == "patch" {
+					model.Group = types.StringValue("eng")
+				}
+				plan := tfsdk.Plan{Schema: prior.Schema}
+				assertDiagnostic(t, plan.Set(ctx, &model), "")
+				update := resource.UpdateResponse{State: prior, Private: read.Private}
+				r.Update(ctx, resource.UpdateRequest{State: prior, Plan: plan, Private: read.Private}, &update)
+				read.State, read.Diagnostics = update.State, update.Diagnostics
+			} else {
+				r.Read(ctx, resource.ReadRequest{State: prior, Private: read.Private}, &read)
+			}
+			if !read.Diagnostics.HasError() || len(read.Diagnostics.Warnings()) != 0 || !read.State.Raw.Equal(prior.Raw) {
+				t.Fatalf("expected an error with unchanged state and no rotation warning, got %v", read.Diagnostics)
+			}
+			if raw, diags := read.Private.GetKey(ctx, keyTokenGenState); diags.HasError() || string(raw) != string(encodeETag(tc.saved)) {
+				t.Fatalf("malformed generation changed private state to %s: %v", raw, diags)
+			}
+
+			generation = "1"
+			retry := resource.ReadResponse{State: read.State, Private: read.Private}
+			r.Read(ctx, resource.ReadRequest{State: read.State, Private: read.Private}, &retry)
+			assertDiagnostic(t, retry.Diagnostics, "")
+			assertDiagnostic(t, retry.State.Get(ctx, &model), "")
+			if model.Token.ValueString() != "signed" {
+				t.Fatal("healthy refresh lost the original token")
+			}
+		})
+	}
 }
 
 func TestKeyStateOnlyUpdateClearsTokenAfterRotation(t *testing.T) {

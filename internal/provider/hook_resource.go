@@ -193,13 +193,15 @@ func (r *hookResource) Metadata(_ context.Context, req resource.MetadataRequest,
 // Replacement Create has no prior state. Keep only the facts needed to
 // reject a lossy replacement before Terraform destroys the existing hook.
 type hookReplacementInfo struct {
-	HasGroups   bool `json:"has_groups"`
-	HasSettings bool `json:"has_settings"`
+	HasGroups   bool  `json:"has_groups"`
+	HasSignals  *bool `json:"has_signals"` // nil for older state that never checked signals
+	HasSettings bool  `json:"has_settings"`
 }
 
 func (v *hookView) replacementInfo() []byte {
 	raw, _ := json.Marshal(hookReplacementInfo{
 		HasGroups:   len(v.Groups) != 0,
+		HasSignals:  new(len(v.Signals) != 0),
 		HasSettings: len(v.SettingsKeys) != 0,
 	})
 	return raw
@@ -219,12 +221,15 @@ func requireHookReplacement(ctx context.Context, req planmodifier.StringRequest,
 		}
 	}
 	var info hookReplacementInfo
-	if json.Unmarshal(raw, &info) != nil {
+	if json.Unmarshal(raw, &info) != nil || info.HasSignals == nil {
 		resp.Diagnostics.AddError("Missing hook replacement information", "Refresh and create a new plan before replacing this hook.")
 		return
 	}
 	if info.HasGroups {
 		resp.Diagnostics.AddError("Hook caller groups cannot be preserved", "Replacing this hook would remove its caller group restrictions and allow all callers. Keep the current name and grants or manage the replacement on the gateway.")
+	}
+	if *info.HasSignals {
+		resp.Diagnostics.AddError("Hook signals cannot be preserved", "Replacing this hook would discard its configured signals. Keep the current name and grants or manage the replacement on the gateway.")
 	}
 	if info.HasSettings {
 		var settings types.String

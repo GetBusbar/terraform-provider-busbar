@@ -278,16 +278,18 @@ func TestProtocolHookKindRequiresReplacement(t *testing.T) {
 func TestProtocolImportedHookGrantReplacement(t *testing.T) {
 	const typeName = "busbar_hook"
 	for _, tc := range []struct {
-		name, groups, keys string
-		settings           any
-		wantError          string
+		name, groups, signals, keys string
+		settings                    any
+		wantError                   string
 	}{
-		{"restricted callers", `["staff"]`, `["threshold"]`, nil, "Hook caller groups cannot be preserved"},
-		{"restricted callers with explicit settings", `["staff"]`, `["threshold"]`, `{"threshold":1}`, "Hook caller groups cannot be preserved"},
-		{"redacted settings", `[]`, `["threshold"]`, nil, "Hook settings cannot be recovered"},
-		{"unknown settings", `[]`, `["threshold"]`, tftypes.UnknownValue, "Hook settings cannot be recovered"},
-		{"explicit settings", `[]`, `["threshold"]`, `{"threshold":1}`, ""},
-		{"empty hook", `[]`, `[]`, nil, ""},
+		{"restricted callers", `["staff"]`, `[]`, `["threshold"]`, nil, "Hook caller groups cannot be preserved"},
+		{"restricted callers with explicit settings", `["staff"]`, `[]`, `["threshold"]`, `{"threshold":1}`, "Hook caller groups cannot be preserved"},
+		{"signals only", `[]`, `["candidate_route_cost"]`, `[]`, nil, "Hook signals cannot be preserved"},
+		{"signals with explicit settings", `[]`, `["candidate_latency_p95_ms"]`, `["threshold"]`, `{"threshold":1}`, "Hook signals cannot be preserved"},
+		{"redacted settings", `[]`, `[]`, `["threshold"]`, nil, "Hook settings cannot be recovered"},
+		{"unknown settings", `[]`, `[]`, `["threshold"]`, tftypes.UnknownValue, "Hook settings cannot be recovered"},
+		{"explicit settings", `[]`, `[]`, `["threshold"]`, `{"threshold":1}`, ""},
+		{"empty hook", `[]`, `[]`, `[]`, nil, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -300,6 +302,7 @@ func TestProtocolImportedHookGrantReplacement(t *testing.T) {
 				w.Header().Set("ETag", hookGeneration7)
 				_, _ = io.WriteString(w, strings.NewReplacer(
 					`"groups":[]`, `"groups":`+tc.groups,
+					`"signals":[]`, `"signals":`+tc.signals,
 					`"settings_keys":["threshold"]`, `"settings_keys":`+tc.keys,
 				).Replace(observerView))
 			}))

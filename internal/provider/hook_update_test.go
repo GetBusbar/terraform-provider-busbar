@@ -14,6 +14,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
@@ -243,6 +244,17 @@ func TestHookUpdatePreservesOmittedOptions(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHookReplacementRequiresRefreshForLegacySignalState(t *testing.T) {
+	ctx := context.Background()
+	var req planmodifier.StringRequest
+	initializePrivate(&req.Private)
+	assertDiagnostic(t, req.Private.SetKey(ctx, hookETagState, encodeETag(hookGeneration7)), "")
+	assertDiagnostic(t, req.Private.SetKey(ctx, hookReplacementState, []byte(`{"has_groups":false,"has_settings":false}`)), "")
+	var resp stringplanmodifier.RequiresReplaceIfFuncResponse
+	requireHookReplacement(ctx, req, &resp)
+	assertDiagnostic(t, resp.Diagnostics, "Missing hook replacement information")
 }
 
 func TestHookGrantPlanModifiers(t *testing.T) {
