@@ -51,6 +51,7 @@ type pendingKeyMint struct {
 	// These credentials are withheld until a live read verifies KeyID.
 	Token           *string            `json:"token,omitempty"`
 	TokenGeneration string             `json:"token_generation,omitempty"`
+	InvalidRotation bool               `json:"invalid_rotation,omitempty"`
 	Issued          []issuedCredential `json:"issued,omitempty"`
 }
 
@@ -195,22 +196,25 @@ func (v *keyView) UnmarshalJSON(raw []byte) error {
 	type metadata keyView
 	wire := struct {
 		*metadata
-		Group        json.RawMessage  `json:"group"`
-		AllowedPools json.RawMessage  `json:"allowed_pools"`
-		ExpiresAt    json.RawMessage  `json:"expires_at"`
-		CreatedAt    *uint64          `json:"created_at"`
-		Rotation     *keyRotationView `json:"rotation"`
+		Group        json.RawMessage `json:"group"`
+		AllowedPools json.RawMessage `json:"allowed_pools"`
+		ExpiresAt    json.RawMessage `json:"expires_at"`
+		CreatedAt    *uint64         `json:"created_at"`
+		Rotation     json.RawMessage `json:"rotation"`
 	}{metadata: (*metadata)(v)}
 	if err := json.Unmarshal(raw, &wire); err != nil {
 		return err
 	}
 	// A partial mint response can still supply the ID and once-only token.
 	// Expose rotation metadata only after its generation has been validated.
-	if wire.Rotation != nil && !validTokenGeneration(wire.Rotation.Generation) {
-		v.invalidRotation = true
-		return errors.New("the gateway token generation must be a decimal string")
+	if wire.Rotation != nil && !bytes.Equal(bytes.TrimSpace(wire.Rotation), []byte("null")) {
+		var rot keyRotationView
+		if err := json.Unmarshal(wire.Rotation, &rot); err != nil || !validTokenGeneration(rot.Generation) {
+			v.invalidRotation = true
+			return errors.New("the gateway token generation must be a decimal string")
+		}
+		v.Rotation = &rot
 	}
-	v.Rotation = wire.Rotation
 	v.groupPresent = wire.Group != nil
 	v.poolsPresent = wire.AllowedPools != nil
 	v.expiryPresent = wire.ExpiresAt != nil
@@ -433,17 +437,19 @@ func validKeyDuration(duration string) bool {
 	}
 	unit := keyDurationSeconds[duration[len(duration)-1]]
 	amount, err := strconv.ParseUint(duration[:len(duration)-1], 10, 64)
-	// The gateway adds the lifetime to Unix time. Divide the remaining
-	// Terraform int64 range first so neither scaling nor addition can overflow.
-	return err == nil && unit != 0 && amount <= uint64(math.MaxInt64-time.Now().Unix())/unit
+	// The gateway rejects zero lifetimes and adds the lifetime to Unix time. Divide
+	// the remaining Terraform int64 range first so neither scaling nor addition can overflow.
+	return err == nil && unit != 0 && amount > 0 && amount <= uint64(math.MaxInt64-time.Now().Unix())/unit
 }
 
 func validateKeyMintInputs(name, expiresIn types.String, diags *diag.Diagnostics) {
-	if !name.IsNull() && !name.IsUnknown() && utf8.RuneCountInString(name.ValueString()) > 256 {
-		diags.AddAttributeError(path.Root("name"), "Invalid name", "Virtual key names must be at most 256 characters.")
+	if !name.IsNull() && !name.IsUnknown() {
+		if name.ValueString() == "" || utf8.RuneCountInString(name.ValueString()) > 256 {
+			diags.AddAttributeError(path.Root("name"), "Invalid name", "Virtual key names must be between 1 and 256 characters.")
+		}
 	}
 	if !expiresIn.IsNull() && !expiresIn.IsUnknown() && !validKeyDuration(expiresIn.ValueString()) {
-		diags.AddAttributeError(path.Root("expires_in"), "Invalid expires_in", "Use a whole number followed by d, h, m, or s (for example, 7d or 30m). The resulting Unix expiry must fit in a signed 64-bit integer.")
+		diags.AddAttributeError(path.Root("expires_in"), "Invalid expires_in", "Use a positive whole number followed by d, h, m, or s (for example, 7d or 30m). The resulting Unix expiry must fit in a signed 64-bit integer.")
 	}
 }
 
@@ -788,9 +794,13 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 			if (pending.Token == nil || *pending.Token == "") && receipt.Token != nil && *receipt.Token != "" {
 				pending.Token = receipt.Token
 				pending.TokenGeneration = receipt.generation()
+				pending.InvalidRotation = pending.InvalidRotation || receipt.invalidRotation
 				changed = true
 			} else if pending.TokenGeneration == "" && receipt.generation() != "" {
 				pending.TokenGeneration = receipt.generation()
+				changed = true
+			} else if receipt.invalidRotation && !pending.InvalidRotation {
+				pending.InvalidRotation = true
 				changed = true
 			}
 			if !pendingIssuedReady && len(receipt.Issued) > 0 && !slices.Equal(pending.Issued, receipt.Issued) {
@@ -867,9 +877,9 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 	}
 	tokenRotated := false
 	liveGen := view.generation()
-	restoreCredentials := func(token *string, tokenGen string, issued []issuedCredential) {
+	restoreCredentials := func(token *string, tokenGen string, invalidRot bool, issued []issuedCredential) {
 		if token != nil && *token != "" {
-			if tokenGen != "" && liveGen != "" && tokenGen != liveGen {
+			if (invalidRot && liveGen != "") || (tokenGen != "" && liveGen != "" && tokenGen != liveGen) {
 				tokenRotated = true
 				state.Token = types.StringNull()
 			} else if state.Token.ValueString() == "" && !tokenRotated {
@@ -886,10 +896,10 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 		}
 	}
 	if minted != nil {
-		restoreCredentials(minted.Token, minted.generation(), minted.Issued)
+		restoreCredentials(minted.Token, minted.generation(), minted.invalidRotation, minted.Issued)
 	}
 	if pending.KeyID == view.ID {
-		restoreCredentials(pending.Token, pending.TokenGeneration, pending.Issued)
+		restoreCredentials(pending.Token, pending.TokenGeneration, pending.InvalidRotation, pending.Issued)
 	}
 	retryReceipt := false
 	var receiptErr error
@@ -901,7 +911,7 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 		receipt, terminal, err := r.resolveMint(ctx, pending.ActionID)
 		receiptErr = err
 		if err == nil && receipt != nil && receipt.ID == id {
-			restoreCredentials(receipt.Token, receipt.generation(), receipt.Issued)
+			restoreCredentials(receipt.Token, receipt.generation(), receipt.invalidRotation, receipt.Issued)
 		}
 		retryReceipt = !terminal && missingRecoverableCredential()
 	}
@@ -1201,6 +1211,7 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 			pending.KeyID = view.ID
 			pending.Token, pending.Issued = view.Token, view.Issued
 			pending.TokenGeneration = view.generation()
+			pending.InvalidRotation = view.invalidRotation
 			view.Token, view.Issued = nil, nil
 			return view, pending, readbackErr
 		}
