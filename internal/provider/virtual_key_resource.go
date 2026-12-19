@@ -54,6 +54,25 @@ type pendingKeyMint struct {
 	Issued          []issuedCredential `json:"issued,omitempty"`
 }
 
+func (p *pendingKeyMint) UnmarshalJSON(raw []byte) error {
+	type wirePending pendingKeyMint
+	wire := struct {
+		*wirePending
+		TokenGeneration json.RawMessage `json:"token_generation"`
+	}{wirePending: (*wirePending)(p)}
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		return err
+	}
+	if wire.TokenGeneration != nil {
+		var gen string
+		if err := json.Unmarshal(wire.TokenGeneration, &gen); err != nil || bytes.Equal(bytes.TrimSpace(wire.TokenGeneration), []byte("null")) || !validTokenGeneration(gen) {
+			return errors.New("the saved mint token generation must be a decimal string")
+		}
+		p.TokenGeneration = gen
+	}
+	return nil
+}
+
 // gatewayKeyID reports whether a key ID the gateway minted is a well-formed
 // identifier. Gateway IDs reach state and diagnostics, so anything outside a
 // strict printable charset (control or escape bytes, an overlong value, or a
@@ -169,6 +188,7 @@ type keyView struct {
 	expiryPresent    bool
 	createdAtPresent bool
 	tokenRotated     bool
+	invalidRotation  bool
 }
 
 func (v *keyView) UnmarshalJSON(raw []byte) error {
@@ -187,6 +207,7 @@ func (v *keyView) UnmarshalJSON(raw []byte) error {
 	// A partial mint response can still supply the ID and once-only token.
 	// Expose rotation metadata only after its generation has been validated.
 	if wire.Rotation != nil && !validTokenGeneration(wire.Rotation.Generation) {
+		v.invalidRotation = true
 		return errors.New("the gateway token generation must be a decimal string")
 	}
 	v.Rotation = wire.Rotation
@@ -1161,7 +1182,12 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 			}
 			mintGen := view.generation()
 			liveGen := readback.generation()
-			if mintGen != "" && liveGen != "" && mintGen != liveGen {
+			if view.invalidRotation && liveGen != "" {
+				// The mint response carried a malformed rotation generation, so we cannot
+				// prove the minted token still matches the live generation on readback.
+				readback.Token = nil
+				readback.tokenRotated = true
+			} else if mintGen != "" && liveGen != "" && mintGen != liveGen {
 				readback.Token = nil
 				readback.tokenRotated = true
 			} else {
