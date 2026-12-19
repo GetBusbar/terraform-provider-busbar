@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -160,9 +161,16 @@ func (p *busbarProvider) Configure(ctx context.Context, req provider.ConfigureRe
 
 func buildEndpointHTTPClient(endpoint string, cfg busbarProviderModel, diagnostics *diag.Diagnostics) *http.Client {
 	parsed, err := url.Parse(endpoint)
-	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || strings.Contains(endpoint, "#") {
+	if err != nil || parsed.Hostname() == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || strings.Contains(endpoint, "#") {
 		diagnostics.AddAttributeError(path.Root("endpoint"), "Invalid busbar endpoint", "Use an absolute HTTP or HTTPS URL without credentials, query, or fragment.")
 		return nil
+	}
+	if port := parsed.Port(); port != "" || strings.HasSuffix(parsed.Host, ":") {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 {
+			diagnostics.AddAttributeError(path.Root("endpoint"), "Invalid busbar endpoint", "The endpoint port must be between 1 and 65535.")
+			return nil
+		}
 	}
 	if parsed.Scheme == "http" && !cfg.Insecure.ValueBool() && !isLoopbackHost(parsed.Hostname()) {
 		diagnostics.AddAttributeError(path.Root("endpoint"), "Insecure busbar endpoint", "Plaintext http:// endpoints are allowed only for loopback hosts unless insecure = true is set.")

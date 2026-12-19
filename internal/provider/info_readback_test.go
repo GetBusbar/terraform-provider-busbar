@@ -14,15 +14,17 @@ import (
 func TestInfoReadbackProjectsInfoView(t *testing.T) {
 	for _, tc := range []struct {
 		name, generation, startedAt string
+		apiRevision                 uint32
 		deploymentID, incarnation   string
 		cryptoValidation            string
 		validated, wantError        bool
 	}{
-		{"nullable_start", "7", "null", "null", "null", "null", false, false},
-		{"exact_signed_limit", "9223372036854775807", "9007199254740993", "null", "null", "null", true, false},
-		{"populated_identity_and_validation", "42", "1700000000000", `"dep_prod_01"`, `"inc_0123456789abcdef"`, `"fips-140-3"`, true, false},
-		{"missing_fields", "", "", "", "", "", false, true},
-		{"unsigned_overflow", "18446744073709551615", "null", "null", "null", "null", false, true},
+		{"nullable_start", "7", "null", 1, "null", "null", "null", false, false},
+		{"zero_api_revision", "7", "null", 0, "null", "null", "null", false, true},
+		{"exact_signed_limit", "9223372036854775807", "9007199254740993", 1, "null", "null", "null", true, false},
+		{"populated_identity_and_validation", "42", "1700000000000", 1, `"dep_prod_01"`, `"inc_0123456789abcdef"`, `"fips-140-3"`, true, false},
+		{"missing_fields", "", "", 1, "", "", "", false, true},
+		{"unsigned_overflow", "18446744073709551615", "null", 1, "null", "null", "null", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -35,7 +37,7 @@ func TestInfoReadbackProjectsInfoView(t *testing.T) {
 					_, _ = w.Write([]byte(`{}`))
 					return
 				}
-				_, _ = fmt.Fprintf(w, `{"version":"1.6.0","api_revision":1,"build":{"auth_modules":["admin-tokens"],"hook_plugins":["ranking"],"weighted_floor":true},"incarnation":%s,"node_id":"node_0123456789abcdef","deployment_id":%s,"started_at_ms":%s,"config_generation":%s,"warnings":[{"code":"overlay_ignored","message":"m","since_ms":1}],"crypto":{"validated_mode":%t,"validation":%s}}`, tc.incarnation, tc.deploymentID, tc.startedAt, tc.generation, tc.validated, tc.cryptoValidation)
+				_, _ = fmt.Fprintf(w, `{"version":"1.6.0","api_revision":%d,"build":{"auth_modules":["admin-tokens"],"hook_plugins":["ranking"],"weighted_floor":true},"incarnation":%s,"node_id":"node_0123456789abcdef","deployment_id":%s,"started_at_ms":%s,"config_generation":%s,"warnings":[{"code":"overlay_ignored","message":"m","since_ms":1}],"crypto":{"validated_mode":%t,"validation":%s}}`, tc.apiRevision, tc.incarnation, tc.deploymentID, tc.startedAt, tc.generation, tc.validated, tc.cryptoValidation)
 			}))
 			defer server.Close()
 			var d infoDataSource

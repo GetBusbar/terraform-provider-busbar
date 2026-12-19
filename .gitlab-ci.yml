@@ -140,7 +140,7 @@ ci-checks:
 ci-pool-tags:
   timeout: 3h
   stage: check
-  tags: ["nix"]
+  tags: ["native"]
   interruptible: true
   script:
     - sh scripts/ci/check-pool-tags.sh .gitlab-ci.yml

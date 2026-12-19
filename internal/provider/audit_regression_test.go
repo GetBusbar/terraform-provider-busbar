@@ -465,6 +465,30 @@ func TestConfigApplyRequiresAcknowledgement(t *testing.T) {
 	}
 	assertDiagnostic(t, diagnostics, "Config was not applied")
 }
+
+func TestConfigApplyRejectsNegativeAcknowledgementWithInvalidNote(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", hookGeneration8)
+		if r.Method == http.MethodGet {
+			t.Error("explicit rejection triggered config readback")
+			_, _ = w.Write([]byte(`{"config_generation":8}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"applied":false,"note":123}`))
+	}))
+	defer server.Close()
+	var r configResource
+	r.client = newAdminClient(server.URL, "token", server.Client())
+	var diagnostics diag.Diagnostics
+	if _, _, ok := r.apply(context.Background(), `{"config":{}}`, hookGeneration7, false, &diagnostics); ok {
+		t.Fatal("recovered an explicitly rejected apply")
+	}
+	assertDiagnostic(t, diagnostics, "Config was not applied")
+	if len(r.client.configTransitions) != 0 {
+		t.Fatal("recorded a transition for a rejected apply")
+	}
+}
+
 func TestConfigImportRejectsOtherIdentity(t *testing.T) {
 	var response resource.ImportStateResponse
 	(&configResource{}).ImportState(context.Background(), resource.ImportStateRequest{ID: "wrong"}, &response)
@@ -938,6 +962,10 @@ func TestProviderConfigureRejectsCleartextRemoteAndWhitespaceToken(t *testing.T)
 		"ftp://gw.example",
 		"/api/v1/admin",
 		"https://",
+		"https://:8081",
+		"https://gw.example:",
+		"https://gw.example:0",
+		"https://gw.example:65536",
 	} {
 		resp := configure(busbarProviderModel{
 			Endpoint: types.StringValue(badEndpoint),

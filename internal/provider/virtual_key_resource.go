@@ -7,13 +7,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -47,7 +50,27 @@ type pendingKeyMint struct {
 	// These credentials are withheld until a live read verifies KeyID.
 	Token           *string            `json:"token,omitempty"`
 	TokenGeneration string             `json:"token_generation,omitempty"`
+	InvalidRotation bool               `json:"invalid_rotation,omitempty"`
 	Issued          []issuedCredential `json:"issued,omitempty"`
+}
+
+func (p *pendingKeyMint) UnmarshalJSON(raw []byte) error {
+	type wirePending pendingKeyMint
+	wire := struct {
+		*wirePending
+		TokenGeneration json.RawMessage `json:"token_generation"`
+	}{wirePending: (*wirePending)(p)}
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		return err
+	}
+	if wire.TokenGeneration != nil {
+		var gen string
+		if err := json.Unmarshal(wire.TokenGeneration, &gen); err != nil || bytes.Equal(bytes.TrimSpace(wire.TokenGeneration), []byte("null")) || !validTokenGeneration(gen) {
+			return errors.New("the saved mint token generation must be a decimal string")
+		}
+		p.TokenGeneration = gen
+	}
+	return nil
 }
 
 // gatewayKeyID reports whether a key ID the gateway minted is a well-formed
@@ -165,9 +188,22 @@ type keyView struct {
 	expiryPresent    bool
 	createdAtPresent bool
 	tokenRotated     bool
+	invalidRotation  bool
 }
 
 func (v *keyView) UnmarshalJSON(raw []byte) error {
+	var rawFields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &rawFields); err != nil {
+		return err
+	}
+	if rawRot, hasRot := rawFields["rotation"]; hasRot {
+		var rot keyRotationView
+		if bytes.Equal(bytes.TrimSpace(rawRot), []byte("null")) || json.Unmarshal(rawRot, &rot) != nil || !validTokenGeneration(rot.Generation) {
+			v.invalidRotation = true
+		} else {
+			v.Rotation = &rot
+		}
+	}
 	type metadata keyView
 	wire := struct {
 		*metadata
@@ -175,9 +211,15 @@ func (v *keyView) UnmarshalJSON(raw []byte) error {
 		AllowedPools json.RawMessage `json:"allowed_pools"`
 		ExpiresAt    json.RawMessage `json:"expires_at"`
 		CreatedAt    *uint64         `json:"created_at"`
+		Rotation     json.RawMessage `json:"rotation"`
 	}{metadata: (*metadata)(v)}
 	if err := json.Unmarshal(raw, &wire); err != nil {
 		return err
+	}
+	// A partial mint response can still supply the ID and once-only token.
+	// Expose rotation metadata only after its generation has been validated.
+	if v.invalidRotation {
+		return errors.New("the gateway token generation must be a decimal string")
 	}
 	v.groupPresent = wire.Group != nil
 	v.poolsPresent = wire.AllowedPools != nil
@@ -214,6 +256,34 @@ func (v *keyView) generation() string {
 		return ""
 	}
 	return v.Rotation.Generation
+}
+
+func validTokenGeneration(generation string) bool {
+	return generation != "" && strings.Trim(generation, "0123456789") == ""
+}
+
+func parseSavedTokenGeneration(prior []byte) (string, error) {
+	// Older states have no saved generation and adopt the live one.
+	if prior == nil {
+		return "", nil
+	}
+	var saved string
+	if json.Unmarshal(prior, &saved) != nil || !validTokenGeneration(saved) {
+		return "", errors.New("The saved virtual key token generation must be a decimal string.")
+	}
+	return saved, nil
+}
+
+func (m *virtualKeyModel) clearRotatedToken(generation string, prior []byte) (bool, error) {
+	saved, err := parseSavedTokenGeneration(prior)
+	if err != nil {
+		return false, err
+	}
+	if saved == "" || generation == "" || m.Token.ValueString() == "" || saved == generation {
+		return false, nil
+	}
+	m.Token = types.StringNull()
+	return true, nil
 }
 
 func (v *keyView) hasKeyMetadata() bool {
@@ -365,13 +435,42 @@ func (r *virtualKeyResource) Schema(_ context.Context, _ resource.SchemaRequest,
 	}
 }
 
-// ValidateConfig refuses a conflicting or negative expiry and invalid collections before any remote mutation.
+var keyDurationSeconds = map[byte]uint64{'d': 86400, 'h': 3600, 'm': 60, 's': 1}
+
+const maxKeyDurationSeconds = 3650 * 86400
+
+func validKeyDuration(duration string) bool {
+	if len(duration) < 2 {
+		return false
+	}
+	unit := keyDurationSeconds[duration[len(duration)-1]]
+	amount, err := strconv.ParseUint(duration[:len(duration)-1], 10, 64)
+	// The gateway rejects zero lifetimes and lifetimes longer than 3650 days, and adds the
+	// lifetime to Unix time. Divide both limits first so neither scaling nor addition can overflow.
+	return err == nil && unit != 0 && amount > 0 &&
+		amount <= maxKeyDurationSeconds/unit &&
+		amount <= uint64(math.MaxInt64-time.Now().Unix())/unit
+}
+
+func validateKeyMintInputs(name, expiresIn types.String, diags *diag.Diagnostics) {
+	if !name.IsNull() && !name.IsUnknown() {
+		if name.ValueString() == "" || len(name.ValueString()) > 256 {
+			diags.AddAttributeError(path.Root("name"), "Invalid name", "Virtual key names must be between 1 and 256 UTF-8 bytes.")
+		}
+	}
+	if !expiresIn.IsNull() && !expiresIn.IsUnknown() && !validKeyDuration(expiresIn.ValueString()) {
+		diags.AddAttributeError(path.Root("expires_in"), "Invalid expires_in", "Use a positive whole number followed by d, h, m, or s up to 3650d (for example, 7d or 30m).")
+	}
+}
+
+// ValidateConfig rejects known invalid mint inputs before replacement can destroy a working key.
 func (r *virtualKeyResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
 	var cfg virtualKeyModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	validateKeyMintInputs(cfg.Name, cfg.ExpiresIn, &resp.Diagnostics)
 	if !cfg.ExpiresIn.IsUnknown() && !cfg.ExpiresAt.IsUnknown() && !cfg.ExpiresIn.IsNull() && !cfg.ExpiresAt.IsNull() {
 		resp.Diagnostics.AddAttributeError(path.Root("expires_in"), "Conflicting key expiry", "Set expires_in or expires_at, not both.")
 	}
@@ -452,6 +551,10 @@ func (r *virtualKeyResource) Create(ctx context.Context, req resource.CreateRequ
 	}
 	if expiry.ExpiresIn.IsUnknown() {
 		resp.Diagnostics.AddError("Unknown key expiry", "A configured expires_in must be known before minting.")
+		return
+	}
+	validateKeyMintInputs(plan.Name, expiry.ExpiresIn, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
 		return
 	}
 	if !expiry.ExpiresIn.IsNull() && !expiry.ExpiresAt.IsNull() && !expiry.ExpiresAt.IsUnknown() {
@@ -615,6 +718,10 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 		resp.Diagnostics.AddError("Invalid pending virtual key mint", "The saved mint recovery metadata could not be decoded.")
 		return
 	}
+	if pending.TokenGeneration != "" && !validTokenGeneration(pending.TokenGeneration) {
+		resp.Diagnostics.AddError("Invalid pending virtual key mint", "The saved mint token generation must be a decimal string.")
+		return
+	}
 	id := state.ID.ValueString()
 	action, placeholder := pendingMintAction(id)
 	if placeholder {
@@ -697,9 +804,13 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 			if (pending.Token == nil || *pending.Token == "") && receipt.Token != nil && *receipt.Token != "" {
 				pending.Token = receipt.Token
 				pending.TokenGeneration = receipt.generation()
+				pending.InvalidRotation = pending.InvalidRotation || receipt.invalidRotation
 				changed = true
 			} else if pending.TokenGeneration == "" && receipt.generation() != "" {
 				pending.TokenGeneration = receipt.generation()
+				changed = true
+			} else if receipt.invalidRotation && !pending.InvalidRotation {
+				pending.InvalidRotation = true
 				changed = true
 			}
 			if !pendingIssuedReady && len(receipt.Issued) > 0 && !slices.Equal(pending.Issued, receipt.Issued) {
@@ -776,9 +887,9 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 	}
 	tokenRotated := false
 	liveGen := view.generation()
-	restoreCredentials := func(token *string, tokenGen string, issued []issuedCredential) {
+	restoreCredentials := func(token *string, tokenGen string, invalidRot bool, issued []issuedCredential) {
 		if token != nil && *token != "" {
-			if tokenGen != "" && liveGen != "" && tokenGen != liveGen {
+			if invalidRot || (tokenGen != "" && liveGen != "" && tokenGen != liveGen) {
 				tokenRotated = true
 				state.Token = types.StringNull()
 			} else if state.Token.ValueString() == "" && !tokenRotated {
@@ -795,10 +906,14 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 		}
 	}
 	if minted != nil {
-		restoreCredentials(minted.Token, minted.generation(), minted.Issued)
+		restoreCredentials(minted.Token, minted.generation(), minted.invalidRotation, minted.Issued)
 	}
 	if pending.KeyID == view.ID {
-		restoreCredentials(pending.Token, pending.TokenGeneration, pending.Issued)
+		if pending.InvalidRotation && state.Token.ValueString() != "" {
+			tokenRotated = true
+			state.Token = types.StringNull()
+		}
+		restoreCredentials(pending.Token, pending.TokenGeneration, pending.InvalidRotation, pending.Issued)
 	}
 	retryReceipt := false
 	var receiptErr error
@@ -810,7 +925,7 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 		receipt, terminal, err := r.resolveMint(ctx, pending.ActionID)
 		receiptErr = err
 		if err == nil && receipt != nil && receipt.ID == id {
-			restoreCredentials(receipt.Token, receipt.generation(), receipt.Issued)
+			restoreCredentials(receipt.Token, receipt.generation(), receipt.invalidRotation, receipt.Issued)
 		}
 		retryReceipt = !terminal && missingRecoverableCredential()
 	}
@@ -818,22 +933,24 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 	if resp.Diagnostics.HasError() && len(raw) == 0 && !pending.DisableOnRecovery {
 		return
 	}
-	if generation := view.generation(); generation != "" && resp.Private != nil {
-		// Older states have no saved generation and adopt the live one.
-		var saved string
-		if prior, diags := req.Private.GetKey(ctx, keyTokenGenState); !diags.HasError() && len(prior) != 0 {
-			_ = json.Unmarshal(prior, &saved)
+	var storedTokenRotated bool
+	if liveGen != "" && resp.Private != nil {
+		prior, diags := req.Private.GetKey(ctx, keyTokenGenState)
+		resp.Diagnostics.Append(diags...)
+		if diags.HasError() {
+			return
 		}
-		if tokenRotated || (saved != "" && saved != generation && state.Token.ValueString() != "") {
-			state.Token = types.StringNull()
-			resp.Diagnostics.AddWarning("Virtual key rotated outside Terraform",
-				fmt.Sprintf("Key %s was rotated to generation %s, so the gateway rejects its stored token, which was cleared from state. Run terraform apply -replace=<resource address> to mint a token Terraform manages.", view.ID, generation))
+		var err error
+		storedTokenRotated, err = state.clearRotatedToken(liveGen, prior)
+		if err != nil {
+			resp.Diagnostics.AddError("Invalid stored token generation", err.Error())
+			return
 		}
-		resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, keyTokenGenState, encodeETag(generation))...)
-	} else if tokenRotated {
-		state.Token = types.StringNull()
+		resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, keyTokenGenState, encodeETag(liveGen))...)
+	}
+	if tokenRotated || storedTokenRotated {
 		resp.Diagnostics.AddWarning("Virtual key rotated outside Terraform",
-			fmt.Sprintf("Key %s was rotated to generation %s, so the gateway rejects its stored token, which was cleared from state. Run terraform apply -replace=<resource address> to mint a token Terraform manages.", view.ID, view.generation()))
+			fmt.Sprintf("Key %s was rotated to generation %s, so the gateway rejects its stored token, which was cleared from state. Run terraform apply -replace=<resource address> to mint a token Terraform manages.", view.ID, liveGen))
 	}
 	resp.Diagnostics.Append(resp.State.Set(stateCtx, &state)...)
 	if resp.Private != nil {
@@ -873,6 +990,13 @@ func (r *virtualKeyResource) ModifyPlan(ctx context.Context, req resource.Modify
 	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
 		return
 	}
+	// Values unknown at config validation may now be known for a replacement.
+	var plan virtualKeyModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	validateKeyMintInputs(plan.Name, plan.ExpiresIn, &resp.Diagnostics)
 	var state types.String
 	statePath := path.Root("state")
 	resp.Diagnostics.Append(req.State.GetAttribute(ctx, statePath, &state)...)
@@ -958,6 +1082,26 @@ func (r *virtualKeyResource) Update(ctx context.Context, req resource.UpdateRequ
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	if generation := view.generation(); generation != "" {
+		prior, diags := req.Private.GetKey(ctx, keyTokenGenState)
+		resp.Diagnostics.Append(diags...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		rotated, err := plan.clearRotatedToken(generation, prior)
+		if err != nil {
+			resp.Diagnostics.AddError("Invalid stored token generation", err.Error())
+			return
+		}
+		if rotated {
+			// UseStateForUnknown pinned the old token in the plan.
+			resp.Diagnostics.AddError("Virtual key rotated outside Terraform",
+				fmt.Sprintf("Key %s was rotated to generation %s. Its stored token was cleared. Refresh and create a new plan before applying.", view.ID, generation))
+		}
+		if resp.Private != nil {
+			resp.Diagnostics.Append(resp.Private.SetKey(ctx, keyTokenGenState, encodeETag(generation))...)
+		}
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 	if resp.Private != nil {
 		resp.Diagnostics.Append(resp.Private.SetKey(ctx, keyETagState, encodeETag(view.ETag))...)
@@ -1025,6 +1169,15 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 		}
 		if next.Token == nil || *next.Token == "" {
 			next.Token = prior.Token
+			if next.Rotation == nil && prior.Rotation != nil {
+				next.Rotation = prior.Rotation
+			}
+			next.invalidRotation = next.invalidRotation || prior.invalidRotation
+		} else if next.Rotation == nil && !next.invalidRotation {
+			if prior.Rotation != nil {
+				next.Rotation = prior.Rotation
+			}
+			next.invalidRotation = prior.invalidRotation
 		}
 		if issued := issuedOfKind(next.Issued, issue); issued == nil || issued.PublicID == "" || issued.Secret == "" {
 			if previous := issuedOfKind(prior.Issued, issue); previous != nil &&
@@ -1062,7 +1215,12 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 			}
 			mintGen := view.generation()
 			liveGen := readback.generation()
-			if mintGen != "" && liveGen != "" && mintGen != liveGen {
+			if view.invalidRotation {
+				// The mint response carried a malformed rotation generation, so we cannot
+				// prove the minted token still matches the live key on readback.
+				readback.Token = nil
+				readback.tokenRotated = true
+			} else if mintGen != "" && liveGen != "" && mintGen != liveGen {
 				readback.Token = nil
 				readback.tokenRotated = true
 			} else {
@@ -1076,7 +1234,13 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 			pending.KeyID = view.ID
 			pending.Token, pending.Issued = view.Token, view.Issued
 			pending.TokenGeneration = view.generation()
+			pending.InvalidRotation = view.invalidRotation
 			view.Token, view.Issued = nil, nil
+			return view, pending, readbackErr
+		}
+		if view.invalidRotation {
+			pending.KeyID = view.ID
+			pending.InvalidRotation = true
 			return view, pending, readbackErr
 		}
 		return view, pendingKeyMint{}, readbackErr
@@ -1099,6 +1263,10 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 			}
 			if view != nil && view.hasKeyMetadata() && !replay.hasKeyMetadata() {
 				view.Token, view.Issued = replay.Token, replay.Issued
+				if replay.Rotation != nil {
+					view.Rotation = replay.Rotation
+				}
+				view.invalidRotation = view.invalidRotation || replay.invalidRotation
 			} else {
 				view = replay
 			}
@@ -1113,6 +1281,10 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 			preserveCredential(minted, view)
 			if view != nil && view.hasKeyMetadata() && !minted.hasKeyMetadata() {
 				view.Token, view.Issued = minted.Token, minted.Issued
+				if minted.Rotation != nil {
+					view.Rotation = minted.Rotation
+				}
+				view.invalidRotation = view.invalidRotation || minted.invalidRotation
 				return finish(view, true)
 			}
 			return finish(minted, true)
@@ -1153,9 +1325,14 @@ func (r *virtualKeyResource) resolveMint(ctx context.Context, action string) (*k
 				return nil, true, nil
 			}
 			var minted keyView
-			if receipt.State == "applied" && receipt.Status == http.StatusCreated && json.Unmarshal(receipt.Response, &minted) == nil &&
-				gatewayKeyID(minted.ID) {
-				return &minted, true, nil
+			if receipt.State == "applied" && receipt.Status == http.StatusCreated {
+				decodeErr := json.Unmarshal(receipt.Response, &minted)
+				if gatewayKeyID(minted.ID) {
+					if decodeErr != nil {
+						minted.createdAtPresent = false
+					}
+					return &minted, true, nil
+				}
 			}
 		}
 	}
@@ -1491,7 +1668,7 @@ func (r *virtualKeyResource) disableMintedKey(ctx context.Context, state virtual
 			return updated, false
 		}
 	}
-	if r.revokeMintedKey(ctx, id, version, addError) {
+	if r.revokeMintedKey(ctx, id, etag, addError) {
 		addError("Virtual key revoked after disable failure", fmt.Sprintf("Key %s was revoked because the requested disable could not be confirmed.", id))
 		return nil, true
 	}
@@ -1520,7 +1697,7 @@ func (r *virtualKeyResource) revokeMintedKey(ctx context.Context, id, etag strin
 
 func (r *virtualKeyResource) deleteKey(ctx context.Context, id, etag string) error {
 	if !strongETag(etag) {
-		etag = ""
+		return errors.New("no verified strong ETag for deletion. The key may still be enabled. Refresh and review it before retrying cleanup")
 	}
 	response, err := r.client.doIfMatch(ctx, http.MethodDelete, virtualKeyPath(id), nil, etag)
 	if response.versionConflict() {

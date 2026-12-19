@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -15,6 +16,55 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
+
+func TestHookSettingsLimits(t *testing.T) {
+	ctx := context.Background()
+	var r hookResource
+	var schema resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &schema)
+	const prefix = `{"credential":"private`
+	padding := strings.Repeat("x", (64<<10)-len(prefix)-len(`"}`))
+	keys := make([]string, 257)
+	for i := range keys {
+		keys[i] = fmt.Sprintf(`"private%d":true`, i)
+	}
+	for _, tc := range []struct {
+		name      string
+		settings  string
+		wantError string
+	}{
+		{"64 KiB", prefix + padding + `"}`, ""},
+		{"64 KiB plus one byte", prefix + padding + `x"}`, "Invalid hook configuration"},
+		{"256 keys", "{" + strings.Join(keys[:256], ",") + "}", ""},
+		{"257 keys", "{" + strings.Join(keys, ",") + "}", "Invalid hook configuration"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := nullHookModel("observer")
+			model.Module = types.StringValue("observer")
+			model.Kind = types.StringValue("gate")
+			model.Settings = types.StringValue(tc.settings)
+			state := tfsdk.State{Schema: schema.Schema}
+			assertDiagnostic(t, state.Set(ctx, &model), "")
+			config := tfsdk.Config{Schema: state.Schema, Raw: state.Raw}
+			var response resource.ValidateConfigResponse
+			r.ValidateConfig(ctx, resource.ValidateConfigRequest{Config: config}, &response)
+			assertDiagnostic(t, response.Diagnostics, tc.wantError)
+			for _, diagnostic := range response.Diagnostics {
+				if strings.Contains(diagnostic.Detail(), "private") {
+					t.Fatal("diagnostic exposed sensitive settings")
+				}
+			}
+			cfg, err := r.buildCfg(&model)
+			if tc.wantError != "" {
+				if err == nil || cfg.Settings != nil || strings.Contains(err.Error(), "private") {
+					t.Fatal("expected rejection without exposing settings")
+				}
+			} else if err != nil || string(cfg.Settings) != tc.settings {
+				t.Fatal("expected settings at the limit to be preserved")
+			}
+		})
+	}
+}
 
 // An unrelated change makes an omitted Optional+Computed settings attribute
 // unknown in the framework plan. Only configuration distinguishes that case
@@ -35,6 +85,7 @@ func TestHookUpdateUnknownSettings(t *testing.T) {
 		wantPuts     int32
 	}{
 		{"omitted_preserves_prior", types.StringNull(), types.StringUnknown(), `["credential","threshold"]`, originalVersion, originalVersion, priorJSON, "", 1},
+		{"omitted_oversized_prior", types.StringNull(), types.StringUnknown(), `["credential","threshold"]`, originalVersion, originalVersion, "", "Hook settings cannot be preserved", 0},
 		{"omitted_remote_keys_changed", types.StringNull(), types.StringUnknown(), `["credential","new_key"]`, originalVersion, originalVersion, "", "Hook settings cannot be preserved", 0},
 		{"same_keys_new_generation", types.StringNull(), types.StringUnknown(), `["credential","threshold"]`, nextVersion, originalVersion, "", "Hook settings generation changed", 0},
 		{"same_keys_unknown_generation", types.StringNull(), types.StringUnknown(), `["credential","threshold"]`, originalVersion, "", "", "Hook settings generation changed", 0},
@@ -100,6 +151,9 @@ func TestHookUpdateUnknownSettings(t *testing.T) {
 			prior.Kind = types.StringValue("gate")
 			prior.Module = types.StringValue("observer")
 			prior.Settings = types.StringValue(priorJSON)
+			if tc.name == "omitted_oversized_prior" {
+				prior.Settings = types.StringValue(strings.Replace(priorJSON, "private", strings.Repeat("x", 64<<10), 1))
+			}
 			prior.Priority = types.Int64Value(3)
 			state := tfsdk.State{Schema: schemaResponse.Schema}
 			if diagnostics := state.Set(ctx, &prior); diagnostics.HasError() {
