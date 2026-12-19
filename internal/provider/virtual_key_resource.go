@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -201,6 +200,8 @@ func (v *keyView) UnmarshalJSON(raw []byte) error {
 		var rot keyRotationView
 		if bytes.Equal(bytes.TrimSpace(rawRot), []byte("null")) || json.Unmarshal(rawRot, &rot) != nil || !validTokenGeneration(rot.Generation) {
 			v.invalidRotation = true
+		} else {
+			v.Rotation = &rot
 		}
 	}
 	type metadata keyView
@@ -217,13 +218,8 @@ func (v *keyView) UnmarshalJSON(raw []byte) error {
 	}
 	// A partial mint response can still supply the ID and once-only token.
 	// Expose rotation metadata only after its generation has been validated.
-	if wire.Rotation != nil {
-		var rot keyRotationView
-		if bytes.Equal(bytes.TrimSpace(wire.Rotation), []byte("null")) || json.Unmarshal(wire.Rotation, &rot) != nil || !validTokenGeneration(rot.Generation) {
-			v.invalidRotation = true
-			return errors.New("the gateway token generation must be a decimal string")
-		}
-		v.Rotation = &rot
+	if v.invalidRotation {
+		return errors.New("the gateway token generation must be a decimal string")
 	}
 	v.groupPresent = wire.Group != nil
 	v.poolsPresent = wire.AllowedPools != nil
@@ -441,25 +437,29 @@ func (r *virtualKeyResource) Schema(_ context.Context, _ resource.SchemaRequest,
 
 var keyDurationSeconds = map[byte]uint64{'d': 86400, 'h': 3600, 'm': 60, 's': 1}
 
+const maxKeyDurationSeconds = 3650 * 86400
+
 func validKeyDuration(duration string) bool {
 	if len(duration) < 2 {
 		return false
 	}
 	unit := keyDurationSeconds[duration[len(duration)-1]]
 	amount, err := strconv.ParseUint(duration[:len(duration)-1], 10, 64)
-	// The gateway rejects zero lifetimes and adds the lifetime to Unix time. Divide
-	// the remaining Terraform int64 range first so neither scaling nor addition can overflow.
-	return err == nil && unit != 0 && amount > 0 && amount <= uint64(math.MaxInt64-time.Now().Unix())/unit
+	// The gateway rejects zero lifetimes and lifetimes longer than 3650 days, and adds the
+	// lifetime to Unix time. Divide both limits first so neither scaling nor addition can overflow.
+	return err == nil && unit != 0 && amount > 0 &&
+		amount <= maxKeyDurationSeconds/unit &&
+		amount <= uint64(math.MaxInt64-time.Now().Unix())/unit
 }
 
 func validateKeyMintInputs(name, expiresIn types.String, diags *diag.Diagnostics) {
 	if !name.IsNull() && !name.IsUnknown() {
-		if name.ValueString() == "" || utf8.RuneCountInString(name.ValueString()) > 256 {
-			diags.AddAttributeError(path.Root("name"), "Invalid name", "Virtual key names must be between 1 and 256 characters.")
+		if name.ValueString() == "" || len(name.ValueString()) > 256 {
+			diags.AddAttributeError(path.Root("name"), "Invalid name", "Virtual key names must be between 1 and 256 UTF-8 bytes.")
 		}
 	}
 	if !expiresIn.IsNull() && !expiresIn.IsUnknown() && !validKeyDuration(expiresIn.ValueString()) {
-		diags.AddAttributeError(path.Root("expires_in"), "Invalid expires_in", "Use a positive whole number followed by d, h, m, or s (for example, 7d or 30m). The resulting Unix expiry must fit in a signed 64-bit integer.")
+		diags.AddAttributeError(path.Root("expires_in"), "Invalid expires_in", "Use a positive whole number followed by d, h, m, or s up to 3650d (for example, 7d or 30m).")
 	}
 }
 
@@ -889,7 +889,7 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 	liveGen := view.generation()
 	restoreCredentials := func(token *string, tokenGen string, invalidRot bool, issued []issuedCredential) {
 		if token != nil && *token != "" {
-			if (invalidRot && liveGen != "") || (tokenGen != "" && liveGen != "" && tokenGen != liveGen) {
+			if invalidRot || (tokenGen != "" && liveGen != "" && tokenGen != liveGen) {
 				tokenRotated = true
 				state.Token = types.StringNull()
 			} else if state.Token.ValueString() == "" && !tokenRotated {
@@ -909,7 +909,7 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 		restoreCredentials(minted.Token, minted.generation(), minted.invalidRotation, minted.Issued)
 	}
 	if pending.KeyID == view.ID {
-		if pending.InvalidRotation && liveGen != "" && state.Token.ValueString() != "" {
+		if pending.InvalidRotation && state.Token.ValueString() != "" {
 			tokenRotated = true
 			state.Token = types.StringNull()
 		}
@@ -1215,9 +1215,9 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 			}
 			mintGen := view.generation()
 			liveGen := readback.generation()
-			if view.invalidRotation && liveGen != "" {
+			if view.invalidRotation {
 				// The mint response carried a malformed rotation generation, so we cannot
-				// prove the minted token still matches the live generation on readback.
+				// prove the minted token still matches the live key on readback.
 				readback.Token = nil
 				readback.tokenRotated = true
 			} else if mintGen != "" && liveGen != "" && mintGen != liveGen {
