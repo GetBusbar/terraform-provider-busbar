@@ -1,6 +1,6 @@
 #!/bin/sh
 # Runner pool tag guard (invoked by ci-pool-tags). Verifies that:
-#  - ci-pool-tags runs on the base nix class;
+#  - ci-pool-tags runs on the base native class;
 #  - default.tags declares a clean base tag;
 #  - no retired -protected runner tags or BUSBAR_POOL_SUFFIX/BUSBAR_POOL_GUARD_TAG variables remain.
 set -eu
@@ -9,8 +9,8 @@ f="${1:-.gitlab-ci.yml}"
 awk '
   /^ci-pool-tags:/ { guard = 1; next }
   /^[^[:space:]#]/ { guard = 0 }
-  guard && /^  tags: \["nix"\]/ { routed = 1 }
-  END { if (!routed) { print "FAIL: ci-pool-tags requires the base nix runner tag"; exit 1 } }
+  guard && /^  tags: \["native"\]/ { routed = 1 }
+  END { if (!routed) { print "FAIL: ci-pool-tags requires the base native runner tag"; exit 1 } }
 ' "$f"
 
 default_tags=$(awk '
