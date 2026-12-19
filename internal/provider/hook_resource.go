@@ -1124,6 +1124,15 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 				"The gateway must return the requested hook name. The gateway may already have applied the hook update; refresh and re-apply to confirm.",
 			)
 			return
+		} else if (cfg.Groups != nil && !slices.Equal(view.Groups, *cfg.Groups)) ||
+			(cfg.Signals != nil && !slices.Equal(view.Signals, *cfg.Signals)) {
+			r.client.invalidateHookNames()
+			clearStoredSettings()
+			resp.Diagnostics.AddError(
+				"Mismatched hook response",
+				"The gateway response did not confirm the requested hook groups or signals. Refresh and re-apply to reconcile state.",
+			)
+			return
 		}
 	}
 

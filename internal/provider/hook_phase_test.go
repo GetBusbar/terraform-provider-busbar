@@ -183,7 +183,12 @@ func TestHookPhaseRequestsAndReadback(t *testing.T) {
 					if calls > mutationCall && tc.readPhaseJSON != "" {
 						phaseJSON, firesJSON = tc.readPhaseJSON, tc.readFiresJSON
 					}
-					_, _ = io.WriteString(w, `{"prompt":"no","user":"no","priority":0,"on_error":"reject","on_empty":null,"timeout_ms":0,"default":false,"global":false,"groups":[],"signals":[],"settings_keys":[],"attachments":[],"name":"observer","kind":"tap","transport":{"kind":"plugin","target":"observer"},"phase":`+phaseJSON+`,"fires_at":`+firesJSON+`}`)
+					groupsJSON, signalsJSON := `[]`, `[]`
+					if method == http.MethodPut {
+						groupsJSON = `["team-a","team-b"]`
+						signalsJSON = `["candidate_latency_p95_ms","candidate_route_cost"]`
+					}
+					_, _ = io.WriteString(w, `{"prompt":"no","user":"no","priority":0,"on_error":"reject","on_empty":null,"timeout_ms":0,"default":false,"global":false,"groups":`+groupsJSON+`,"signals":`+signalsJSON+`,"settings_keys":[],"attachments":[],"name":"observer","kind":"tap","transport":{"kind":"plugin","target":"observer"},"phase":`+phaseJSON+`,"fires_at":`+firesJSON+`}`)
 				}))
 				defer server.Close()
 				var r hookResource

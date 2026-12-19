@@ -193,6 +193,16 @@ type keyView struct {
 }
 
 func (v *keyView) UnmarshalJSON(raw []byte) error {
+	var rawFields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &rawFields); err != nil {
+		return err
+	}
+	if rawRot, hasRot := rawFields["rotation"]; hasRot {
+		var rot keyRotationView
+		if bytes.Equal(bytes.TrimSpace(rawRot), []byte("null")) || json.Unmarshal(rawRot, &rot) != nil || !validTokenGeneration(rot.Generation) {
+			v.invalidRotation = true
+		}
+	}
 	type metadata keyView
 	wire := struct {
 		*metadata
@@ -207,9 +217,9 @@ func (v *keyView) UnmarshalJSON(raw []byte) error {
 	}
 	// A partial mint response can still supply the ID and once-only token.
 	// Expose rotation metadata only after its generation has been validated.
-	if wire.Rotation != nil && !bytes.Equal(bytes.TrimSpace(wire.Rotation), []byte("null")) {
+	if wire.Rotation != nil {
 		var rot keyRotationView
-		if err := json.Unmarshal(wire.Rotation, &rot); err != nil || !validTokenGeneration(rot.Generation) {
+		if bytes.Equal(bytes.TrimSpace(wire.Rotation), []byte("null")) || json.Unmarshal(wire.Rotation, &rot) != nil || !validTokenGeneration(rot.Generation) {
 			v.invalidRotation = true
 			return errors.New("the gateway token generation must be a decimal string")
 		}
@@ -899,6 +909,10 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 		restoreCredentials(minted.Token, minted.generation(), minted.invalidRotation, minted.Issued)
 	}
 	if pending.KeyID == view.ID {
+		if pending.InvalidRotation && liveGen != "" && state.Token.ValueString() != "" {
+			tokenRotated = true
+			state.Token = types.StringNull()
+		}
 		restoreCredentials(pending.Token, pending.TokenGeneration, pending.InvalidRotation, pending.Issued)
 	}
 	retryReceipt := false
@@ -1155,6 +1169,15 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 		}
 		if next.Token == nil || *next.Token == "" {
 			next.Token = prior.Token
+			if next.Rotation == nil && prior.Rotation != nil {
+				next.Rotation = prior.Rotation
+			}
+			next.invalidRotation = next.invalidRotation || prior.invalidRotation
+		} else if next.Rotation == nil && !next.invalidRotation {
+			if prior.Rotation != nil {
+				next.Rotation = prior.Rotation
+			}
+			next.invalidRotation = prior.invalidRotation
 		}
 		if issued := issuedOfKind(next.Issued, issue); issued == nil || issued.PublicID == "" || issued.Secret == "" {
 			if previous := issuedOfKind(prior.Issued, issue); previous != nil &&
@@ -1215,6 +1238,11 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 			view.Token, view.Issued = nil, nil
 			return view, pending, readbackErr
 		}
+		if view.invalidRotation {
+			pending.KeyID = view.ID
+			pending.InvalidRotation = true
+			return view, pending, readbackErr
+		}
 		return view, pendingKeyMint{}, readbackErr
 	}
 	if hasCredential(view) {
@@ -1235,6 +1263,10 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 			}
 			if view != nil && view.hasKeyMetadata() && !replay.hasKeyMetadata() {
 				view.Token, view.Issued = replay.Token, replay.Issued
+				if replay.Rotation != nil {
+					view.Rotation = replay.Rotation
+				}
+				view.invalidRotation = view.invalidRotation || replay.invalidRotation
 			} else {
 				view = replay
 			}
@@ -1249,6 +1281,10 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 			preserveCredential(minted, view)
 			if view != nil && view.hasKeyMetadata() && !minted.hasKeyMetadata() {
 				view.Token, view.Issued = minted.Token, minted.Issued
+				if minted.Rotation != nil {
+					view.Rotation = minted.Rotation
+				}
+				view.invalidRotation = view.invalidRotation || minted.invalidRotation
 				return finish(view, true)
 			}
 			return finish(minted, true)
@@ -1289,9 +1325,14 @@ func (r *virtualKeyResource) resolveMint(ctx context.Context, action string) (*k
 				return nil, true, nil
 			}
 			var minted keyView
-			if receipt.State == "applied" && receipt.Status == http.StatusCreated && json.Unmarshal(receipt.Response, &minted) == nil &&
-				gatewayKeyID(minted.ID) {
-				return &minted, true, nil
+			if receipt.State == "applied" && receipt.Status == http.StatusCreated {
+				decodeErr := json.Unmarshal(receipt.Response, &minted)
+				if gatewayKeyID(minted.ID) {
+					if decodeErr != nil {
+						minted.createdAtPresent = false
+					}
+					return &minted, true, nil
+				}
 			}
 		}
 	}
