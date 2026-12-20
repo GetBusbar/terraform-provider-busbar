@@ -181,7 +181,9 @@ func (v *hookView) validate() error {
 			return fmt.Errorf("hook plugin transport must specify a non-empty target")
 		}
 	case "none":
-		// Compiled-in hooks have no plugin transport.
+		if target != nil {
+			return fmt.Errorf("hook transport target must be null when kind is none")
+		}
 	default:
 		return fmt.Errorf("hook transport kind must be plugin or none")
 	}
@@ -1291,28 +1293,17 @@ func (r *hookResource) ImportState(ctx context.Context, req resource.ImportState
 	resource.ImportStatePassthroughID(ctx, path.Root("name"), req, resp)
 }
 
-// applyHookView folds a HookView projection back onto the model. The read shape
-// collapses socket/webhook into transport{kind,target}, so split it back out.
+// applyHookView folds a validated HookView projection back onto the model.
 func applyHookView(m *hookModel, v *hookView) {
 	var target, onEmpty *string
 	_ = json.Unmarshal(v.Transport.Target, &target)
 	_ = json.Unmarshal(v.OnEmpty, &onEmpty)
 	m.Name = types.StringValue(v.Name)
 	m.Kind = types.StringValue(*v.Kind)
-	switch v.Transport.Kind {
-	case "plugin":
-		// Only overwrite Module when the server provides a non-nil target;
-		// a nil target would null out the Required attribute.
-		if target != nil {
-			m.Module = types.StringValue(*target)
-		}
-		m.Socket = types.StringNull()
-		m.Webhook = types.StringNull()
-	case "none":
-		m.Module = types.StringNull()
-		m.Socket = types.StringNull()
-		m.Webhook = types.StringNull()
-	}
+	// Validation guarantees a plugin name for plugin and null for none.
+	m.Module = optString(target)
+	m.Socket = types.StringNull()
+	m.Webhook = types.StringNull()
 	m.TimeoutMS = types.NumberValue(new(big.Float).SetUint64(*v.TimeoutMS))
 	m.OnError = types.StringValue(*v.OnError)
 	m.OnEmpty = optString(onEmpty)
