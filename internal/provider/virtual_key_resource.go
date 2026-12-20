@@ -209,6 +209,7 @@ func (v *keyView) UnmarshalJSON(raw []byte) error {
 		*metadata
 		Group        json.RawMessage `json:"group"`
 		AllowedPools json.RawMessage `json:"allowed_pools"`
+		Labels       json.RawMessage `json:"labels"`
 		ExpiresAt    json.RawMessage `json:"expires_at"`
 		CreatedAt    *uint64         `json:"created_at"`
 		Rotation     json.RawMessage `json:"rotation"`
@@ -233,8 +234,26 @@ func (v *keyView) UnmarshalJSON(raw []byte) error {
 			return err
 		}
 	}
+	// Decode collections after the ID and once-only mint fields, regardless of JSON member order.
+	if wire.Labels != nil {
+		v.Labels = nil
+		var labels map[string]*string
+		if err := json.Unmarshal(wire.Labels, &labels); err != nil {
+			return err
+		}
+		if labels != nil {
+			result := make(map[string]string, len(labels))
+			for name, value := range labels {
+				if value == nil {
+					return errors.New("virtual key label values must be strings")
+				}
+				result[name] = *value
+			}
+			v.Labels = result
+		}
+	}
 	if v.poolsPresent {
-		if err := json.Unmarshal(wire.AllowedPools, &v.AllowedPools); err != nil {
+		if err := json.Unmarshal(wire.AllowedPools, (*wireStrings)(&v.AllowedPools)); err != nil {
 			return err
 		}
 	}

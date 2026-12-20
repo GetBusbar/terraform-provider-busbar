@@ -150,16 +150,16 @@ type hookView struct {
 	Prompt       *string           `json:"prompt"`
 	User         *string           `json:"user"`
 	Priority     *int64            `json:"priority"`
-	Phase        []string          `json:"phase"`
+	Phase        wireStrings       `json:"phase"`
 	OnError      *string           `json:"on_error"`
 	OnEmpty      json.RawMessage   `json:"on_empty"`
 	Default      *bool             `json:"default"`
 	TimeoutMS    *uint64           `json:"timeout_ms"`
 	Global       *bool             `json:"global"`
-	Groups       []string          `json:"groups"`
-	Signals      []string          `json:"signals"`
-	SettingsKeys []string          `json:"settings_keys"`
-	FiresAt      []string          `json:"fires_at"`
+	Groups       wireStrings       `json:"groups"`
+	Signals      wireStrings       `json:"signals"`
+	SettingsKeys wireStrings       `json:"settings_keys"`
+	FiresAt      wireStrings       `json:"fires_at"`
 	Attachments  []json.RawMessage `json:"attachments"`
 }
 
@@ -1034,7 +1034,7 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	}
 	if cfg.Phase == nil {
 		if plan.Phase.IsUnknown() {
-			cfg.Phase = &existing.Phase
+			cfg.Phase = (*[]string)(&existing.Phase)
 		} else {
 			empty := []string{}
 			cfg.Phase = &empty
@@ -1055,8 +1055,8 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 			cfg.Default = &dflt
 		}
 	}
-	cfg.Groups = &existing.Groups
-	cfg.Signals = &existing.Signals
+	cfg.Groups = (*[]string)(&existing.Groups)
+	cfg.Signals = (*[]string)(&existing.Signals)
 	body := putHookReq{Config: cfg}
 
 	httpResp, err := r.client.doIfMatch(ctx, http.MethodPut, hookPath(plan.Name.ValueString()), body, current.ETag)

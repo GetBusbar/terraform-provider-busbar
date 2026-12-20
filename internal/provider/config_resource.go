@@ -63,9 +63,9 @@ type configModel struct {
 
 // applyConfigView is the POST /config/apply response (busbar ConfigApplyView).
 type applyConfigView struct {
-	Applied       *bool    `json:"applied"`
-	Note          string   `json:"note"`
-	ReloadToApply []string `json:"reload_to_apply"`
+	Applied       *bool       `json:"applied"`
+	Note          string      `json:"note"`
+	ReloadToApply wireStrings `json:"reload_to_apply"`
 }
 
 // GET /config reports the durable generation alongside the schema version.
@@ -399,8 +399,14 @@ func (r *configResource) fetchConfig(ctx context.Context) (effectiveConfigView, 
 	if response.StatusCode != http.StatusOK {
 		return view, "", fmt.Errorf("GET /api/v1/admin/config returned %d: %s", response.StatusCode, response.errorMessage())
 	}
-	err = response.decode(&view)
-	return view, response.ETag, err
+	var document *effectiveConfigView
+	if err := response.decode(&document); err != nil {
+		return view, "", err
+	}
+	if document == nil {
+		return view, "", fmt.Errorf("GET /api/v1/admin/config returned null instead of an object")
+	}
+	return *document, response.ETag, nil
 }
 
 func (r *configResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
