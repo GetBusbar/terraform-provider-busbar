@@ -509,3 +509,68 @@ func TestProtocolVirtualKeyGroupChangesInPlace(t *testing.T) {
 		t.Fatalf("POSTs = %d, PATCHes = %d, want 1 and 2", posts.Load(), patches.Load())
 	}
 }
+
+func TestRevokedRefreshDiscardsCredentials(t *testing.T) {
+	for _, tc := range []struct{ name, body, generation string }{
+		{"minimal", `{"id":"vk_1","state":"revoked"}`, ""},
+		{"rotated", `{"id":"vk_1","name":"key","enabled":false,"state":"revoked","created_at":10,"allowed_pools":null,"group":null,"expires_at":null,"labels":{},"rotation":{"generation":"2"}}`, "2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			transport := mutationTestTransport(func(req *http.Request) (*http.Response, error) {
+				if req.Method != http.MethodGet || req.URL.Path != adminPrefix+"/keys/vk_1" {
+					t.Fatalf("unexpected request %s %s", req.Method, req.URL.Path)
+				}
+				return round4Response(http.StatusOK, `"key.2"`, tc.body), nil
+			})
+			var r virtualKeyResource
+			r.client = newAdminClient("http://gateway.example", "token", &http.Client{Transport: transport})
+			model := round4ActiveKey("vk_1")
+			model.Token = types.StringValue("signed")
+			model.IssuedPublicID = types.StringValue("public")
+			model.IssuedSecret = types.StringValue("secret")
+			state := round4KeyState(t, model)
+			read := resource.ReadResponse{State: state}
+			initializePrivate(&read.Private)
+			if diags := read.Private.SetKey(ctx, keyTokenGenState, encodeETag("1")); diags.HasError() {
+				t.Fatal(diags)
+			}
+			r.Read(ctx, resource.ReadRequest{State: state, Private: read.Private}, &read)
+			assertDiagnostic(t, read.Diagnostics, "")
+			if diags := read.State.Get(ctx, &model); diags.HasError() {
+				t.Fatal(diags)
+			}
+			if !model.Token.IsNull() || !model.IssuedPublicID.IsNull() || !model.IssuedSecret.IsNull() {
+				t.Error("revoked key retained credentials")
+			}
+			if model.ID.ValueString() != "vk_1" || model.State.ValueString() != "revoked" || !model.Enabled.Equal(types.BoolValue(false)) {
+				t.Error("lost revoked key identity or disposition")
+			}
+			if raw, diags := read.Private.GetKey(ctx, keyTokenGenState); diags.HasError() || string(raw) != string(encodeETag(tc.generation)) {
+				t.Errorf("saved generation = %s, want %s", raw, tc.generation)
+			}
+			if tc.generation != "" {
+				if warnings := read.Diagnostics.Warnings(); len(warnings) != 1 || warnings[0].Summary() != "Virtual key rotated outside Terraform" {
+					t.Errorf("missing rotation warning: %v", warnings)
+				}
+			}
+		})
+	}
+}
+
+func TestUnknownHookTransportPreservesModule(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"name":"observer","kind":"gate","transport":{"kind":"future","target":"observer"},"prompt":"no","user":"no","priority":0,"on_error":"nothing","on_empty":null,"timeout_ms":1,"default":false,"global":false,"phase":[],"fires_at":[],"groups":[],"signals":[],"settings_keys":[],"attachments":[]}`)
+	}))
+	defer server.Close()
+	ctx := context.Background()
+	var r hookResource
+	r.client = newAdminClient(server.URL, "token", server.Client())
+	state := observerState(t, &r)
+	read := resource.ReadResponse{State: state}
+	r.Read(ctx, resource.ReadRequest{State: state}, &read)
+	assertDiagnostic(t, read.Diagnostics, "Incomplete hook response")
+	if !read.State.Raw.Equal(state.Raw) {
+		t.Fatal("unknown transport changed hook state")
+	}
+}
