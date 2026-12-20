@@ -175,8 +175,15 @@ func (v *hookView) validate() error {
 	if json.Unmarshal(v.OnEmpty, &onEmpty) != nil || json.Unmarshal(v.Transport.Target, &target) != nil {
 		return fmt.Errorf("hook on_empty and transport.target must be strings or null")
 	}
-	if v.Transport.Kind == "plugin" && (target == nil || *target == "") {
-		return fmt.Errorf("hook plugin transport must specify a non-empty target")
+	switch v.Transport.Kind {
+	case "plugin":
+		if target == nil || *target == "" {
+			return fmt.Errorf("hook plugin transport must specify a non-empty target")
+		}
+	case "none":
+		// Compiled-in hooks have no plugin transport.
+	default:
+		return fmt.Errorf("hook transport kind must be plugin or none")
 	}
 	return nil
 }
@@ -1301,9 +1308,7 @@ func applyHookView(m *hookModel, v *hookView) {
 		}
 		m.Socket = types.StringNull()
 		m.Webhook = types.StringNull()
-	default:
-		// HookTransportView only admits "plugin" or "none" in 1.6.0; clear Module
-		// when no plugin transport is attached.
+	case "none":
 		m.Module = types.StringNull()
 		m.Socket = types.StringNull()
 		m.Webhook = types.StringNull()

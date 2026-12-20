@@ -880,6 +880,29 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 		resp.Diagnostics.AddError("Failed to read virtual key", err.Error())
 		return
 	}
+	liveGen := view.generation()
+	refreshGeneration := func(tokenRotated bool) bool {
+		var storedTokenRotated bool
+		if liveGen != "" && resp.Private != nil {
+			prior, diags := req.Private.GetKey(ctx, keyTokenGenState)
+			resp.Diagnostics.Append(diags...)
+			if diags.HasError() {
+				return false
+			}
+			var err error
+			storedTokenRotated, err = state.clearRotatedToken(liveGen, prior)
+			if err != nil {
+				resp.Diagnostics.AddError("Invalid stored token generation", err.Error())
+				return false
+			}
+			resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, keyTokenGenState, encodeETag(liveGen))...)
+		}
+		if tokenRotated || storedTokenRotated {
+			resp.Diagnostics.AddWarning("Virtual key rotated outside Terraform",
+				fmt.Sprintf("Key %s was rotated to generation %s, so the gateway rejects its stored token, which was cleared from state. Run terraform apply -replace=<resource address> to mint a token Terraform manages.", view.ID, liveGen))
+		}
+		return true
+	}
 	if view.State == "revoked" {
 		// A revoked projection can omit metadata. Keep the prior values
 		// in that case, but always retain the ID and version for deletion.
@@ -889,8 +912,15 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 		state.ID = types.StringValue(view.ID)
 		state.State = types.StringValue(view.State)
 		state.Enabled = types.BoolValue(false)
-		if resp.Diagnostics.HasError() {
+		if resp.Diagnostics.HasError() || !refreshGeneration(false) {
 			return
+		}
+		// A minimal revocation can omit rotation. No prior credential is usable.
+		state.Token = types.StringNull()
+		state.IssuedPublicID = types.StringNull()
+		state.IssuedSecret = types.StringNull()
+		if liveGen == "" && resp.Private != nil {
+			resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, keyTokenGenState, nil)...)
 		}
 		resp.Diagnostics.Append(resp.State.Set(stateCtx, &state)...)
 		if recovering {
@@ -905,7 +935,6 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 		return
 	}
 	tokenRotated := false
-	liveGen := view.generation()
 	restoreCredentials := func(token *string, tokenGen string, invalidRot bool, issued []issuedCredential) {
 		if token != nil && *token != "" {
 			if invalidRot || (tokenGen != "" && liveGen != "" && tokenGen != liveGen) {
@@ -952,24 +981,8 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 	if resp.Diagnostics.HasError() && len(raw) == 0 && !pending.DisableOnRecovery {
 		return
 	}
-	var storedTokenRotated bool
-	if liveGen != "" && resp.Private != nil {
-		prior, diags := req.Private.GetKey(ctx, keyTokenGenState)
-		resp.Diagnostics.Append(diags...)
-		if diags.HasError() {
-			return
-		}
-		var err error
-		storedTokenRotated, err = state.clearRotatedToken(liveGen, prior)
-		if err != nil {
-			resp.Diagnostics.AddError("Invalid stored token generation", err.Error())
-			return
-		}
-		resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, keyTokenGenState, encodeETag(liveGen))...)
-	}
-	if tokenRotated || storedTokenRotated {
-		resp.Diagnostics.AddWarning("Virtual key rotated outside Terraform",
-			fmt.Sprintf("Key %s was rotated to generation %s, so the gateway rejects its stored token, which was cleared from state. Run terraform apply -replace=<resource address> to mint a token Terraform manages.", view.ID, liveGen))
+	if !refreshGeneration(tokenRotated) {
+		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(stateCtx, &state)...)
 	if resp.Private != nil {
