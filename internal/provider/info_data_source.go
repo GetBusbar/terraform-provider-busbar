@@ -59,9 +59,9 @@ type infoResponse struct {
 	DeploymentID     *string         `json:"deployment_id"`
 	Incarnation      json.RawMessage `json:"incarnation"`
 	Build            struct {
-		AuthModules   []string `json:"auth_modules"`
-		HookPlugins   []string `json:"hook_plugins"`
-		WeightedFloor *bool    `json:"weighted_floor"`
+		AuthModules   wireStrings `json:"auth_modules"`
+		HookPlugins   wireStrings `json:"hook_plugins"`
+		WeightedFloor *bool       `json:"weighted_floor"`
 	} `json:"build"`
 	Crypto struct {
 		ValidatedMode *bool           `json:"validated_mode"`

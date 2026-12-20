@@ -152,6 +152,8 @@ func TestHookReadRequiresCompleteProjection(t *testing.T) {
 		{"name_only", `{"name":"observer"}`, "Incomplete hook response"},
 		{"missing_nullable_on_empty", strings.Replace(observerView, `"on_empty":null,`, "", 1), "Incomplete hook response"},
 		{"missing_nullable_transport_target", strings.Replace(observerView, `,"target":"observer"`, "", 1), "Incomplete hook response"},
+		{"none_with_target", strings.Replace(observerView, `"kind":"plugin"`, `"kind":"none"`, 1), "Incomplete hook response"},
+		{"none_with_empty_target", strings.Replace(observerView, `"kind":"plugin","target":"observer"`, `"kind":"none","target":""`, 1), "Incomplete hook response"},
 		{"zero_values", strings.Replace(observerView, `"priority":9`, `"priority":0`, 1), ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

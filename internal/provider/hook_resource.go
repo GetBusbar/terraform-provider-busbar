@@ -150,16 +150,16 @@ type hookView struct {
 	Prompt       *string           `json:"prompt"`
 	User         *string           `json:"user"`
 	Priority     *int64            `json:"priority"`
-	Phase        []string          `json:"phase"`
+	Phase        wireStrings       `json:"phase"`
 	OnError      *string           `json:"on_error"`
 	OnEmpty      json.RawMessage   `json:"on_empty"`
 	Default      *bool             `json:"default"`
 	TimeoutMS    *uint64           `json:"timeout_ms"`
 	Global       *bool             `json:"global"`
-	Groups       []string          `json:"groups"`
-	Signals      []string          `json:"signals"`
-	SettingsKeys []string          `json:"settings_keys"`
-	FiresAt      []string          `json:"fires_at"`
+	Groups       wireStrings       `json:"groups"`
+	Signals      wireStrings       `json:"signals"`
+	SettingsKeys wireStrings       `json:"settings_keys"`
+	FiresAt      wireStrings       `json:"fires_at"`
 	Attachments  []json.RawMessage `json:"attachments"`
 }
 
@@ -175,8 +175,17 @@ func (v *hookView) validate() error {
 	if json.Unmarshal(v.OnEmpty, &onEmpty) != nil || json.Unmarshal(v.Transport.Target, &target) != nil {
 		return fmt.Errorf("hook on_empty and transport.target must be strings or null")
 	}
-	if v.Transport.Kind == "plugin" && (target == nil || *target == "") {
-		return fmt.Errorf("hook plugin transport must specify a non-empty target")
+	switch v.Transport.Kind {
+	case "plugin":
+		if target == nil || *target == "" {
+			return fmt.Errorf("hook plugin transport must specify a non-empty target")
+		}
+	case "none":
+		if target != nil {
+			return fmt.Errorf("hook transport target must be null when kind is none")
+		}
+	default:
+		return fmt.Errorf("hook transport kind must be plugin or none")
 	}
 	return nil
 }
@@ -1034,7 +1043,7 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	}
 	if cfg.Phase == nil {
 		if plan.Phase.IsUnknown() {
-			cfg.Phase = &existing.Phase
+			cfg.Phase = (*[]string)(&existing.Phase)
 		} else {
 			empty := []string{}
 			cfg.Phase = &empty
@@ -1055,8 +1064,8 @@ func (r *hookResource) Update(ctx context.Context, req resource.UpdateRequest, r
 			cfg.Default = &dflt
 		}
 	}
-	cfg.Groups = &existing.Groups
-	cfg.Signals = &existing.Signals
+	cfg.Groups = (*[]string)(&existing.Groups)
+	cfg.Signals = (*[]string)(&existing.Signals)
 	body := putHookReq{Config: cfg}
 
 	httpResp, err := r.client.doIfMatch(ctx, http.MethodPut, hookPath(plan.Name.ValueString()), body, current.ETag)
@@ -1284,30 +1293,17 @@ func (r *hookResource) ImportState(ctx context.Context, req resource.ImportState
 	resource.ImportStatePassthroughID(ctx, path.Root("name"), req, resp)
 }
 
-// applyHookView folds a HookView projection back onto the model. The read shape
-// collapses socket/webhook into transport{kind,target}, so split it back out.
+// applyHookView folds a validated HookView projection back onto the model.
 func applyHookView(m *hookModel, v *hookView) {
 	var target, onEmpty *string
 	_ = json.Unmarshal(v.Transport.Target, &target)
 	_ = json.Unmarshal(v.OnEmpty, &onEmpty)
 	m.Name = types.StringValue(v.Name)
 	m.Kind = types.StringValue(*v.Kind)
-	switch v.Transport.Kind {
-	case "plugin":
-		// Only overwrite Module when the server provides a non-nil target;
-		// a nil target would null out the Required attribute.
-		if target != nil {
-			m.Module = types.StringValue(*target)
-		}
-		m.Socket = types.StringNull()
-		m.Webhook = types.StringNull()
-	default:
-		// HookTransportView only admits "plugin" or "none" in 1.6.0; clear Module
-		// when no plugin transport is attached.
-		m.Module = types.StringNull()
-		m.Socket = types.StringNull()
-		m.Webhook = types.StringNull()
-	}
+	// Validation guarantees a plugin name for plugin and null for none.
+	m.Module = optString(target)
+	m.Socket = types.StringNull()
+	m.Webhook = types.StringNull()
 	m.TimeoutMS = types.NumberValue(new(big.Float).SetUint64(*v.TimeoutMS))
 	m.OnError = types.StringValue(*v.OnError)
 	m.OnEmpty = optString(onEmpty)
