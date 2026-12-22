@@ -1201,7 +1201,10 @@ func (r *virtualKeyResource) mint(ctx context.Context, body createKeyReq) (*keyV
 		}
 		if next.Token == nil || *next.Token == "" {
 			next.Token = prior.Token
-			if next.Rotation == nil && prior.Rotation != nil {
+			// A preserved token stays paired with the generation it was minted at,
+			// so the live readback can detect a later rotation.
+			preserved := prior.Token != nil && *prior.Token != ""
+			if prior.Rotation != nil && (preserved || next.Rotation == nil) {
 				next.Rotation = prior.Rotation
 			}
 			next.invalidRotation = next.invalidRotation || prior.invalidRotation
