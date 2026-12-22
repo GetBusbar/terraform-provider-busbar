@@ -946,6 +946,102 @@ func TestKeyMintRecoversAppliedReceipt(t *testing.T) {
 	}
 }
 
+func TestKeyMintRecoveryKeepsTokenGeneration(t *testing.T) {
+	const metadata = `,"name":"key","allowed_pools":null,"group":null,"labels":{},"expires_at":null,"enabled":true,"state":"active","created_at":10`
+	const issued = `,"issued":[{"kind":"sigv4","public_id":"public","secret":"secret"}]`
+	const rotated = `,"rotation":{"generation":"2","count":"1"}`
+	for _, tc := range []struct {
+		name              string
+		receipt           bool
+		recoveredMetadata string
+		readUnavailable   bool
+	}{
+		{"replay", false, metadata, false},
+		{"replay without metadata", false, "", false},
+		{"receipt", true, metadata, false},
+		{"receipt without metadata", true, "", false},
+		{"readback unavailable", false, metadata, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recovered := `{"id":"vk_rot"` + tc.recoveredMetadata + issued + rotated + `}`
+			var posts, receipts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				switch {
+				case req.Method == http.MethodPost && req.URL.Path == adminPrefix+"/keys":
+					if posts.Add(1) == 1 {
+						w.WriteHeader(http.StatusCreated)
+						_, _ = io.WriteString(w, `{"id":"vk_rot"`+metadata+`,"token":"old-token","rotation":{"generation":"1","count":"0"}}`)
+						return
+					}
+					if tc.receipt {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					w.WriteHeader(http.StatusCreated)
+					_, _ = io.WriteString(w, recovered)
+				case req.Method == http.MethodGet && strings.HasPrefix(req.URL.Path, adminPrefix+"/operations/"):
+					receipts.Add(1)
+					action := strings.TrimPrefix(req.URL.Path, adminPrefix+"/operations/")
+					_, _ = io.WriteString(w, `{"idempotency_key":"`+action+`","state":"applied","status":201,"response":`+recovered+`}`)
+				case req.Method == http.MethodGet && req.URL.Path == adminPrefix+"/keys/vk_rot":
+					if tc.readUnavailable {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					w.Header().Set("ETag", `"key.2"`)
+					_, _ = io.WriteString(w, `{"id":"vk_rot"`+metadata+rotated+`}`)
+				default:
+					t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer server.Close()
+
+			ctx := context.Background()
+			plan := tfsdk.Plan{Schema: keySchema(t).Schema}
+			model := unknownKeyPlan()
+			model.Issue = types.StringValue("sigv4")
+			if diags := plan.Set(ctx, &model); diags.HasError() {
+				t.Fatal(diags)
+			}
+			var r virtualKeyResource
+			r.client = newAdminClient(server.URL, "token", server.Client())
+			response := resource.CreateResponse{State: tfsdk.State{Schema: plan.Schema}}
+			initializePrivate(&response.Private)
+			r.Create(ctx, resource.CreateRequest{Plan: plan}, &response)
+			if posts.Load() != 2 || (receipts.Load() == 1) != tc.receipt {
+				t.Fatalf("got %d mint requests and %d receipt lookups", posts.Load(), receipts.Load())
+			}
+			if tc.readUnavailable {
+				assertDiagnostic(t, response.Diagnostics, "Incomplete virtual key create response")
+				raw, diags := response.Private.GetKey(ctx, keyPendingMintState)
+				var pending pendingKeyMint
+				if diags.HasError() || json.Unmarshal(raw, &pending) != nil {
+					t.Fatalf("invalid pending mint state: %v", diags)
+				}
+				if pending.Token == nil || *pending.Token != "old-token" || pending.TokenGeneration != "1" {
+					t.Fatalf("pending token generation = %q, want the generation the token was minted at (1)", pending.TokenGeneration)
+				}
+				return
+			}
+			assertDiagnostic(t, response.Diagnostics, "")
+			if warnings := response.Diagnostics.Warnings(); len(warnings) != 1 || warnings[0].Summary() != "Virtual key rotated outside Terraform" {
+				t.Errorf("expected one rotation warning, got %v", response.Diagnostics)
+			}
+			if diags := response.State.Get(ctx, &model); diags.HasError() {
+				t.Fatal(diags)
+			}
+			if !model.Token.IsNull() || model.ID.ValueString() != "vk_rot" ||
+				model.IssuedPublicID.ValueString() != "public" || model.IssuedSecret.ValueString() != "secret" {
+				t.Errorf("recovery must clear only the rotated token: id=%s token_null=%t public_id=%s", model.ID, model.Token.IsNull(), model.IssuedPublicID)
+			}
+			if raw, diags := response.Private.GetKey(ctx, keyTokenGenState); diags.HasError() || string(raw) != `"2"` {
+				t.Errorf("saved token generation = %s, want 2: %v", raw, diags)
+			}
+		})
+	}
+}
+
 func TestKeyMintVerifiesRecoveredKeyBeforeReturningCredentials(t *testing.T) {
 	for _, source := range []string{"receipt", "replay"} {
 		for name, status := range map[string]int{
