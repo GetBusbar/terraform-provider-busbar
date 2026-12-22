@@ -142,7 +142,8 @@ func (r *configResource) apply(ctx context.Context, document, etag string, creat
 		diags.AddError("Config changed since planning", "Refresh and create a new plan before applying the configuration.")
 		return types.Int64Null(), "", false
 	}
-	if httpResp != nil && httpResp.StatusCode == http.StatusConflict && httpResp.errorMessage() == "conflict" {
+	ambiguous := httpResp != nil && httpResp.ambiguousConflict()
+	if httpResp != nil && httpResp.StatusCode == http.StatusConflict && !ambiguous && httpResp.errorMessage() == "conflict" {
 		diags.AddError("Config apply refused by gateway policy", "Operator credentials are controlled by gateway file policy. Change them in config.yaml and reload the gateway configuration.")
 		return types.Int64Null(), "", false
 	}
@@ -155,7 +156,7 @@ func (r *configResource) apply(ctx context.Context, document, etag string, creat
 		return types.Int64Null(), "", false
 	}
 	if httpResp.StatusCode != http.StatusOK {
-		if httpResp.StatusCode >= 400 && httpResp.StatusCode < 500 {
+		if httpResp.StatusCode >= 400 && httpResp.StatusCode < 500 && !ambiguous {
 			diags.AddError("busbar rejected the config apply",
 				fmt.Sprintf("POST /api/v1/admin/config/apply returned %d: %s", httpResp.StatusCode, httpResp.errorMessage()))
 			return types.Int64Null(), "", false
@@ -247,12 +248,21 @@ func (r *configResource) Create(ctx context.Context, req resource.CreateRequest,
 	}
 	next, saved := r.applyPlan(ctx, req.Plan, &resp.State, etag, true, &resp.Diagnostics)
 	if saved && resp.Private != nil {
-		stateCtx := context.WithoutCancel(ctx)
-		resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, configETagState, encodeETag(next))...)
-		if generation, ok := configETagGeneration(next); ok {
-			resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, configAppliedGenerationState, []byte(strconv.FormatUint(generation, 10)))...)
-		}
+		saveAppliedConfig(context.WithoutCancel(ctx), resp.Private, next, &resp.Diagnostics)
 	}
+}
+
+// saveAppliedConfig records the applied ETag and its generation. An unconfirmed
+// generation clears both, so the next refresh adopts the live generation.
+func saveAppliedConfig(ctx context.Context, private interface {
+	SetKey(context.Context, string, []byte) diag.Diagnostics
+}, etag string, diags *diag.Diagnostics) {
+	var applied []byte
+	if generation, ok := configETagGeneration(etag); ok {
+		applied = []byte(strconv.FormatUint(generation, 10))
+	}
+	diags.Append(private.SetKey(ctx, configETagState, encodeETag(etag))...)
+	diags.Append(private.SetKey(ctx, configAppliedGenerationState, applied)...)
 }
 
 func (r *configResource) applyPlan(ctx context.Context, plan tfsdk.Plan, state *tfsdk.State, etag string, creating bool, diags *diag.Diagnostics) (string, bool) {
@@ -422,11 +432,7 @@ func (r *configResource) Update(ctx context.Context, req resource.UpdateRequest,
 	}
 	next, saved := r.applyPlan(ctx, req.Plan, &resp.State, etag, false, &resp.Diagnostics)
 	if saved && resp.Private != nil {
-		stateCtx := context.WithoutCancel(ctx)
-		resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, configETagState, encodeETag(next))...)
-		if generation, ok := configETagGeneration(next); ok {
-			resp.Diagnostics.Append(resp.Private.SetKey(stateCtx, configAppliedGenerationState, []byte(strconv.FormatUint(generation, 10)))...)
-		}
+		saveAppliedConfig(context.WithoutCancel(ctx), resp.Private, next, &resp.Diagnostics)
 	}
 }
 

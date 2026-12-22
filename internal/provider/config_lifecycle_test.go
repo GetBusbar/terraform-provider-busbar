@@ -675,25 +675,97 @@ func TestConfigPartialUpdateClearsSavedETag(t *testing.T) {
 	}
 }
 
+func TestConfigUnconfirmedUpdateClearsAppliedGeneration(t *testing.T) {
+	ctx := context.Background()
+	const priorETag = `"dep_0123456789abcdef0123456789abcdef.41"`
+	var posts, reads int
+	transport := mutationTestTransport(func(req *http.Request) (*http.Response, error) {
+		header := make(http.Header)
+		status, body := http.StatusOK, "{}"
+		switch req.Method + " " + req.URL.Path {
+		case "POST " + adminPrefix + "/config/apply":
+			posts++
+			body = `{"applied":true}`
+		case "GET " + adminPrefix + "/config":
+			reads++
+			if reads == 1 {
+				status = http.StatusServiceUnavailable
+				break
+			}
+			header.Set("ETag", `"dep_0123456789abcdef0123456789abcdef.42"`)
+			body = `{"config_generation":42}`
+		default:
+			t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+		}
+		return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	r := configResource{managedResource: managedResource{client: newAdminClient("http://gateway.example", "token", &http.Client{Transport: transport})}}
+	plan := configPlan(t, &r)
+	state := tfsdk.State{Schema: plan.Schema}
+	prior := configModel{
+		ID: types.StringValue(configSingletonID), Document: types.StringValue(`{"config":{"previous":true}}`),
+		ConfigVersion: types.Int64Value(41),
+	}
+	if diags := state.Set(ctx, &prior); diags.HasError() {
+		t.Fatal(diags)
+	}
+	updated := resource.UpdateResponse{State: state}
+	initializePrivate(&updated.Private)
+	if diags := updated.Private.SetKey(ctx, configETagState, encodeETag(priorETag)); diags.HasError() {
+		t.Fatal(diags)
+	}
+	if diags := updated.Private.SetKey(ctx, configAppliedGenerationState, []byte("41")); diags.HasError() {
+		t.Fatal(diags)
+	}
+	r.Update(ctx, resource.UpdateRequest{Plan: plan, State: state, Private: updated.Private}, &updated)
+	assertDiagnostic(t, updated.Diagnostics, "Config applied, but durable config_generation could not be confirmed")
+	for _, key := range []string{configETagState, configAppliedGenerationState} {
+		if raw, diags := updated.Private.GetKey(ctx, key); diags.HasError() || len(raw) != 0 {
+			t.Errorf("unconfirmed update retained private key %s: %s %v", key, raw, diags)
+		}
+	}
+
+	refreshed := resource.ReadResponse{State: updated.State, Private: updated.Private}
+	r.Read(ctx, resource.ReadRequest{State: updated.State, Private: updated.Private}, &refreshed)
+	if len(refreshed.Diagnostics) != 0 {
+		t.Errorf("refresh after the provider's own apply produced diagnostics: %v", refreshed.Diagnostics)
+	}
+	var model configModel
+	if diags := refreshed.State.Get(ctx, &model); diags.HasError() || !model.ConfigVersion.Equal(types.Int64Value(42)) || posts != 1 || reads != 2 {
+		t.Fatalf("refreshed config_version = %v (POSTs=%d, GETs=%d): %v", model.ConfigVersion, posts, reads, diags)
+	}
+	if raw, diags := refreshed.Private.GetKey(ctx, configAppliedGenerationState); diags.HasError() || string(raw) != "42" {
+		t.Fatalf("refresh saved baseline generation %s, want 42: %v", raw, diags)
+	}
+}
+
 func TestConfigAmbiguousAndLostResponsesDirectCorrectRecovery(t *testing.T) {
 	const priorETag = `"dep_0123456789abcdef0123456789abcdef.41"`
+	const unavailableBody = `{"error":{"code":"unavailable","message":"secret-backend-detail"}}`
 	for _, tc := range []struct {
 		name        string
 		creating    bool
 		dropPost    bool
 		postStatus  int
+		postBody    string
 		wantSummary string
 		wantStep    string
 		forbidStep  string
 	}{
-		{"update_ambiguous_200", false, false, http.StatusOK, "Config apply acknowledged but readback could not confirm it", "terraform refresh", "terraform import"},
-		{"create_lost_post", true, true, 0, "Failed to apply config", "terraform import", "terraform refresh"},
-		{"update_lost_post", false, true, 0, "Failed to apply config", "terraform refresh", "terraform import"},
-		{"create_504_ambiguous", true, false, http.StatusGatewayTimeout, "Failed to apply config", "terraform import", "terraform refresh"},
-		{"update_503_ambiguous", false, false, http.StatusServiceUnavailable, "Failed to apply config", "terraform refresh", "terraform import"},
-		{"create_202_ambiguous", true, false, http.StatusAccepted, "Failed to apply config", "terraform import", "terraform refresh"},
-		{"create_400_rejected", true, false, http.StatusBadRequest, "busbar rejected the config apply", "POST /api/v1/admin/config/apply returned 400", "may already have applied"},
-		{"update_422_rejected", false, false, http.StatusUnprocessableEntity, "busbar rejected the config apply", "POST /api/v1/admin/config/apply returned 422", "may already have applied"},
+		{"update_ambiguous_200", false, false, http.StatusOK, `{}`, "Config apply acknowledged but readback could not confirm it", "terraform refresh", "terraform import"},
+		{"create_lost_post", true, true, 0, "", "Failed to apply config", "terraform import", "terraform refresh"},
+		{"update_lost_post", false, true, 0, "", "Failed to apply config", "terraform refresh", "terraform import"},
+		{"create_504_ambiguous", true, false, http.StatusGatewayTimeout, unavailableBody, "Failed to apply config", "terraform import", "terraform refresh"},
+		{"update_503_ambiguous", false, false, http.StatusServiceUnavailable, unavailableBody, "Failed to apply config", "terraform refresh", "terraform import"},
+		{"create_202_ambiguous", true, false, http.StatusAccepted, unavailableBody, "Failed to apply config", "terraform import", "terraform refresh"},
+		{"create_400_rejected", true, false, http.StatusBadRequest, unavailableBody, "busbar rejected the config apply", "POST /api/v1/admin/config/apply returned 400", "may already have applied"},
+		{"update_422_rejected", false, false, http.StatusUnprocessableEntity, unavailableBody, "busbar rejected the config apply", "POST /api/v1/admin/config/apply returned 422", "may already have applied"},
+		{"create_409_reason_mutation_applied", true, false, http.StatusConflict, `{"error":{"code":"conflict","reason":"mutation_applied","message":"secret-backend-detail"}}`, "Failed to apply config", "terraform import", "terraform refresh"},
+		{"update_409_reason_mutation_applied", false, false, http.StatusConflict, `{"error":{"code":"conflict","reason":"mutation_applied","message":"secret-backend-detail"}}`, "Failed to apply config", "terraform refresh", "terraform import"},
+		{"create_409_code_mutation_applied", true, false, http.StatusConflict, `{"error":{"code":"mutation_applied"}}`, "Failed to apply config", "terraform import", "terraform refresh"},
+		{"update_409_code_mutation_applied", false, false, http.StatusConflict, `{"error":{"code":"mutation_applied"}}`, "Failed to apply config", "terraform refresh", "terraform import"},
+		{"create_409_without_code", true, false, http.StatusConflict, `{}`, "Failed to apply config", "terraform import", "terraform refresh"},
+		{"update_409_without_code", false, false, http.StatusConflict, `{}`, "Failed to apply config", "terraform refresh", "terraform import"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -707,11 +779,10 @@ func TestConfigAmbiguousAndLostResponsesDirectCorrectRecovery(t *testing.T) {
 					if tc.dropPost {
 						return nil, io.ErrUnexpectedEOF
 					}
-					if tc.postStatus != http.StatusOK {
-						return &http.Response{StatusCode: tc.postStatus, Header: header, Body: io.NopCloser(strings.NewReader(`{"error":{"code":"unavailable","message":"secret-backend-detail"}}`))}, nil
+					if tc.postStatus == http.StatusOK {
+						header.Set("ETag", priorETag)
 					}
-					header.Set("ETag", `"dep_0123456789abcdef0123456789abcdef.41"`)
-					return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+					return &http.Response{StatusCode: tc.postStatus, Header: header, Body: io.NopCloser(strings.NewReader(tc.postBody))}, nil
 				default:
 					t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
 					return &http.Response{StatusCode: http.StatusBadRequest, Header: header, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
