@@ -247,6 +247,20 @@ func requireHookReplacement(ctx context.Context, req planmodifier.StringRequest,
 			resp.Diagnostics.AddError("Hook settings cannot be recovered", "The gateway redacts settings values. Configure the complete settings object explicitly before replacing this hook.")
 		}
 	}
+	var priorGlobal, global types.Bool
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("global"), &priorGlobal)...)
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("global"), &global)...)
+	if priorGlobal.ValueBool() && (global.IsNull() || global.IsUnknown()) {
+		resp.Diagnostics.AddAttributeError(path.Root("global"), "Hook global attachment must be explicit", "Replacing this hook without a known global value would remove its global attachment. Set global = true to keep it or global = false to remove it.")
+	}
+	for _, name := range []string{"prompt", "user"} {
+		var prior, configured types.String
+		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root(name), &prior)...)
+		resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root(name), &configured)...)
+		if grant := prior.ValueString(); grant != "" && grant != "no" && (configured.IsNull() || configured.IsUnknown()) {
+			resp.Diagnostics.AddAttributeError(path.Root(name), "Hook access grant must be explicit", fmt.Sprintf("Replacing this hook without a known %[1]s value would reset its %[1]s grant from %[2]q to \"no\". Set %[1]s = %[2]q to keep it or %[1]s = \"no\" to revoke it.", name, grant))
+		}
+	}
 }
 
 func (r *hookResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
