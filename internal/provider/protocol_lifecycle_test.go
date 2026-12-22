@@ -341,6 +341,86 @@ func TestProtocolImportedHookGrantReplacement(t *testing.T) {
 	}
 }
 
+func TestProtocolHookReplacementRequiresExplicitGrants(t *testing.T) {
+	const typeName = "busbar_hook"
+	defaults := strings.NewReplacer(
+		`"prompt":"ro"`, `"prompt":"no"`,
+		`"settings_keys":["threshold"]`, `"settings_keys":[]`,
+	).Replace(observerView)
+	for _, attribute := range []struct {
+		name, defaultJSON, liveJSON string
+		defaultValue, liveValue     any
+	}{
+		{"global", `"global":false`, `"global":true`, false, true},
+		{"prompt", `"prompt":"no"`, `"prompt":"ro"`, "no", "ro"},
+		{"user", `"user":"no"`, `"user":"ro"`, "no", "ro"},
+	} {
+		elevated := strings.Replace(defaults, attribute.defaultJSON, attribute.liveJSON, 1)
+		for _, tc := range []struct {
+			name, view string
+			configured any // nil omits the attribute
+			wantError  bool
+		}{
+			{"omitted", elevated, nil, true},
+			{"unknown", elevated, tftypes.UnknownValue, true},
+			{"explicitly preserved", elevated, attribute.liveValue, false},
+			{"explicit default", elevated, attribute.defaultValue, false},
+			{"omitted at default", defaults, nil, false},
+		} {
+			t.Run(attribute.name+"/"+tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+					if req.Method != http.MethodGet || req.URL.Path != adminPrefix+"/hooks/observer" {
+						t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					w.Header().Set("ETag", hookGeneration7)
+					_, _ = io.WriteString(w, tc.view)
+				}))
+				defer gateway.Close()
+
+				server, typ := protocolResource(t, gateway.URL, typeName)
+				read, err := server.ReadResource(ctx, &tfprotov6.ReadResourceRequest{
+					TypeName: typeName, CurrentState: protocolObject(t, typ, map[string]any{"name": "observer"}, nil),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				requireProtocolSuccess(t, read.Diagnostics)
+				fields := map[string]any{"name": "renamed", "module": "observer", "kind": "gate"}
+				if tc.configured != nil {
+					fields[attribute.name] = tc.configured
+				}
+				plan, err := server.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+					TypeName: typeName, PriorState: read.NewState, PriorPrivate: read.Private,
+					Config: protocolObject(t, typ, fields, nil), ProposedNewState: protocolObject(t, typ, fields, read.NewState),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.wantError {
+					want := tftypes.NewAttributePath().WithAttributeName(attribute.name)
+					for _, diagnostic := range plan.Diagnostics {
+						if diagnostic.Severity == tfprotov6.DiagnosticSeverityError && want.Equal(diagnostic.Attribute) {
+							return
+						}
+					}
+					t.Fatalf("expected replacement to fail with an error on %s, got %v", attribute.name, plan.Diagnostics)
+				}
+				requireProtocolSuccess(t, plan.Diagnostics)
+				renamed := tftypes.NewAttributePath().WithAttributeName("name")
+				for _, replaced := range plan.RequiresReplace {
+					if replaced.Equal(renamed) {
+						return
+					}
+				}
+				t.Fatalf("expected name replacement, got %v", plan.RequiresReplace)
+			})
+		}
+	}
+}
+
 func TestProtocolHookPriorityUpdatesInPlace(t *testing.T) {
 	const typeName = "busbar_hook"
 	const viewFmt = `{"name":"observer","kind":"gate","transport":{"kind":"plugin","target":"observer"},"prompt":"rw","user":"ro","priority":%d,"on_error":%q,"on_empty":null,"timeout_ms":%d,"default":%t,"global":false,"phase":[],"fires_at":[],"attachments":[],"groups":[],"signals":[],"settings_keys":[]}`
