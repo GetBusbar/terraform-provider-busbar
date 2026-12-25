@@ -184,7 +184,6 @@ type keyView struct {
 	Issued           []issuedCredential `json:"issued"` // create only, when issue was named
 	Rotation         *keyRotationView   `json:"rotation"`
 	groupPresent     bool
-	poolsPresent     bool
 	expiryPresent    bool
 	createdAtPresent bool
 	tokenRotated     bool
@@ -223,7 +222,6 @@ func (v *keyView) UnmarshalJSON(raw []byte) error {
 		return errors.New("the gateway token generation must be a decimal string")
 	}
 	v.groupPresent = wire.Group != nil
-	v.poolsPresent = wire.AllowedPools != nil
 	v.expiryPresent = wire.ExpiresAt != nil
 	v.createdAtPresent = wire.CreatedAt != nil
 	if v.createdAtPresent {
@@ -252,7 +250,7 @@ func (v *keyView) UnmarshalJSON(raw []byte) error {
 			v.Labels = result
 		}
 	}
-	if v.poolsPresent {
+	if wire.AllowedPools != nil {
 		if err := json.Unmarshal(wire.AllowedPools, (*wireStrings)(&v.AllowedPools)); err != nil {
 			return err
 		}
@@ -307,7 +305,7 @@ func (m *virtualKeyModel) clearRotatedToken(generation string, prior []byte) (bo
 
 func (v *keyView) hasKeyMetadata() bool {
 	return v.Name != "" && v.State != "" && v.Enabled != nil && v.createdAtPresent &&
-		v.poolsPresent && v.groupPresent && v.Labels != nil && v.expiryPresent
+		v.groupPresent && v.Labels != nil && v.expiryPresent
 }
 
 // issuedCredential is one CreatedKeyView.issued entry.
@@ -1014,29 +1012,73 @@ func (r *virtualKeyResource) Read(ctx context.Context, req resource.ReadRequest,
 			resp.Diagnostics.AddWarning("Recovered virtual key credential unavailable",
 				fmt.Sprintf("The gateway created the virtual key (id=%s), but its once-only credential is no longer available from the durable receipt. State has been updated with the key ID so you can revoke or replace it using terraform destroy or terraform apply -replace=<resource address>.", id))
 		}
+		if view.State == "expired" {
+			resp.Diagnostics.AddWarning("Virtual key has expired",
+				fmt.Sprintf("Key %s has expired on the gateway. Run terraform apply -replace=<resource address> to mint a replacement key, or terraform destroy to remove it.", view.ID))
+		}
 		clearPending()
 	}
 }
 
+func virtualKeyReplacementPlanned(plan, state virtualKeyModel) bool {
+	if state.State.ValueString() == "revoked" {
+		return true
+	}
+	if !plan.Name.Equal(state.Name) ||
+		!plan.ExpiresIn.Equal(state.ExpiresIn) ||
+		!plan.ExpiresAt.Equal(state.ExpiresAt) ||
+		!plan.Issue.Equal(state.Issue) {
+		return true
+	}
+	if !plan.AllowedPools.Equal(state.AllowedPools) {
+		if plan.AllowedPools.IsUnknown() || state.AllowedPools.IsUnknown() ||
+			len(plan.AllowedPools.Elements()) != 0 || len(state.AllowedPools.Elements()) != 0 {
+			return true
+		}
+	}
+	if !plan.Labels.Equal(state.Labels) {
+		if plan.Labels.IsUnknown() || state.Labels.IsUnknown() ||
+			len(plan.Labels.Elements()) != 0 || len(state.Labels.Elements()) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *virtualKeyResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+	if req.Plan.Raw.IsNull() {
 		return
 	}
-	// Values unknown at config validation may now be known for a replacement.
+	// Values unknown at config validation may now be known for a create or replacement.
 	var plan virtualKeyModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 	validateKeyMintInputs(plan.Name, plan.ExpiresIn, &resp.Diagnostics)
-	var state types.String
-	statePath := path.Root("state")
-	resp.Diagnostics.Append(req.State.GetAttribute(ctx, statePath, &state)...)
-	if !resp.Diagnostics.HasError() && state.ValueString() == "revoked" {
-		// Even when configuration is unchanged, the replacement's
-		// disposition differs from the refreshed revoked state.
-		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, statePath, types.StringUnknown())...)
-		resp.RequiresReplace.Append(statePath)
+
+	minting := req.State.Raw.IsNull()
+	if !req.State.Raw.IsNull() {
+		var state virtualKeyModel
+		resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		minting = virtualKeyReplacementPlanned(plan, state)
+		if state.State.ValueString() == "revoked" {
+			// Even when configuration is unchanged, the replacement's
+			// disposition differs from the refreshed revoked state.
+			statePath := path.Root("state")
+			resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, statePath, types.StringUnknown())...)
+			resp.RequiresReplace.Append(statePath)
+		}
+	}
+	if minting && !plan.ExpiresAt.IsNull() && !plan.ExpiresAt.IsUnknown() && plan.ExpiresAt.ValueInt64() <= time.Now().Unix() {
+		resp.Diagnostics.AddAttributeError(
+			path.Root("expires_at"),
+			"Invalid expires_at",
+			"expires_at must be in the future when creating or replacing a virtual key.",
+		)
 	}
 }
 
@@ -1143,6 +1185,9 @@ func (r *virtualKeyResource) Update(ctx context.Context, req resource.UpdateRequ
 func (r *virtualKeyResource) postMint(ctx context.Context, action string, payload []byte, initial bool) (*keyView, bool, error) {
 	response, err := r.client.doJSONWithHeaders(ctx, http.MethodPost, virtualKeysPath, bytes.NewReader(payload), "", action)
 	if err != nil {
+		if response == nil && isPreSendRequestError(err) {
+			return nil, false, err
+		}
 		// A truncated body still carries its status: only a success, a server
 		// error or an unreadable conflict leaves the mint outcome uncertain.
 		if response == nil || response.StatusCode == http.StatusCreated || response.StatusCode >= 500 || response.StatusCode == http.StatusConflict {
@@ -1443,7 +1488,7 @@ func (r *virtualKeyResource) readKeyWithRetry(ctx context.Context, id string, at
 		return nil, fmt.Errorf("the gateway omitted or returned a different key ID")
 	}
 	if !keyAbsent(&view) && !view.hasKeyMetadata() {
-		return &view, fmt.Errorf("the gateway returned incomplete key metadata: name, state, enabled, created_at, allowed_pools, group, labels, and expires_at are required")
+		return &view, fmt.Errorf("the gateway returned incomplete key metadata: name, state, enabled, created_at, group, labels, and expires_at are required")
 	}
 	view.ETag = keyETag(response, &view)
 	return &view, nil

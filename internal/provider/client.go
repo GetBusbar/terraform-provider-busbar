@@ -3,6 +3,8 @@ package provider
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // adminPrefix is the frozen v1 admin resource prefix every operation hangs off.
@@ -39,6 +42,8 @@ type adminClient struct {
 	hookMutationGens  map[string]map[string][]uint64
 	hookNamesETag     string
 	hookNames         map[string]struct{}
+	retrySleep        func(context.Context, time.Duration) error
+	retryBaseDelay    time.Duration
 }
 
 type configTransition struct {
@@ -302,39 +307,124 @@ func (c *adminClient) doJSONIfMatch(ctx context.Context, method, path string, bo
 	return c.doJSONWithHeaders(ctx, method, path, body, etag, "")
 }
 
+const (
+	maxRateLimitRetries   = 5
+	maxRetryAfter         = 60 * time.Second
+	defaultRetryBaseDelay = time.Second
+)
+
+func parseRetryAfter(header string, now time.Time) (time.Duration, bool) {
+	header = strings.TrimSpace(header)
+	if header == "" {
+		return 0, false
+	}
+	if secs, err := strconv.ParseInt(header, 10, 64); err == nil {
+		if secs < 0 {
+			return 0, true
+		}
+		if secs > int64(maxRetryAfter/time.Second)+1 {
+			return maxRetryAfter + time.Second, true
+		}
+		return time.Duration(secs) * time.Second, true
+	}
+	if when, err := http.ParseTime(header); err == nil {
+		delay := when.Sub(now)
+		if delay < 0 {
+			return 0, true
+		}
+		return delay, true
+	}
+	return 0, false
+}
+
+func (c *adminClient) sleepForRetry(ctx context.Context, delay time.Duration) error {
+	if c.retrySleep != nil {
+		return c.retrySleep(ctx, delay)
+	}
+	if delay <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 func (c *adminClient) doJSONWithHeaders(ctx context.Context, method, path string, body io.Reader, etag, action string) (*adminResponse, error) {
-	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
-	if err != nil {
-		return nil, fmt.Errorf("building request: %w", err)
-	}
-	req.Header.Set("Authorization", c.authorization)
-	if etag != "" {
-		req.Header.Set("If-Match", etag)
-	}
-	if action != "" {
-		req.Header.Set("Idempotency-Key", action)
-	}
+	var bodyBytes []byte
 	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+		var err error
+		bodyBytes, err = io.ReadAll(body)
+		if err != nil {
+			return nil, fmt.Errorf("reading request body: %w", err)
+		}
 	}
 
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, adminRequestError(err)
+	baseDelay := c.retryBaseDelay
+	if baseDelay <= 0 {
+		baseDelay = defaultRetryBaseDelay
 	}
-	defer resp.Body.Close()
 
-	result := &adminResponse{
-		StatusCode: resp.StatusCode,
-		ETag:       strings.Join(resp.Header.Values("ETag"), ","),
+	for attempt := 0; ; attempt++ {
+		var reqBody io.Reader
+		if body != nil {
+			reqBody = bytes.NewReader(bodyBytes)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, reqBody)
+		if err != nil {
+			return nil, fmt.Errorf("building request: %w", err)
+		}
+		req.Header.Set("Authorization", c.authorization)
+		if etag != "" {
+			req.Header.Set("If-Match", etag)
+		}
+		if action != "" {
+			req.Header.Set("Idempotency-Key", action)
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			return nil, adminRequestError(err)
+		}
+
+		if resp.StatusCode == http.StatusTooManyRequests && attempt < maxRateLimitRetries {
+			delay, ok := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+			if !ok {
+				delay = baseDelay << attempt
+				if delay > maxRetryAfter {
+					delay = maxRetryAfter
+				}
+			}
+			if delay <= maxRetryAfter {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+				resp.Body.Close()
+				if sleepErr := c.sleepForRetry(ctx, delay); sleepErr != nil {
+					return nil, adminRequestError(sleepErr)
+				}
+				continue
+			}
+		}
+
+		result := &adminResponse{
+			StatusCode: resp.StatusCode,
+			ETag:       strings.Join(resp.Header.Values("ETag"), ","),
+		}
+		raw, readErr := readAdminBody(resp.Body)
+		resp.Body.Close()
+		if readErr != nil {
+			// A mutation caller may still need the acknowledged status and ETag.
+			return result, fmt.Errorf("reading response body: %w", readErr)
+		}
+		result.Body = raw
+		return result, nil
 	}
-	raw, err := readAdminBody(resp.Body)
-	if err != nil {
-		// A mutation caller may still need the acknowledged status and ETag.
-		return result, fmt.Errorf("reading response body: %w", err)
-	}
-	result.Body = raw
-	return result, nil
 }
 
 // decode unmarshals the response body into v.
@@ -364,7 +454,7 @@ func (r *adminResponse) errorReason() string {
 // errorMessage exposes only recognized error codes, never untrusted response text.
 func (r *adminResponse) errorMessage() string {
 	switch code := r.errorCode(); code {
-	case "not_found", "unauthorized", "method_not_allowed", "forbidden", "invalid_request", "version_conflict", "conflict", "rate_limited", "internal", "unpriced_class", "unavailable", "request_too_large", "idempotency_mismatch", "mutation_applied", "action_in_flight":
+	case "not_found", "unauthorized", "method_not_allowed", "forbidden", "invalid_request", "version_conflict", "conflict", "rate_limited", "internal", "unpriced_class", "unavailable", "precondition_required", "request_too_large", "idempotency_mismatch", "mutation_applied", "action_in_flight":
 		return code
 	}
 	return "admin request failed (response body omitted)"
@@ -396,14 +486,69 @@ func readAdminBody(body io.Reader) ([]byte, error) {
 	return raw, nil
 }
 
+// preSendRequestError marks a sanitized transport error that failed before any
+// HTTP request bytes were sent (DNS resolution, TCP dial, or TLS certificate
+// verification / handshake).
+type preSendRequestError struct {
+	msg string
+}
+
+func (e preSendRequestError) Error() string { return e.msg }
+
+func isPreSendRequestError(err error) bool {
+	var preSend preSendRequestError
+	return errors.As(err, &preSend)
+}
+
+func isPreSendTransportError(err error) bool {
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return true
+	}
+	var unknownAuth x509.UnknownAuthorityError
+	if errors.As(err, &unknownAuth) {
+		return true
+	}
+	var hostErr x509.HostnameError
+	if errors.As(err, &hostErr) {
+		return true
+	}
+	var certInvalid x509.CertificateInvalidError
+	if errors.As(err, &certInvalid) {
+		return true
+	}
+	var sysRoots x509.SystemRootsError
+	if errors.As(err, &sysRoots) {
+		return true
+	}
+	var certVerify *tls.CertificateVerificationError
+	if errors.As(err, &certVerify) {
+		return true
+	}
+	var recordHeader tls.RecordHeaderError
+	return errors.As(err, &recordHeader)
+}
+
 // Transport errors can contain a peer-controlled malformed status line or trailer.
 func adminRequestError(err error) error {
+	preSend := isPreSendTransportError(err)
 	if errors.Is(err, context.Canceled) {
 		return fmt.Errorf("admin request canceled")
 	}
 	var networkError net.Error
 	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &networkError) && networkError.Timeout()) {
+		if preSend {
+			return preSendRequestError{msg: "admin request timed out"}
+		}
 		return fmt.Errorf("admin request timed out")
 	}
-	return fmt.Errorf("admin request failed; check the endpoint, TLS configuration, and network connectivity")
+	msg := "admin request failed; check the endpoint, TLS configuration, and network connectivity"
+	if preSend {
+		return preSendRequestError{msg: msg}
+	}
+	return fmt.Errorf("%s", msg)
 }
