@@ -1237,6 +1237,81 @@ func hookSettingsKeysMatch(document string, keys []string) bool {
 	return true
 }
 
+func hookMatchesBaseline(baseline hookModel, view *hookView) bool {
+	live := baseline
+	applyHookView(&live, view)
+	if !live.Name.Equal(baseline.Name) ||
+		!live.Kind.Equal(baseline.Kind) ||
+		!live.Module.Equal(baseline.Module) ||
+		!live.TimeoutMS.Equal(baseline.TimeoutMS) ||
+		!live.OnError.Equal(baseline.OnError) ||
+		!live.OnEmpty.Equal(baseline.OnEmpty) ||
+		!live.Default.Equal(baseline.Default) ||
+		!live.Prompt.Equal(baseline.Prompt) ||
+		!live.User.Equal(baseline.User) ||
+		!live.Priority.Equal(baseline.Priority) ||
+		!live.Global.Equal(baseline.Global) {
+		return false
+	}
+	if !live.Phase.Equal(baseline.Phase) {
+		if !(baseline.Phase.IsNull() && len(view.Phase) == 0) {
+			return false
+		}
+	}
+	if !baseline.Settings.IsNull() && !baseline.Settings.IsUnknown() {
+		if view.SettingsKeys == nil || !hookSettingsKeysMatch(baseline.Settings.ValueString(), view.SettingsKeys) {
+			return false
+		}
+	}
+	return true
+}
+
+// hookDeleteVersion derives a conditional-delete ETag from a live read when
+// private state does not carry one (for example, legacy state or bridges that
+// do not forward private state on delete). gone reports a hook already deleted.
+func (r *hookResource) hookDeleteVersion(ctx context.Context, baseline hookModel, addError func(string, string)) (etag string, gone bool) {
+	httpResp, err := r.client.do(ctx, http.MethodGet, hookPath(baseline.Name.ValueString()), nil)
+	if err != nil {
+		addError("Failed to read hook version before delete", err.Error())
+		return "", false
+	}
+	if httpResp.StatusCode == http.StatusNotFound {
+		if httpResp.errorReason() == "unknown_resource" {
+			return "", true
+		}
+		addError(
+			"busbar rejected the hook delete",
+			fmt.Sprintf("GET /api/v1/admin/hooks/%s returned 404 without reason unknown_resource: %s; preserving hook state", baseline.Name.ValueString(), httpResp.errorMessage()),
+		)
+		return "", false
+	}
+	if httpResp.StatusCode != http.StatusOK {
+		addError(
+			"Failed to read hook version before delete",
+			fmt.Sprintf("GET /api/v1/admin/hooks/%s returned %d: %s", baseline.Name.ValueString(), httpResp.StatusCode, httpResp.errorMessage()),
+		)
+		return "", false
+	}
+	var view hookView
+	if err := httpResp.decode(&view); err != nil {
+		addError("Failed to read hook version before delete", err.Error())
+		return "", false
+	}
+	if err := view.validate(); err != nil {
+		addError("Failed to read hook version before delete", err.Error())
+		return "", false
+	}
+	if !strongETag(httpResp.ETag) {
+		addError("No usable hook version before delete", "Refresh and create a new plan before deleting this hook.")
+		return "", false
+	}
+	if !hookMatchesBaseline(baseline, &view) {
+		addError("Hook changed since planning", "Refresh and create a new plan before deleting this hook.")
+		return "", false
+	}
+	return httpResp.ETag, false
+}
+
 func (r *hookResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	var state hookModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
@@ -1250,17 +1325,29 @@ func (r *hookResource) Delete(ctx context.Context, req resource.DeleteRequest, r
 	}
 	defer r.client.unlockConfigMutation()
 
-	raw, diags := req.Private.GetKey(ctx, hookETagState)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
+	var raw []byte
+	if req.Private != nil {
+		stored, diags := req.Private.GetKey(ctx, hookETagState)
+		resp.Diagnostics.Append(diags...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		raw = stored
 	}
 	var version string
-	if json.Unmarshal(raw, &version) != nil || !strongETag(version) {
-		resp.Diagnostics.AddError("Missing or invalid stored hook ETag", "Refresh and create a new plan before deleting this hook.")
-		return
+	if len(raw) != 0 {
+		if json.Unmarshal(raw, &version) != nil || !strongETag(version) {
+			resp.Diagnostics.AddError("Missing or invalid stored hook ETag", "Refresh and create a new plan before deleting this hook.")
+			return
+		}
+		version = r.client.resolveConfigETag(version)
+	} else {
+		var gone bool
+		version, gone = r.hookDeleteVersion(ctx, state, resp.Diagnostics.AddError)
+		if gone || !strongETag(version) {
+			return
+		}
 	}
-	version = r.client.resolveConfigETag(version)
 	httpResp, err := r.client.doIfMatch(ctx, http.MethodDelete, hookPath(state.Name.ValueString()), nil, version)
 	if httpResp == nil || httpResp.StatusCode != http.StatusNoContent {
 		r.client.invalidateHookNames()

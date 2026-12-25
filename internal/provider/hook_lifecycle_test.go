@@ -267,7 +267,7 @@ func TestHookDeleteGuardsSavedPlanAndLegacyState(t *testing.T) {
 		{"saved_precondition_failed", true, hookGeneration8, observerView, http.StatusPreconditionFailed, "", "Hook changed since planning"},
 		{"saved_version_conflict", true, hookGeneration8, observerView, http.StatusConflict, "version_conflict", "Hook changed since planning"},
 		{"base_defined", true, hookGeneration7, observerView, http.StatusConflict, "conflict", "Hook deletion refused by gateway policy"},
-		{"legacy_without_etag", false, hookGeneration8, observerView, 0, "", "Missing or invalid stored hook ETag"},
+		{"legacy_without_etag_drifted", false, hookGeneration8, observerView, 0, "", "Hook changed since planning"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -328,10 +328,8 @@ func TestHookDeleteGuardsSavedPlanAndLegacyState(t *testing.T) {
 					t.Fatal("policy refusal diagnostic did not provide sanitized guidance")
 				}
 			}
-			wantGets, wantDeletes := int32(0), int32(0)
-			if tc.saved {
-				wantGets = 1
-			} else if !strings.Contains(response.Diagnostics.Errors()[0].Detail(), "Refresh and create a new plan") {
+			wantGets, wantDeletes := int32(1), int32(0)
+			if !tc.saved && !strings.Contains(response.Diagnostics.Errors()[0].Detail(), "Refresh and create a new plan") {
 				t.Fatal(response.Diagnostics)
 			}
 			if tc.deleteCode != 0 {

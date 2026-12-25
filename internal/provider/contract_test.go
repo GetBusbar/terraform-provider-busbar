@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -29,7 +30,25 @@ type openAPIDocument struct {
 }
 
 type openAPISchema struct {
-	Properties map[string]json.RawMessage `json:"properties"`
+	Properties        map[string]json.RawMessage `json:"properties"`
+	PatternProperties map[string]json.RawMessage `json:"patternProperties"`
+}
+
+type schemaMembers struct {
+	names    map[string]bool
+	patterns []*regexp.Regexp
+}
+
+func (m schemaMembers) contains(name string) bool {
+	if m.names[name] {
+		return true
+	}
+	for _, re := range m.patterns {
+		if re.MatchString(name) {
+			return true
+		}
+	}
+	return false
 }
 
 type openAPIOperation struct {
@@ -57,7 +76,7 @@ func loadOpenAPI(t *testing.T) openAPIDocument {
 }
 
 // componentProperties returns the property names of a named component schema.
-func (d openAPIDocument) componentProperties(t *testing.T, name string) map[string]bool {
+func (d openAPIDocument) componentProperties(t *testing.T, name string) schemaMembers {
 	t.Helper()
 	raw, ok := d.Components.Schemas[name]
 	if !ok {
@@ -67,7 +86,7 @@ func (d openAPIDocument) componentProperties(t *testing.T, name string) map[stri
 }
 
 // requestProperties returns the property names of an operation's inline JSON body.
-func (d openAPIDocument) requestProperties(t *testing.T, path, method string) map[string]bool {
+func (d openAPIDocument) requestProperties(t *testing.T, path, method string) schemaMembers {
 	t.Helper()
 	raw, ok := d.Paths[path][method]
 	if !ok {
@@ -84,24 +103,32 @@ func (d openAPIDocument) requestProperties(t *testing.T, path, method string) ma
 	return schemaProperties(t, body.Schema)
 }
 
-func schemaProperties(t *testing.T, raw json.RawMessage) map[string]bool {
+func schemaProperties(t *testing.T, raw json.RawMessage) schemaMembers {
 	t.Helper()
 	var schema openAPISchema
 	if err := json.Unmarshal(raw, &schema); err != nil {
 		t.Fatal(err)
 	}
-	if len(schema.Properties) == 0 {
+	if len(schema.Properties) == 0 && len(schema.PatternProperties) == 0 {
 		t.Fatal("schema declares no properties")
 	}
 	names := make(map[string]bool, len(schema.Properties))
 	for name := range schema.Properties {
 		names[name] = true
 	}
-	return names
+	patterns := make([]*regexp.Regexp, 0, len(schema.PatternProperties))
+	for pat := range schema.PatternProperties {
+		re, err := regexp.Compile(pat)
+		if err != nil {
+			t.Fatalf("invalid patternProperties regex %q: %v", pat, err)
+		}
+		patterns = append(patterns, re)
+	}
+	return schemaMembers{names: names, patterns: patterns}
 }
 
 // issuedProperties returns the member names of one CreatedKeyView.issued entry.
-func issuedProperties(t *testing.T, doc openAPIDocument) map[string]bool {
+func issuedProperties(t *testing.T, doc openAPIDocument) schemaMembers {
 	t.Helper()
 	var created struct {
 		Properties struct {
@@ -130,10 +157,10 @@ func jsonNames(v any) []string {
 	return names
 }
 
-func assertNamesInContract(t *testing.T, what string, names []string, contract map[string]bool) {
+func assertNamesInContract(t *testing.T, what string, names []string, contract schemaMembers) {
 	t.Helper()
 	for _, name := range names {
-		if !contract[name] {
+		if !contract.contains(name) {
 			t.Errorf("%s member %q is not in the 1.6.0 admin contract", what, name)
 		}
 	}
@@ -216,16 +243,20 @@ func TestAdminErrorEnvelopeMatchesContract(t *testing.T) {
 	var body struct {
 		Properties struct {
 			Code struct {
-				Enum []string `json:"enum"`
+				Enum        []string `json:"enum"`
+				KnownValues []string `json:"x-busbar-known-values"`
 			} `json:"code"`
 		} `json:"properties"`
 	}
 	if err := json.Unmarshal(envelope.Properties.Error, &body); err != nil {
 		t.Fatal(err)
 	}
-	codes := body.Properties.Code.Enum
+	codes := body.Properties.Code.KnownValues
 	if len(codes) == 0 {
-		t.Fatal("Error.error.code declares no enum")
+		codes = body.Properties.Code.Enum
+	}
+	if len(codes) == 0 {
+		t.Fatal("Error.error.code declares no known values or enum")
 	}
 	for _, code := range []string{"version_conflict", "mutation_applied"} {
 		if !slices.Contains(codes, code) {
